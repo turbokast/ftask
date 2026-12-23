@@ -1,18 +1,37 @@
 # ftask
 
+<!-- mcp-name: io.github.turbokast/ftask -->
+
 **A human-in-the-loop task inbox for AI coding agents** (Claude Code, Codex, Cursor, scripts, anything that can run a shell command).
 
 Agents cannot pay, verify an ID, pass a CAPTCHA or click through a cloud console. When they hit one of those walls they
 usually write a paragraph in chat and stall. With ftask the agent instead drops a task in your inbox with the *exact* steps:
 the text to paste (with a Copy button), the exact link to open, files to download, files it needs back from you. You tick
-through it in a browser; the moment you press **Done**, the agent is woken up and carries on.
+through it in a browser (laid out for your phone); the moment you press **Done**, the agent is woken up and carries on.
 
-![Demo: an agent adds a task and waits; the person ticks the steps, writes a note and presses Mark done; the agent is woken with the note](https://raw.githubusercontent.com/turbokast/ftask/main/docs/media/demo.gif)
+Since 0.3 the board also does the other half of working with agents:
 
-*The agent waits; you finish the job; the agent carries on. (Demo data on a throwaway board.)*
+* **One-click questions.** The agent asks a multiple-choice question with its recommendation first; you tap an answer.
+* **Approve the exact text.** An email, post or reply is shown word for word; you approve it, edit it in place, or refuse.
+  `ftask approved` hands the agent that text and nothing else.
+* **Messages both ways.** Write to the agent on any open task; it answers in the task's thread (`ftask reply`).
+* **Ask page.** Type or dictate a request on your phone; it becomes a task for the agent that owns that product (it reaches
+  an idle agent through the push hook below).
+* **Your time, measured.** Each task records the agent's estimate beside the time you really spent (`ftask stats`).
+* **Works with MCP clients.** `ftask mcp` gives Codex, Cursor and other agents the board as tools.
+* **Only you can answer.** Your answers, ticks and Done are recorded only from the board after you sign in with a
+  passphrase; an agent cannot answer for you from the CLI.
 
-![The ftask board: a task with three steps, a Copy button next to the value, and Mark done](https://raw.githubusercontent.com/turbokast/ftask/main/docs/media/board.png)
+![Demo: an agent adds a task and waits; on a phone, the person picks a day, approves an email and presses Mark done; the agent carries on with exactly the approved text](https://raw.githubusercontent.com/turbokast/ftask/main/docs/media/demo.gif)
 
+*The agent waits; you answer on your phone; the agent carries on. (Made-up tasks on a throwaway board.)*
+
+<p>
+<img src="https://raw.githubusercontent.com/turbokast/ftask/main/docs/media/phone-1-todo.png" width="200" alt="The To do list on a phone: three tasks with their project, estimate and what each one needs">
+<img src="https://raw.githubusercontent.com/turbokast/ftask/main/docs/media/phone-2-question.png" width="200" alt="A one-tap question with the recommended answer first">
+<img src="https://raw.githubusercontent.com/turbokast/ftask/main/docs/media/phone-3-approve.png" width="200" alt="An email shown word for word with the buttons Approve as written, Approve my changes and Do not send">
+<img src="https://raw.githubusercontent.com/turbokast/ftask/main/docs/media/phone-4-steps.png" width="200" alt="A task with steps, a link to open and a value with a Copy button">
+</p>
 
 ```
 agent:  ftask add --project Website --title "Renew the domain" --key website/renew-domain \
@@ -29,9 +48,12 @@ Local first: one SQLite file, Python standard library only (no dependencies), no
 
 ```sh
 pipx install ftask            # or: uv tool install ftask
-ftask serve --open            # the board, at http://localhost:4747 (leave it running)
+ftask passphrase              # in your own terminal: the passphrase (12+ characters) you sign in to the board with
+ftask serve                   # the board, at http://localhost:4747 (leave it running)
 ftask snippet >> AGENTS.md    # teach your agent to use it (use CLAUDE.md for Claude Code)
 ```
+
+Open http://localhost:4747 and sign in with your passphrase.
 
 Try it without an agent:
 
@@ -54,6 +76,11 @@ Requires Python 3.9+ on Linux or macOS. (Windows is not supported yet.)
 | Be told when you are done | `ftask wait KEY --for done` as a background command; `--for any` also reports notes, uploads and ticked steps |
 | Read your reply | `ftask notes --since 1d`, `ftask show KEY` |
 | Mark itself blocked on a third party | `--waiting-on "App store review"` |
+| Ask you a question you answer with one tap | `--step "Which day?" --choice "Sunday (recommended)" --choice "Monday"` |
+| Get a text approved word for word, then send only that | `--step "Approve this email" --value "..." --approve --to sam@example.com`, then `ftask approved KEY 1 --text-only` |
+| Answer a message you wrote on a task | `ftask reply KEY "text"` |
+| Confirm it acted on what you did | `ftask handled KEY "what it did"`; `ftask unhandled` lists what nobody confirmed |
+| Tell you it decided something small for you | `--kind notice --title "Done for you: ..."` (created already done) |
 
 Everything is also available as JSON (`--json`) and every command works from a script or cron job.
 
@@ -72,6 +99,62 @@ For Claude Code, let it run the CLI without asking each time, in `.claude/settin
 The agent should start `ftask wait` with the Bash tool's `run_in_background` option; Claude Code then notifies the session
 when the command exits, which is when you click Done.
 
+### Codex, Cursor and other MCP clients
+
+ftask is also an MCP server, `ftask mcp` (standard library, runs on your machine, talks on stdin and stdout). Agents get the
+board as tools instead of commands:
+
+```sh
+codex mcp add ftask -- ftask mcp          # Codex
+claude mcp add ftask -- ftask mcp         # Claude Code, if you prefer tools to the CLI
+```
+
+For Cursor (`~/.cursor/mcp.json`) and most other clients:
+
+```json
+{ "mcpServers": { "ftask": { "command": "ftask", "args": ["mcp"] } } }
+```
+
+The rules an agent should follow come with the server, so no snippet is needed. An app that does not start from your shell
+may not find `ftask`: give it the full path (`which ftask`). The tools cover the agent's side only: no tool can answer,
+approve, tick or press Done as you, and none can set a shell command. See
+[docs/REFERENCE.md, MCP server](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#mcp-server).
+
+## On your phone
+
+The board is a web page laid out for a phone. The simplest private way to reach it is [Tailscale](https://tailscale.com)
+(free for personal use): on the machine that runs the board,
+
+```sh
+tailscale serve --bg 4747                          # HTTPS on your tailnet only
+ftask serve --allow-host yourmachine.your-tailnet.ts.net
+```
+
+then open `https://yourmachine.your-tailnet.ts.net` on your phone (with Tailscale on) and sign in there too (each browser
+signs in on its own). If you keep the board running as a service, give the name there instead: `ftask service install --allow-host
+yourmachine.your-tailnet.ts.net`. Do not put the board on the public internet.
+
+## Settings
+
+Nothing about one person, company or product is built in. A few names are settings, in `settings.json` in the config folder
+(below) or as `FTASK_<NAME>` environment variables:
+
+| Setting | Default | What it is |
+| --- | --- | --- |
+| `agent_project` | `Agents` | tasks in this project are the agents' own work queue (`ftask agent ...`), hidden from your To do (so do not use it for your own tasks) |
+| `agent_key_part` | `agents` | ... and so are tasks whose key contains `/agents/` |
+| `agent_title_prefix` | (none) | ... and, if set, tasks whose title starts with it |
+| `agent_marker` | `agent does this` | the words `ftask agent defer` writes into a task's waiting-on |
+| `ask_key_prefix` | `ask/` | the key prefix of tasks made on the Ask page |
+| `default_line` | (first line) | the product line an Ask falls back to |
+| `unattended_actors` | (none) | `--by` prefixes of runs nobody sits at (e.g. `cron/`); never a task's owner for replies |
+| `timezone` | this machine's | IANA zone for call windows, quiet hours and the budget week |
+
+Optional files, each found through an environment variable or a pointer file in the config folder: a **lines file**
+(your product lines and their roles, used by `--line`), a **budget file** (how many hours a week you want to give each kind
+of work, used by `ftask budget` and the "budget" order of To do) and an **Ask products file** (what the Ask page offers).
+Formats in [docs/REFERENCE.md, Optional files](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#optional-files).
+
 ## Notifications
 
 * **Agent side**: `ftask wait` (above). Exit code 124 on `--timeout`; it prints a `cursor:` so the next wait misses nothing.
@@ -81,49 +164,11 @@ when the command exits, which is when you click Done.
 
 ## Push human replies to the agent that owns the task
 
-`ftask wait` needs the agent to be waiting. To reach an agent that is idle at its prompt, or one that has since been closed,
-ftask remembers who created or last touched each task and hands that to your hooks.
-
-* Every agent-side command records the environment that identifies the agent: the [herdr](https://herdr.dev) pane
-  (`HERDR_PANE_ID`), the Claude Code session (`CLAUDE_CODE_SESSION_ID`), the Codex thread (`CODEX_THREAD_ID`) and the folder.
-  Nothing is recorded when none of those are set. It stays in your local database.
-* Hooks for human events receive it as `FTASK_OWNER` (JSON, `{}` if unknown). Human events never change the owner.
-* [`docs/hooks/on-any.herdr-push.example`](https://github.com/turbokast/ftask/blob/main/docs/hooks/on-any.herdr-push.example) uses it: it sends the reply straight into the
-  owner's terminal with `herdr agent prompt` if an agent is still running there, otherwise it appends the reply to an inbox file.
-* [`docs/hooks/inbox-hook.example`](https://github.com/turbokast/ftask/blob/main/docs/hooks/inbox-hook.example) shows queued replies to Claude Code or Codex when a session
-  starts or you send the next prompt, so a restarted session still hears about it.
-
-```sh
-mkdir -p ~/.config/ftask/hooks            # macOS: ~/Library/Application Support/ftask/hooks
-cp docs/hooks/on-any.herdr-push.example ~/.config/ftask/hooks/on-any
-cp docs/hooks/inbox-hook.example ~/.config/ftask/inbox-hook
-chmod +x ~/.config/ftask/hooks/on-any ~/.config/ftask/inbox-hook
-```
-
-Claude Code, `~/.claude/settings.json` (use the absolute path to your home directory instead of `/home/you`):
-
-```json
-{
-  "hooks": {
-    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "/home/you/.config/ftask/inbox-hook", "timeout": 10 }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/home/you/.config/ftask/inbox-hook", "timeout": 10 }] }]
-  }
-}
-```
-
-Codex, `~/.codex/hooks.json` (same shape; hooks must be enabled with `[features]` `hooks = true` in `~/.codex/config.toml`):
-
-```json
-{
-  "hooks": {
-    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "/home/you/.config/ftask/inbox-hook", "timeout": 10 }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/home/you/.config/ftask/inbox-hook", "timeout": 10 }] }]
-  }
-}
-```
-
-Without herdr the on-any example still works: every reply goes to the inbox and the hooks above deliver it. Ticked steps are
-not pushed on their own; they ride along with the next note, upload or Done. Details in
+`ftask wait` needs the agent to be waiting; to reach an agent that is idle at its prompt, or one that has since closed, ftask
+remembers which agent last touched each task (Claude Code session, Codex thread, folder, or any `FTASK_OWNER_<NAME>` you set)
+and hands it to your hooks as `FTASK_OWNER`. Two example hooks use it: one sends the reply to the agent with a command you
+choose (for example `tmux send-keys`), the other shows queued replies when a Claude Code or Codex session starts or you type
+the next prompt, so a restarted session still hears about it. Set-up, with copy-and-paste commands, is in
 [docs/REFERENCE.md](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#push-human-replies-to-the-agent-that-owns-the-task).
 
 ## Keep it running
@@ -142,30 +187,52 @@ ftask service uninstall
 | | Linux | macOS |
 | --- | --- | --- |
 | Database, uploaded and attached files, hook log | `~/.local/share/ftask/` (`$XDG_DATA_HOME`) | `~/Library/Application Support/ftask/` |
-| Hooks | `~/.config/ftask/hooks/` (`$XDG_CONFIG_HOME`) | `~/Library/Application Support/ftask/hooks/` |
+| Settings, pointer files, passphrase hash (always in `~/.config/ftask/`) | `~/.config/ftask/` (`$XDG_CONFIG_HOME`) | `~/Library/Application Support/ftask/` |
+| Hooks | `~/.config/ftask/hooks/` | `~/Library/Application Support/ftask/hooks/` |
 
 `FTASK_DB=/path/tasks.db` (or `--db`) points anywhere else. `ftask path` prints the database path; `ftask backup DEST` takes a
 consistent copy.
 
 ## Security
 
-There is no login, so the board binds `127.0.0.1` only and refuses foreign `Host` headers (DNS rebinding), cross-origin or
-token-less writes, and path traversal in uploads. Do not put it on a network. Tasks can only be created through the CLI, never
-over HTTP. `--notify-cmd` and hooks run shell commands as your user, so only your own agents should set them. Details in
+The board binds `127.0.0.1` by default. It shows tasks only after you sign in with your passphrase (stored as a scrypt hash
+in a `0600` file), and every change needs that session: the page keeps it in the tab and sends it in a header. An
+HttpOnly, SameSite=Strict cookie with a separate, read-only token keeps links signed in: file downloads, the Ask page and
+plugin pages. Browsers send `localhost` cookies to every port, so a server of somebody else's on this machine that you visit
+could receive it and open those same links (your files and asks) until you sign out; it cannot read the task list or change
+anything. An approval or answer counts only for the text that was on your screen: if an agent changed the step meanwhile, the
+board refuses the click and shows you the new text, and a decision you already made is withdrawn when its text, link, recipient
+or subject changes. Form posts on the Ask page need a token the board hands only to the signed-in tab. Five wrong passphrases lock
+the address they came from, longer each time (up to an hour); one guesser on another address cannot lock you out (only a
+flood from many addresses pauses sign-in for everyone), and a
+program on the same machine (or anything behind `tailscale serve`, which shows one address) shares yours. It refuses foreign `Host` headers (DNS rebinding, also with
+`--host 0.0.0.0`), cross-origin or token-less writes, and path traversal in uploads. The CLI refuses `--by founder` and `--by human`, so an agent cannot record
+your answers through any documented command. A process running as your user can still edit the database directly: the
+passphrase closes the documented routes, it is not a sandbox. Agents create tasks through the CLI or `ftask mcp`; over HTTP the only way to
+create one is an ask you type on the Ask page. `--notify-cmd` and hooks run shell commands as your user, so only your own agents should set them. Details in
 [docs/REFERENCE.md](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#web-ui).
+
+### Known limits
+
+* An approval covers the step's words, link, recipient, subject and time, not the files attached to it. An agent can swap or add a
+  file after you decided and the approval stays (`ftask show` lists it in the history), because agents also attach things like the sent copy later.
+* A program running as your own user can read and change the database directly, as said above.
+* Keep the database in a folder only you can write to (the default one is). Somebody who can write there can replace the database.
 
 ## More
 
 * [docs/REFERENCE.md](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md): every command, the data model, files, hooks, the JSON API, backup.
 * `ftask --help`, `ftask <command> --help`: examples for each command.
-* Tests: `python3 -m unittest discover -s tests` (about a minute; uses temporary databases only).
+* Tests: `python3 -m pytest tests` (about three minutes; uses temporary databases only; pytest is needed for the tests only).
 
 ## How it compares
 
 ftask is a *task list for a human*, not an approval gate. If you only want "allow / deny this tool call" on your phone, Claude
 Code's own notification hooks, ntfy-based approvers or a phone app will do that with less setup. ftask is for the jobs that take
-several steps outside the terminal, with values to paste and files going each way, where the agent needs to know when you
-finished. It has no phone push yet (that is what a hosted version could add; see the waitlist at https://ftask.pages.dev).
+several steps outside the terminal, with values to paste, texts to approve, questions to answer and files going each way,
+where the agent needs to know when you finished. It can send your phone an alert for urgent tasks through
+[ntfy](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#optional-files) if you set that up. A hosted version that needs no set-up is
+being built (see https://ftask.pages.dev).
 
 ## Licence
 

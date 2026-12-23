@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Example Claude Code / Codex hook (SessionStart and UserPromptSubmit): show human replies that could not be pushed.
 
-NOT installed by default. Companion of on-any.herdr-push.example: when no agent was running in the task owner's pane or
+NOT installed by default. Companion of on-any.push.example: when the push command could not reach the agent or
 folder, that hook queues the reply in inbox.jsonl. This hook prints the entries that belong to the current session
-(same Claude session / Codex thread id, or the session's folder is the owner's folder or inside it) as extra context
-for the agent, then moves them to inbox.done.jsonl so each is shown once. It never fails the agent.
+(same Claude session / Codex thread id, or the session's folder is the owner's folder or inside it), and those no agent
+owns (a new ask from the Ask page), as extra context for the agent, then moves them to inbox.done.jsonl so each is shown once. It never fails the agent.
 
 Install:
     mkdir -p ~/.config/ftask
@@ -46,9 +46,11 @@ INBOX = Path(os.environ.get("FTASK_INBOX") or STATE / "inbox.jsonl")
 DONE = INBOX.with_name("inbox.done.jsonl")
 
 
-def mine(rec, cwd, sid):
+def mine(rec, cwd, sid, starting):
     if sid and sid in (rec.get("claude_session"), rec.get("codex_thread")):
         return True
+    if not (rec.get("cwd") or rec.get("claude_session") or rec.get("codex_thread")):
+        return starting                                    # nobody's: for a session that starts, never one busy with something else
     oc = (rec.get("cwd") or "").rstrip("/")
     return bool(oc) and (cwd == oc or cwd.startswith(oc + "/") or oc.startswith(cwd.rstrip("/") + "/"))
 
@@ -65,7 +67,7 @@ def main():
     with INBOX.open("r+") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         recs = [json.loads(line) for line in f if line.strip()]
-        take = [r for r in recs if mine(r, cwd, sid)]
+        take = [r for r in recs if mine(r, cwd, sid, (hook.get("hook_event_name") or "SessionStart") == "SessionStart")]
         if not take:
             return
         keep = [r for r in recs if r not in take]
@@ -74,6 +76,13 @@ def main():
         f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in keep)
     with DONE.open("a") as d:
         d.writelines(json.dumps({**r, "shown_to": sid or cwd}, ensure_ascii=False) + "\n" for r in take)
+    exe = shutil.which("ftask")
+    for r in take if exe else []:                              # the board shows "Delivered" under their message
+        try:
+            subprocess.run([exe, "_delivered", r["task_id"], "opened", "--upto", str(r["seq"])], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=2)
+        except (OSError, KeyError, subprocess.SubprocessError):
+            break
     text = "Replies from the human on your ftask board that you have not seen yet:\n" + "\n".join(
         "- " + r["text"] for r in take)
     event = hook.get("hook_event_name") or "SessionStart"

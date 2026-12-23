@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
+import re
 import sqlite3
 import sys
+from datetime import datetime
 
 from . import __version__
+from . import auth
+from . import budget as bg
 from . import files as fs
+from . import lines as ln
+from . import settings
 from . import store as st
-from .hooks import HUMAN
 
 PROG = "ftask"
 
@@ -18,20 +24,21 @@ EPILOG_MAIN = """\
 exit codes: 0 ok | 1 error | 2 usage/validation | 3 not found | 4 ambiguous id | 5 database busy | 6 disk full / file store error | 124 wait timed out
 
 environment:
-  FTASK_DB   path to the SQLite file (default the per-user data directory (see 'ftask path'))
+  FTASK_DB   path to the SQLite file (default: ~/.local/share/ftask/tasks.db on Linux)
   FTASK_BY   default actor label recorded in history (override with --by)
 
 examples:
-  ftask add --project Website --title "Renew the domain" --minutes 10 \\
-      --key website/renew-domain --by website/claude \\
-      --why "The registrar will not take a card from an agent." \\
-      --step "Open the registrar" --link https://registrar.example.com/domains \\
-      --step "Paste this coupon code" --value "RENEW-2026"
+  ftask add --project Shop --title "Resubmit the store listing" --minutes 10 \\
+      --key acme/shop/resubmit-listing --by shop/claude \\
+      --why "Review rejected: screenshots too small." \\
+      --step "Open the console" --link https://play.google.com/console \\
+      --step "Paste this as the release note" --value "Fixes screenshot sizes."
   ftask add --json task.json            # full task as JSON (best for long values); '-' reads stdin
   ftask list                            # open + waiting tasks
-  ftask list --project website --status all --json
-  ftask show website/renew-domain
+  ftask list --project shop --status all --json
+  ftask show acme/shop/resubmit-listing
   ftask notes --since 2h                # what the human wrote back / finished recently
+  ftask reply KEY "text"                # answer the human's chat message on a task (shown in its thread)
   ftask attach KEY ./cover.pdf          # give the human a file (Download + full path in the UI)
   ftask files KEY --json                # files in both directions, absolute paths (read human uploads here)
   ftask wait KEY --for done             # block until the human acts; run it in the background
@@ -51,7 +58,7 @@ class _StepAction(argparse.Action):
         if ops is None:
             ops = []
             ns.step_ops = ops
-        ops.append((self.dest, True if self.dest == "upload" else values))
+        ops.append((self.dest, True if self.dest in ("upload", "multi", "approve") else values))
 
 
 def _build_steps(ops):
@@ -70,15 +77,45 @@ def _build_steps(ops):
                 task_level[key] = val
                 continue
             raise st.ValidationError(f"--{kind} must come after a --step")
+        if kind == "choice":
+            steps[-1].setdefault("choices", []).append(val)
+            continue
         if kind in steps[-1]:
             raise st.ValidationError(f"step {len(steps)} already has a --{kind}; start a new --step")
         steps[-1][kind] = val
     return steps, task_level
 
 
+def derived_actor(env=None, cwd=None):
+    """When neither --by nor FTASK_BY is given: inside a Claude Code (or Codex) session, '<folder>/claude' (or /codex)
+    plus the first 4 characters of the session id, so each session's work can be told apart; elsewhere 'cli'.
+   """
+    env = os.environ if env is None else env
+    sid = env.get("CLAUDE_CODE_SESSION_ID") or ""
+    tool = "claude" if (env.get("CLAUDECODE") or sid) else "codex" if env.get("CODEX_THREAD_ID") else ""
+    if not tool:
+        return "cli"
+    sid = sid or env.get("CODEX_THREAD_ID") or ""
+    folder = os.path.basename((cwd or os.getcwd()).rstrip("/")) or "root"
+    return f"{folder}/{tool}" + (f"#{sid[:4]}" if sid else "")
+
+
+_warned_actor = False
+
+
 def _actor(args):
-    by = getattr(args, "by", None) or os.environ.get("FTASK_BY") or "cli"
-    return HUMAN if by == "human" else by  # `--by human` is the documented spelling of the stored 'founder' actor
+    global _warned_actor
+    actor = getattr(args, "by", None) or os.environ.get("FTASK_BY")
+    if not actor:
+        actor = derived_actor()
+        if actor != "cli" and not _warned_actor:
+            _warned_actor = True
+            print(f"{PROG}: note: no --by given; recorded as {actor!r} (pass --by <project>/claude or set FTASK_BY)",
+                  file=sys.stderr)
+    if auth.is_reserved(actor):
+        raise UsageError("the actors 'human' and 'founder' are reserved for the web board, where the human signs in; "
+                         "use your own label, e.g. --by <project>/claude")
+    return actor
 
 
 def _out(obj):
@@ -103,7 +140,8 @@ def _load_json(spec):
 def cmd_add(store, args):
     flag_data = {}
     for attr, name in (("project", "project"), ("title", "title"), ("why", "why"), ("minutes", "minutes"),
-                       ("priority", "priority"), ("key", "key"), ("waiting_on", "waiting_on")):
+                       ("priority", "priority"), ("key", "key"), ("waiting_on", "waiting_on"), ("line", "line"), ("kind", "kind"),
+                       ("tried", "tried"), ("lane", "lane"), ("size", "size"), ("defer_reason", "defer_reason")):
         v = getattr(args, attr)
         if v is not None:
             flag_data[name] = v
@@ -114,7 +152,10 @@ def cmd_add(store, args):
         flag_data.update(task_level)
     if args.notify_cmd is not None:
         flag_data["notify_cmd"] = args.notify_cmd
+    if getattr(args, "call_window", None) is not None:
+        flag_data["call_windows"] = [] if args.call_window == [""] else args.call_window
     actor = _actor(args)
+    supplied_lines = set()  # line ids this command sets (not those an existing task already had), for the unknown-line warning
     if args.json:
         payload = _load_json(args.json)
         items = payload if isinstance(payload, list) else [payload]
@@ -128,6 +169,11 @@ def cmd_add(store, args):
                 raise st.ValidationError("each task in the JSON must be an object")
             merged = dict(item)
             merged.update(flag_data)
+            if isinstance(merged.get("line"), str) and merged["line"].strip():
+                supplied_lines.add(merged["line"].strip())
+            for field in ("created_by", "by"):
+                if auth.is_reserved(merged.get(field)):
+                    raise UsageError("the actors 'human' and 'founder' are reserved for the web board; use your own label")
             if "created_by" not in merged and "by" not in merged:
                 merged["created_by"] = actor
             results.append(store.upsert(merged, actor=actor, reopen=args.reopen))
@@ -137,12 +183,20 @@ def cmd_add(store, args):
             raise st.ValidationError("missing required: " + ", ".join("--" + n for n in missing)
                                      + " (or use --json)")
         flag_data["created_by"] = actor
+        if isinstance(flag_data.get("line"), str) and flag_data["line"].strip():
+            supplied_lines.add(flag_data["line"].strip())
         results = [store.upsert(flag_data, actor=actor, reopen=args.reopen)]
+    if all(r["closed"] and r["action"] == "unchanged" for r in results):
+        supplied_lines.clear()           # nothing was saved
+    for line in sorted(supplied_lines):  # saved anyway: the lines file may simply be behind
+        if ln.unknown(line, store.path):
+            print(f"{PROG}: warning: unknown line {line!r} (not in the lines file {ln.load(store.path)['path']}); saved anyway",
+                  file=sys.stderr)
     for r in results:
         t = r["task"]
         label = f" [{t['key']}]" if t["key"] else ""
         extra = ""
-        if r["closed"]:
+        if r["closed"] and r["action"] == "unchanged":
             extra = f" (task is {t['status']}; left as is, use --reopen to reopen)"
         elif r["reopened"]:
             extra = " (reopened)"
@@ -151,7 +205,72 @@ def cmd_add(store, args):
             f = a["file"]
             print(f"  attached #{f['id']} {f['name']} ({fs.format_size(f['size'])}) -> {f['path']}"
                   + ("  (unchanged)" if a["action"] == "unchanged" else ""))
+    _print_load_line(store, [r["task"] for r in results])
+    _print_estimate_hint(store, [r for r in results if r["action"] == "created"])
     return 0
+
+
+def _print_estimate_hint(store, results) -> None:
+    """After adding a human task: if their measured time on this kind of task runs well off the estimates, say what the estimate likely means, on stderr. Never blocks or changes the add."""
+    try:
+        tasks = [r["task"] for r in results if not st.is_agent_task(r["task"]) and (r["task"].get("minutes") or 0) >= 4]
+        if not tasks:
+            return
+        cal = store.calibration()
+        for t in tasks:
+            kind = t.get("kind") or "unassigned"
+            ratio = cal.get(kind, cal.get("*"))
+            if ratio and not 0.7 <= ratio <= 1.3:
+                likely = max(1, round(t["minutes"] * ratio))
+                print(f"{PROG}: hint: the human's measured time on {kind if kind in cal else 'all'} tasks runs at {ratio}x "
+                      f"the estimates (last {st.CALIBRATION_DAYS} days): {t['minutes']} min is likely about {likely}. "
+                      "Keep --minutes honest (re-add with the same --key to fix it).", file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _hours(minutes) -> str:
+    return f"{(minutes or 0) / 60.0:.1f}"
+
+
+def load_line(week, hot=()) -> str:
+    """One line on the human's load this week: per bucket the hours used of its budget, and for the buckets whose ids
+    are in `hot` (those of the task just added) also the open tasks and the hours they ask for; then the unbudgeted
+    "other" bucket."""
+    parts = []
+    for g in week["buckets"]:
+        if g["id"] == bg.OTHER:
+            continue
+        text = f"{g['label']} {_hours(g['measured_minutes'])} of {_hours(g['budget_minutes'])} h"
+        if g["id"] in hot:
+            text += f" used, {g['open_tasks']} open ({_hours(g['asked_minutes'])} h asked)"
+        parts.append(text)
+    other = next((g for g in week["buckets"] if g["id"] == bg.OTHER), None)
+    if other is not None:
+        text = f"other {_hours(other['measured_minutes'])} h"
+        if bg.OTHER in hot:
+            text += f", {other['open_tasks']} open ({_hours(other['asked_minutes'])} h asked)"
+        parts.append(text)
+    return "the human's load this week: " + "; ".join(parts)
+
+
+def _print_load_line(store, tasks) -> None:
+    """With a budget file in use, one extra line on stderr after `add`'s normal output (stdout is never touched: some agents
+    parse it). Not for the agents' own tasks, never blocks or changes the add, and silent on any failure."""
+    try:
+        tasks = [t for t in tasks if not st.is_agent_task(t)]
+        if not tasks:
+            return
+        week = store.budget_week()
+        if week is None:
+            return
+        cfg = bg.load(store.path)
+        lf = ln.load(store.path)
+        hot = {bg.bucket_of(st._role_of(t.get("line"), lf), cfg) for t in tasks}
+        sys.stdout.flush()  # the normal output first, even when stdout is a pipe
+        print(load_line(week, hot), file=sys.stderr)
+    except Exception:
+        pass
 
 
 def _statuses(spec):
@@ -167,7 +286,7 @@ def _statuses(spec):
 
 
 def cmd_list(store, args):
-    tasks = store.list(_statuses(args.status), args.project)
+    tasks = store.list(_statuses(args.status), args.project, line=args.line, kind=args.kind)
     if args.json:
         _out(tasks)
         return 0
@@ -194,6 +313,14 @@ def _fmt_task(t, events):
     L.append(f"{t['id']}  [{t['status']}]  {t['project']}: {t['title']}")
     if t["key"]:
         L.append(f"key:        {t['key']}")
+    if t.get("line") or t.get("kind"):
+        bits = []
+        if t.get("line"):
+            extra = [x for x in (t.get("line_group"), t.get("line_role")) if x]
+            bits.append(f"line {t['line']}" + (f" ({', '.join(extra)})" if extra else ""))
+        if t.get("kind"):
+            bits.append(f"kind {t['kind']}")
+        L.append("            " + " | ".join(bits))
     meta = [f"priority {t['priority']}"]
     if t["minutes"] is not None:
         meta.append(f"~{t['minutes']} min")
@@ -203,6 +330,10 @@ def _fmt_task(t, events):
     L.append("            " + " | ".join(meta))
     if t["why"]:
         L.append(f"why:        {t['why']}")
+    if t.get("tried"):
+        L.append(f"tried:      {t['tried']}")
+    if t.get("call_windows"):
+        L.append(f"call times: {', '.join(t['call_windows'])} ({settings.tz_name()}; shown in To do only then)")
     if t["waiting_on"]:
         L.append(f"waiting on: {t['waiting_on']}")
     if t.get("upload"):
@@ -215,6 +346,22 @@ def _fmt_task(t, events):
         for i, s in enumerate(t["steps"]):
             mark = "x" if i in t["steps_done"] else " "
             L.append(f"  {i + 1}. [{mark}] {s['text']}")
+            if s.get("choices"):
+                picked = t.get("answers", {}).get(i, [])
+                L.append("       choices" + (" (any number)" if s.get("multi") else "") + ":")
+                for ch in s["choices"]:
+                    L.append(f"         ({'*' if ch in picked else ' '}) {ch}")
+                for own in (x for x in picked if x not in s["choices"]):
+                    L.append(f"         (*) own answer: {own}")
+            if s.get("approve"):
+                a = t.get("answers", {}).get(i)
+                dec = a.get("decision") if isinstance(a, dict) else "pending"
+                L.append("       approve this exact text" + (f" to {s['to']}" if s.get("to") else "")
+                         + (f", subject {s['subject']!r}" if s.get("subject") else "")
+                         + (f", not before {s['not_before']}" if s.get("not_before") else "") + ":")
+                L.append("       decision: " + {"as_written": "approved as written", "changed": "approved with their changes (see `ftask approved`)",
+                                                "refused": "NOT to be sent", "stale": "withdrawn: the text or link changed, or the task was cancelled, after they decided",
+                                                "pending": "waiting for them"}.get(dec, str(dec)))
             if s.get("upload"):
                 L.append("       file wanted: " + (s.get("label") or "a file")
                          + (f"  (accept: {s['accept']})" if s.get("accept") else ""))
@@ -225,6 +372,15 @@ def _fmt_task(t, events):
                 L.append(f"       value: {vlines[0]}")
                 for extra in vlines[1:]:
                     L.append(f"              {extra}")
+    if t.get("thread"):
+        L.append("thread (human messages and agent replies):" + (
+            f"  [{t['unread_replies']} reply unread by the human]" if t.get("unread_replies") else ""))
+        for m in t["thread"]:
+            who = "human" if m["kind"] == "message" else f"{m['by']} (agent)"
+            lines = m["text"].split("\n")
+            L.append(f"  {m['at']}  {who}: {lines[0]}")
+            for extra in lines[1:]:
+                L.append(f"      {extra}")
     if t["note"]:
         L.append(f"note ({t['note_at']}):")
         for ln in t["note"].split("\n"):
@@ -242,7 +398,7 @@ def _fmt_task(t, events):
 
 def _fmt_file(f):
     where = "" if f["step"] is None else f" step {f['step']}"
-    arrow = "human -> agent" if f["direction"] == HUMAN else "agent -> human"
+    arrow = "human -> agent" if f["direction"] == "founder" else "agent -> human"
     lab = f"  \"{f['label']}\"" if f["label"] else ""
     return [f"  #{f['id']} [{arrow}{where}] {f['name']}  {fs.format_size(f['size'])}  {f['created_at']}  "
             f"by {f['uploaded_by']}{lab}", f"       {f['path']}"]
@@ -255,6 +411,15 @@ def _detail(e):
         return f"step {d.get('step')} {'ticked' if d.get('done') else 'unticked'}: {d.get('text', '')}"
     if k == "note":
         return json.dumps(d.get("note", ""), ensure_ascii=False)
+    if k in ("message", "reply", "handled"):
+        return json.dumps(d.get("text", ""), ensure_ascii=False)
+    if k == "read":
+        return "(replies seen)"
+    if k == "used":
+        return f"step {d.get('step')} used (sha256 {str(d.get('sha256'))[:12]})" + (f": {d['note']}" if d.get("note") else "")
+    if k == "answer":
+        chosen = d.get("chosen") or []
+        return f"step {d.get('step')}: " + (", ".join(chosen) if chosen else "(answer cleared)")
     if k == "updated":
         return "fields: " + ", ".join(d.get("fields", []))
     if k == "created":
@@ -272,18 +437,48 @@ def _detail(e):
 
 def cmd_show(store, args):
     t = store.get(args.ref)
+    try:
+        # an agent reading a task with a new message from the human: the board shows Seen under it
+        who = getattr(args, "by", None) or os.environ.get("FTASK_BY") or derived_actor()
+        if who != "cli" and store.mark_seen(t["id"], who):  # 'cli' = a person at a terminal, not an agent
+            t = store.get(t["id"])
+    except Exception:
+        pass  # reading must never fail because the mark could not be written
     events = store.task_events(t["id"])
     if args.json:
         t["events"] = events
+        t["measured_seconds"] = st.time_spent(events)
         _out(t)
     else:
         print(_fmt_task(t, events))
     return 0
 
 
+def _evidence_check(store, args, actor):
+    """Done means checked: an agent build is marked done only with --evidence (what was checked and what it showed);
+    the evidence goes into the note."""
+    ev = (getattr(args, "evidence", None) or "").strip()
+    t = store.get(args.ref)
+    if ev:
+        stamp = datetime.now().strftime("%d %b %H:%M")
+        line = f"{stamp} evidence ({actor}): {ev}"
+        store.add_to_note(t["id"], line, actor=actor)
+        return 0
+    if st.is_agent_task(t) and (t.get("size") or "chore") == "build" and actor != "founder":
+        msg = (f"{t.get('key') or t['id']} is an agent build: mark it done with --evidence \"what you checked and what it "
+               "showed\" (tests, the real use, the review)")
+        print(f"{PROG}: {msg}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def _simple_status(status, past):
     def run(store, args):
         wo = getattr(args, "on", None)
+        if status == "done":
+            rc = _evidence_check(store, args, _actor(args))
+            if rc:
+                return rc
         r = store.set_status(args.ref, status, actor=_actor(args), waiting_on=wo)
         t = r["task"]
         print(f"{t['id']} {'is now ' + past if r['changed'] else 'already ' + past}")
@@ -291,10 +486,242 @@ def _simple_status(status, past):
     return run
 
 
+def _qline(t):
+    extra = []
+    if t.get("defers"):
+        extra.append(f"put off {t['defers']}x")
+    if t.get("claimed_by"):
+        extra.append(f"claimed by {t['claimed_by']}")
+    if t.get("status") == "waiting" and t.get("waiting_on"):
+        extra.append(t["waiting_on"][:60])
+    return (f"{t['id']}  {t.get('lane') or 'general':<16} {t.get('size') or 'chore':<9} {t['title'][:90]}"
+            + (f"  [{'; '.join(extra)}]" if extra else ""))
+
+
+def _transcript_tokens(path):
+    """(input incl. cache writes, output) summed over a Claude Code transcript, each message counted once. Never raises."""
+    tin = tout = 0
+    seen = set()
+    try:
+        with open(path, errors="replace") as fh:
+            for ln in fh:
+                if '"output_tokens"' not in ln:
+                    continue
+                try:
+                    m = json.loads(ln).get("message") or {}
+                except ValueError:
+                    continue
+                u, mid = m.get("usage") or {}, m.get("id")
+                if not u or mid in seen:
+                    continue
+                seen.add(mid)
+                tin += (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+                tout += u.get("output_tokens") or 0
+    except OSError:
+        return None, None
+    return tin, tout
+
+
+def cmd_run(store, args):
+    """Agent runs: written by Claude Code hooks and the lane runner."""
+    a = args.action
+    if a == "start":
+        r = store.run_start(args.session, kind=args.kind, seat=args.seat, lane=args.lane, model=args.model,
+                            cwd=args.cwd or os.getcwd(), pane=args.pane, actor=args.actor or derived_actor(os.environ, os.getcwd()),
+                            source=args.source, prev_session=args.prev)
+        _out(r) if args.json else print(f"run {r['session'][:8]} {r['kind']} started")
+        return 0
+    if a in ("compact", "push"):
+        n = store.run_bump(args.session, "compactions" if a == "compact" else "pushes")
+        _out({"session": args.session, a: n}) if args.json else print(n)
+        return 0
+    if a == "end":
+        tin, tout = _transcript_tokens(args.transcript) if args.transcript else (None, None)
+        r = store.run_end(args.session, reason=args.reason or "other", tokens_in=tin, tokens_out=tout, note=args.note)
+        if r is None:
+            print(f"no run {args.session}")
+            return 1
+        _out(r) if args.json else print(f"run {r['session'][:8]} ended ({r['end_reason']})"
+                                         + (f"; released {', '.join(r['released'])}" if r["released"] else ""))
+        return 0
+    if a == "list":
+        rows = store.runs(since=st.parse_since(args.since) if args.since else None, open_only=args.open, limit=args.limit)
+        if args.json:
+            _out(rows)
+            return 0
+        for r in rows:
+            print(f"{r['session'][:8]} {r['kind']:<9} {(r['seat'] or r['lane'] or '-'):<16} {r['started_at'][:16]} "
+                  f"{(r['ended_at'] or 'open')[:16]:<16} {(r['end_reason'] or ''):<10} c={r['compactions']} "
+                  f"push={r['pushes']} tasks={r['tasks_touched']}/{r['tasks_done']} out={r['tokens_out'] or '-'}")
+        return 0
+    if a == "stats":
+        r = store.run_stats(st.parse_since(args.since or "7d"))
+        if args.json:
+            _out(r)
+            return 0
+        for k, v in sorted(r.items()):
+            print(f"{k:<10} runs {v['runs']:>4} (open {v['open']}), median {v['median_hours']} h, 2+ compactions "
+                  f"{v['over_2_compactions']}, rotated {v['rotated']}, pushes {v['pushes']}, tasks {v['tasks_touched']} "
+                  f"touched / {v['tasks_done']} done, output tokens per task done {v['tokens_out_per_task_done']}")
+        return 0
+    return 2
+
+
+def cmd_agent(store, args):
+    """The agents' own queue."""
+    actor = _actor(args) if args.action not in ("queue", "stats") else None
+    a = args.action
+    if a == "queue":
+        q = store.agent_queue(args.lane)
+        if args.json:
+            _out(q)
+            return 0
+        print(f"{'LANE':<18}{'OPEN':>5}{'CLAIMED':>8}{'PARKED':>7}{'CHRONIC':>8}{'BUILD':>6}{'WATCH':>6}")
+        for ln_, b in sorted(q["lanes"].items()):
+            print(f"{ln_:<18}{b['open']:>5}{b['claimed']:>8}{b['waiting']:>7}{b['chronic']:>8}{b['build']:>6}{b['watch']:>6}")
+        due = [t for t in q["tasks"] if t["status"] == "open"]
+        chronic = [t for t in q["tasks"] if t["defers"] >= st.DEFER_CAP and t["status"] != "open"]
+        if due:
+            print("\ndue now:")
+            for t in due[: args.limit]:
+                print("  " + _qline(t))
+        if chronic:
+            print(f"\nput off {st.DEFER_CAP}+ times (next time due: do it, promote it or drop it):")
+            for t in chronic[: args.limit]:
+                print("  " + _qline(t))
+        return 0
+    if a == "stats":
+        r = store.agent_stats(st.parse_since(args.since))
+        if args.json:
+            _out(r)
+            return 0
+        cols = ("created", "claimed", "done", "cancelled", "defers", "handled", "founder_cancelled")
+        print(f"{'ACTOR':<34}" + "".join(f"{c[:10]:>11}" for c in cols))
+        rows = sorted(r["actors"].items(), key=lambda kv: -(kv[1]["done"] + kv[1]["handled"] + kv[1]["created"]))
+        for name, v in rows:
+            print(f"{name[:33]:<34}" + "".join(f"{v[c]:>11}" for c in cols))
+        print("\nfounder_cancelled = human tasks this actor made that the human cancelled (asks they did not want).")
+        return 0
+    if a == "next":
+        lane = args.lane or "general"
+        t = store.next_agent_task(lane, actor=actor, minutes=args.minutes,
+                                  sizes=tuple(args.sizes.split(",")) if args.sizes else ("chore", "recurring"),
+                                  force=args.force)
+        if t is None:
+            print(f"nothing due in lane {lane}")
+            return 1
+        if args.json:
+            _out(t)
+        else:
+            print(_qline(t))
+            print(f"claimed by {t['claimed_by']} until {t['claim_until']}; when finished: ftask done {t['id']}  "
+                  f"(or ftask agent defer {t['id']} --until YYYY-MM-DD --reason '...')")
+        return 0
+    if a == "claim":
+        t = store.claim(args.ref, actor=actor, minutes=args.minutes, force=args.force)
+        print(f"{t['id']} claimed by {t['claimed_by']} until {t['claim_until']}")
+        return 0
+    if a == "release":
+        t = store.release(args.ref, actor=actor)
+        print(f"{t['id']} released")
+        return 0
+    if a == "defer":
+        if not args.until or not args.reason:
+            raise st.ValidationError("defer needs --until YYYY-MM-DD and --reason TEXT")
+        try:
+            datetime.strptime(args.until, "%Y-%m-%d")
+        except ValueError:
+            raise st.ValidationError("--until must be a date, YYYY-MM-DD") from None
+        r = store.set_status(args.ref, "waiting", actor=actor, waiting_on=settings.deferred_waiting_on(args.until),
+                             defer_reason=args.reason)
+        t = r["task"]
+        print(f"{t['id']} parked until {args.until}" + (f" (put off {t['defers']}x)" if t.get("defers") else ""))
+        return 0
+    if a == "promote":
+        t = store.promote(args.ref, actor=actor, size=args.size or "build", lane=args.lane_to)
+        print(f"{t['id']} is now size {t['size']}, lane {t['lane'] or 'general'}")
+        return 0
+    if a == "drop":
+        if not args.reason:
+            raise st.ValidationError("drop needs --reason TEXT (it goes on the task and in the human's notice)")
+        t = store.get(args.ref)
+        if not st.is_agent_task(t):
+            raise st.ValidationError(f"{args.ref} is a human task; drop is for agent tasks")
+        store.add_to_note(t["id"], f"Dropped by {actor}: {args.reason}", actor=actor)
+        store.set_status(t["id"], "cancelled", actor=actor)
+        if not args.quiet:
+            # a notice the human must see: not in the agent project or under the agent key part (the board hides those)
+            owner = settings.key_without_agent_part(t["key"] or "") or "ftask"
+            store.upsert({"project": "Agent queue notices", "title": f"Done for you: dropped '{t['title'][:120]}'",
+                          "key": f"{owner}/agent-queue/dropped-{t['id']}", "kind": "notice", "minutes": 0,
+                          "line": t.get("line") or settings.get()["default_line"] or None,
+                          "why": f"{args.reason} (put off {t.get('defers') or 0} times). Undo this and it comes back.",
+                          "created_by": actor}, actor=actor)
+        print(f"{t['id']} dropped")
+        return 0
+    raise UsageError(f"unknown agent action {a}")
+
+
 def cmd_note(store, args):
     text = " ".join(args.text) if args.text != ["-"] else sys.stdin.read()
     r = store.set_note(args.ref, text, actor=_actor(args))
     print(f"{r['task']['id']} note {'saved' if r['changed'] else 'unchanged'}")
+    return 0
+
+
+def cmd_reply(store, args):
+    text = " ".join(args.text) if args.text != ["-"] else sys.stdin.read()
+    r = store.add_reply(args.ref, text, actor=_actor(args))
+    t = r["task"]
+    print(f"{t['id']} reply sent (task stays {t['status']})")
+    return 0
+
+
+def cmd_ask_pick(store, args):
+    from . import ask
+    print(ask.pick(store, args.ref)["line"] or "")
+    return 0
+
+
+def cmd_delivered(store, args):
+    store.record_delivery(args.ref, args.how, args.upto)
+    return 0
+
+
+def cmd_ask_route(store, args):
+    from . import ask
+    store.ask_route(args.ref, args.how, ask.ACTOR, seat=args.seat, session=args.session, pane=args.pane)
+    return 0
+
+
+def cmd_handled(store, args):
+    text = " ".join(args.text) if args.text != ["-"] else sys.stdin.read()
+    r = store.add_handled(args.ref, text, actor=_actor(args))
+    t = r["task"]
+    print(f"{t['id']} handled (task stays {t['status']})")
+    return 0
+
+
+def cmd_unhandled(store, args):
+    since = st.parse_since(args.since) if args.since else None
+    older = 0
+    if args.older_than:
+        m = st._REL.match(args.older_than.strip())
+        if not m:
+            raise st.ValidationError("--older-than takes a duration like 30m, 2h, 1d")
+        older = int(m.group(1)) * st._REL_UNITS[m.group(2)]
+    rows = store.unhandled(since, older)
+    if args.json:
+        _out(rows)
+        return 0
+    if not rows:
+        print("(every human close and message has been handled)")
+        return 0
+    for r in rows:
+        what = "message" if r["founder_kind"] == "message" else r["founder_kind"]
+        print(f"{r['id']}  [{r['status']}]  {r['project']}: {r['title']}" + (f"  <{r['key']}>" if r["key"] else ""))
+        print(f"  human {what} at {r['founder_at']} (seq {r['founder_seq']}); by {r['created_by']}; "
+              f"owner cwd {r['owner'].get('cwd', '?')}")
     return 0
 
 
@@ -314,8 +741,10 @@ def cmd_notes(store, args):
         print(head)
         if r["closed_at"]:
             print(f"  {r['status']} at {r['closed_at']}  ({r['steps_done']}/{r['steps_total']} steps ticked)")
+        for a in r.get("answers", []):
+            print(f"  answered step {a['step']} ({a['question']}): {', '.join(a['chosen'])}")
         if r["note"]:
-            print(f"  note ({r['note_at']}):")
+            print(f"  note ({r['note_at']}, by {'the human' if r['note_by'] == 'founder' else r['note_by']}):")
             for ln in r["note"].split("\n"):
                 print(f"    {ln}")
     return 0
@@ -352,8 +781,8 @@ def cmd_wait(store, args):
         raise st.ValidationError("give either ID|KEY or --key-prefix, not both")
     if not args.ref and not args.key_prefix:
         raise st.ValidationError("give a task ID|KEY or --key-prefix (or --on TEXT to mark the task waiting)")
-    if args.timeout is not None and args.timeout < 0:
-        raise st.ValidationError("--timeout must be >= 0")
+    if args.timeout is not None and not 0 <= args.timeout < 1e9:      # also refuses nan
+        raise st.ValidationError("--timeout must be a number of seconds, 0 or more")
     res = waiting.wait(store, ref=args.ref, key_prefix=args.key_prefix, kind=args.for_kind or "any",
                        since=args.since, timeout=args.timeout)
     code = waiting.EXIT_TIMEOUT if res["timeout"] else 0
@@ -376,6 +805,10 @@ def cmd_wait(store, args):
                   f"{('<' + e['task_key'] + '> ') if e.get('task_key') else ''}{tt} -- {_detail(e)}")
             if e["kind"] == "upload" and e["detail"].get("path"):
                 print(f"  file: {e['detail']['path']}")
+            if e["kind"] == "message":
+                for ln in (e["detail"].get("text") or "").split("\n"):
+                    print(f"  | {ln}")
+                print(f'  reply with: ftask reply {e.get("task_key") or e["task_id"]} "..."')
             if e["kind"] == "note":
                 for ln in (e["detail"].get("note") or "(note cleared)").split("\n"):
                     print(f"  | {ln}")
@@ -407,7 +840,7 @@ def cmd_files(store, args):
         raise st.ValidationError("give a task or --all, not both")
     if not args.ref and not args.all:
         raise st.ValidationError("give a task ID|KEY, or --all for every task")
-    files = store.list_files(args.ref, HUMAN if args.from_founder else None)
+    files = store.list_files(args.ref, "founder" if args.from_founder else None)
     if args.json:
         _out(files)
         return 0
@@ -421,7 +854,7 @@ def cmd_files(store, args):
 
 
 def cmd_detach(store, args):
-    f = store.remove_file(args.file_id, ref=args.ref, actor=_actor(args))
+    f = store.remove_file(args.file_id, ref=args.ref, actor=_actor(args), only_direction="agent")
     print(f"removed #{f['id']} {f['name']}")
     return 0
 
@@ -433,6 +866,12 @@ def cmd_hook_run(store, args):
 
 
 def cmd_backup(store, args):
+    if args.rotate:
+        r = store.backup_rotate(args.rotate, keep=args.keep)
+        print(r["path"])
+        for old in r["removed"]:
+            print("removed", old)
+        return 0
     dest = args.dest or f"{store.path}.{st.now().replace(':', '').replace('.', '')}.bak"
     print(store.backup(dest))
     return 0
@@ -443,17 +882,164 @@ def cmd_path(store, args):
     return 0
 
 
+def _fmt_minutes(x):
+    return f"{x:.1f}".rstrip("0").rstrip(".") if isinstance(x, float) else str(x)
+
+
+def cmd_stats(store, args):
+    since = st.parse_since(args.since) if args.since else None
+    res = store.stats(since, args.by)
+    if args.by == "role" and not res["lines_file"]:
+        print(f"{PROG}: note: no lines file in use (set FTASK_LINES), so every task is 'unassigned'", file=sys.stderr)
+    if args.json:
+        _out(res)
+        return 0
+    rows = [[res["by"].upper(), "TASKS", "EST_MIN", "MEASURED_MIN", "RATIO"]]
+    for g in res["groups"] + [res["total"]]:
+        rows.append([g["group"], str(g["tasks"]), str(g["estimated_minutes"]), _fmt_minutes(g["measured_minutes"]),
+                     "-" if g["ratio"] is None else f"{g['ratio']:.2f}"])
+    if len(rows) == 2:
+        print(f"(no tasks closed by the human since {res['since']})")
+    widths = [max(len(r[i]) for r in rows) for i in range(5)]
+    for n, r in enumerate(rows):
+        if n == len(rows) - 1 and n > 1:
+            print("  ".join("-" * w for w in widths))
+        print("  ".join(r[0].ljust(widths[0]) if i == 0 else r[i].rjust(widths[i]) for i in range(5)))
+    return 0
+
+
+def cmd_budget(store, args):
+    week = store.budget_week()
+    if week is None:
+        if args.json:
+            _out({"active": False})
+        else:
+            print(f"{PROG}: no budget file in use (set FTASK_BUDGET to a file, see docs/REFERENCE.md, Optional files)", file=sys.stderr)
+        return 0
+    if args.json:
+        _out(week)
+        return 0
+    rows = [["BUCKET", "BUDGET_H", "USED_H", "LEFT_H", "OPEN", "ASKED_H"]]
+    for g in week["buckets"] + [week["total"]]:
+        rows.append([g["label"], "-" if g["budget_minutes"] is None else _hours(g["budget_minutes"]), _hours(g["measured_minutes"]),
+                     "-" if g["left_minutes"] is None else _hours(g["left_minutes"]), str(g["open_tasks"]), _hours(g["asked_minutes"])])
+    widths = [max(len(r[i]) for r in rows) for i in range(6)]
+    for n, r in enumerate(rows):
+        if n == len(rows) - 1:
+            print("  ".join("-" * w for w in widths))
+        print("  ".join(r[0].ljust(widths[0]) if i == 0 else r[i].rjust(widths[i]) for i in range(6)))
+    print(f"week {week['week_start'][:10]} to {week['week_end'][:10]} (Monday to Monday, {settings.tz_name()}); budget file {week['path']}")
+    return 0
+
+
+def _decision_text(info) -> str:
+    return {"as_written": "approved as written", "changed": "approved with their changes", "refused": "NOT to be sent (refused)",
+            "pending": "not decided yet", "stale": "withdrawn: the text or link changed, or the task was cancelled, after they decided"}.get(info["decision"], info["decision"])
+
+
+def _not_ready_reason(info) -> str:
+    if info["used"]:
+        return f"already used ({info['used_at']} by {info['used_by']})"
+    if not info["approved"]:
+        return _decision_text(info)
+    if not info["intact"]:
+        return "the stored approval does not match its hash"
+    if info["status"] == "cancelled":
+        return "the task was cancelled"
+    if not info["not_before_passed"]:
+        return f"not before {info['not_before']}"
+    return ""
+
+
+def cmd_approved(store, args):
+    if args.step is not None and args.step < 1:
+        raise st.ValidationError("step is 1-based (as in `ftask show`)")
+    if args.text_only and args.step is None:
+        raise st.ValidationError("--text-only needs the step number: ftask approved KEY N --text-only")
+    if args.text_only and args.json:
+        raise st.ValidationError("--text-only and --json cannot be combined")
+    rows = store.approvals(args.ref, None if args.step is None else args.step - 1)
+    if args.text_only:
+        info = rows[0]
+        reason = _not_ready_reason(info) if not (
+            info["approved"] and info["intact"] and info["not_before_passed"] and info["status"] != "cancelled") else ""
+        if reason:
+            print(f"{PROG}: step {info['step']} of {info['key'] or info['task_id']} is not approved for use: {reason}", file=sys.stderr)
+            return 1
+        sys.stdout.flush()
+        sys.stdout.buffer.write(info["text"].encode("utf-8"))   # exactly the approved text: no newline added, nothing else
+        sys.stdout.buffer.flush()
+        return 0
+    if args.json:
+        _out(rows)
+        return 0
+    if not rows:
+        print("(this task has no approve steps)")
+        return 0
+    for n, info in enumerate(rows):
+        if n:
+            print()
+        print(f"{info['key'] or info['task_id']}  step {info['step']}: {info['step_text']}")
+        print(f"  decision:   {_decision_text(info)}" + (f"  ({info['decided_at']})" if info["decided_at"] and info["decision"] != "stale" else ""))
+        if info["to"]:
+            print(f"  to:         {info['to']}")
+        if info["subject"]:
+            print(f"  subject:    {info['subject']}")
+        if info["sha256"]:
+            print(f"  sha256:     {info['sha256']}")
+        if info["not_before"]:
+            print(f"  not before: {info['not_before']}" + ("" if info["not_before_passed"] else "  (not yet)"))
+        reason = _not_ready_reason(info)
+        print("  ready:      " + ("yes" if info["ready"] else "no, " + reason))
+    return 0
+
+
+def cmd_ready(store, args):
+    rows = [r for r in store.approvals() if r["ready"]]
+    if args.json:
+        _out(rows)
+        return 0
+    if not rows:
+        print("(no approved text is waiting to be used)")
+        return 0
+    for r in rows:
+        print(f"{r['key'] or r['task_id']}  step {r['step']}  to {r['to'] or '-'}  subject {r['subject'] or '-'}  sha256 {r['sha256'][:12]}"
+              f"  approved {r['decided_at']} ({r['decision']})")
+    return 0
+
+
+def cmd_used(store, args):
+    if args.step < 1:
+        raise st.ValidationError("step is 1-based (as in `ftask show`)")
+    r = store.mark_used(args.ref, args.step - 1, args.note or "", actor=_actor(args))
+    a = r["approval"]
+    print(f"{a['key'] or a['task_id']} step {args.step} " + ("marked used" if r["changed"] else "was already marked used"))
+    return 0
+
+
+def cmd_backfill_lines(store, args):
+    mapping = _load_json(args.map)
+    res = store.backfill_lines(mapping, dry_run=args.dry_run)
+    if res["unknown_lines"]:
+        print(f"{PROG}: warning: not in the lines file: {', '.join(res['unknown_lines'])}", file=sys.stderr)
+    print(("dry run, nothing changed: " if res["dry_run"] else "") + f"{res['changed']} task(s) "
+          + ("would get" if res["dry_run"] else "got") + " a line")
+    print(f"  by key prefix:        {res['set_by_key_prefix']}")
+    print(f"  by project:           {res['set_by_project']}")
+    print(f"  already had a line:   {res['already_had_line']}")
+    print(f"  still without a line: {res['left_without_line']}")
+    return 0
+
+
 def cmd_serve(store, args):
     from . import server
-
-    def ready(url):
-        if args.open:
-            import webbrowser
-            webbrowser.open(url)
     return server.serve(store.path, args.host, args.port, allow_hosts=args.allow_host,
-                        max_upload=int(args.max_upload_gb * 1024 ** 3) if args.max_upload_gb else None,
-                        on_ready=ready)
+                        max_upload=int(args.max_upload_gb * 1024 ** 3) if args.max_upload_gb else None)
 
+
+# --------------------------------------------------------------------------
+# parser
+# --------------------------------------------------------------------------
 
 def cmd_snippet(store, args):
     from importlib import resources
@@ -461,44 +1047,57 @@ def cmd_snippet(store, args):
     return 0
 
 
+def cmd_mcp(store, args):
+    from . import mcp
+    return mcp.serve(store.path)
+
+
 def cmd_service(store, args):
     from . import service
     manager = args.manager or service.default_manager()
     if args.action == "install":
-        return service.install(manager, args.host, args.port, args.print, start=not args.no_start)
+        return service.install(manager, args.host, args.port, args.print, start=not args.no_start,
+                               allow_hosts=args.allow_host)
     if args.action == "uninstall":
         return service.uninstall(manager)
     return service.status(manager)
 
 
-# --------------------------------------------------------------------------
-# parser
-# --------------------------------------------------------------------------
-
 def _by_parent():
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--by", metavar="LABEL", help="who is making this change, recorded in history "
-                   "(default: $FTASK_BY or 'cli'), e.g. 'shop/claude'")
+                   "(default: $FTASK_BY, else '<folder>/claude#<session>' inside a Claude session, else 'cli'), e.g. 'shop/claude'")
     return p
 
 
+class _Parser(argparse.ArgumentParser):
+    """A mistyped command gets a short answer, not the list of every command (with the internal ones in it)."""
+
+    def error(self, message):
+        m = re.match(r"argument COMMAND: invalid choice: '?([^' ]*)", message)
+        if m:
+            near = difflib.get_close_matches(m[1], [c for c in self.commands if not c.startswith("_")], 1)
+            message = f"there is no command '{m[1]}'" + (f"; did you mean `{PROG} {near[0]}`?" if near else f"; `{PROG} --help` lists them")
+        super().error(message)
+
+
 def build_parser():
-    ap = argparse.ArgumentParser(
+    ap = _Parser(
         prog=PROG,
-        description="Task inbox for AI agents: agents hand the human exact steps; the human works through them in a browser.",
+        description="Task inbox for AI agents: agents hand you exact steps; you work through them in a browser or on your phone.",
         epilog=EPILOG_MAIN,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    ap.add_argument("--db", metavar="PATH", help="SQLite file (default: $FTASK_DB or the platform data folder, see `ftask path`)")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    ap.add_argument("--db", metavar="PATH", help="SQLite file (default: $FTASK_DB or the per-user data directory (see 'ftask path'))")
     sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
-    sub.required = True
+    ap.commands = sub.choices
     by = _by_parent()
     raw = argparse.RawDescriptionHelpFormatter
 
     p = sub.add_parser("add", parents=[by], formatter_class=raw, help="add a task (or update the one with the same --key)",
         description="Add a task. With --key, an existing task with that key is updated in place instead of duplicated "
-                    "(human's ticked steps and note are kept unless the number of steps changes). "
+                    "(the human's ticked steps and note are kept unless the number of steps changes). "
                     "A done/cancelled task is only reopened with --reopen.",
         epilog="""\
 examples:
@@ -507,26 +1106,40 @@ examples:
       --step "Open the webhook page" --link https://dashboard.stripe.com/webhooks \\
       --step "Paste the endpoint URL" --value "https://api.example.com/hooks/stripe" \\
       --step "Tick 'checkout.session.completed'"
-  ftask add --project Shop --title "Wait for review" --waiting-on "App store review (24-72h)"
+  ftask add --project Books --title "Wait for review" --waiting-on "Amazon review (24-72h)"
   ftask add --json task.json
   echo '{"project":"Shop","title":"x","steps":[{"text":"do it","value":"a\\nb"}]}' | ftask add --json -
 
---step starts a new step; the --value / --link / --upload / --accept / --label that follow attach to that step.
-JSON fields: project, title, why, minutes, priority, key, waiting_on, created_by, notify_cmd,
+--step starts a new step; the --value / --link / --upload / --accept / --label / --choice / --multi that follow
+attach to that step.
+JSON fields: project, title, why, minutes, priority, key, waiting_on, created_by, notify_cmd, line, kind,
 upload/accept/upload_label (task-level file request),
-steps:[{text, value?, link?, upload?, accept?, label?, attach?}]. A JSON array adds several tasks.
+steps:[{text, value?, link?, upload?, accept?, label?, attach?, choices?, multi?,
+        approve?:true (with value), to?, subject?, not_before?}]. A JSON array adds several tasks.
 "attach": "/path/to/file" (or a list) copies the file in for the human to download.
 
 file request:
-  ftask add --project Shop --title "Send the screen recording" --key shop/rec \\
+  ftask add --project Books --title "Send the screen recording" --key books/rec \\
       --step "Record the checkout flow" --step "Attach it here" --upload --accept "video/*" --label "Screen recording"
+
+approve an exact text (an email: the human reads it in an editable box and approves it as written, approves their own changes, or says
+not to send it; `value` is the text, `--to` / `--subject` are shown above it, `--not-before` is the time before which it must not be
+used; then `ftask approved KEY N` / `ftask ready` / `ftask used KEY N` -- ftask sends nothing itself):
+  ftask add --project Studio --title "Approve the reply to Sam" --key studio/sam-reply \\
+      --step "Approve this email" --value "Hi Sam, ..." --approve --to sam@example.com --subject "Re: the pilot" \\
+      --not-before 2026-12-08T09:00:00Z
+
+multiple-choice question (the human clicks one; --multi lets them pick several; answering ticks the step):
+  ftask add --project Stream --title "Pick the stream night" --key stream/night \
+      --step "Which night?" --choice "Sunday 19:00" --choice "Saturday 20:00" --choice "No fixed night"
+  read the answer: ftask show KEY (answers are pushed to hooks/wait as 'answer' events)
 """)
-    p.add_argument("--project", help="project label, e.g. Website, Shop, 'Mobile app'")
+    p.add_argument("--project", help="project label, e.g. Shop, 'Watch faces', Books")
     p.add_argument("--title", help="short imperative title")
     p.add_argument("--why", help="one or two sentences: why the human must do this")
     p.add_argument("--minutes", type=str, help="estimate in minutes")
     p.add_argument("--priority", type=str, help="integer, lower = sooner (default 100)")
-    p.add_argument("--key", help="idempotency key, e.g. website/renew-domain")
+    p.add_argument("--key", help="idempotency key, e.g. acme/shop/resubmit-listing")
     p.add_argument("--waiting-on", dest="waiting_on", help="makes the task 'waiting' (not actionable yet)")
     p.add_argument("--step", action=_StepAction, dest="step", metavar="TEXT", help="add a step (repeatable)")
     p.add_argument("--value", action=_StepAction, dest="value", metavar="TEXT",
@@ -538,18 +1151,107 @@ file request:
                    help="file picker filter for an upload step, e.g. 'video/*,.csv' (advisory)")
     p.add_argument("--label", action=_StepAction, dest="label", metavar="TEXT",
                    help="short name of the file wanted, e.g. 'Screen recording' (upload steps)")
+    p.add_argument("--choice", action=_StepAction, dest="choice", metavar="TEXT",
+                   help="an option for the preceding --step, making it a multiple-choice question (repeat, 2-20)")
+    p.add_argument("--multi", action=_StepAction, dest="multi", nargs=0,
+                   help="the preceding question step accepts several choices")
+    p.add_argument("--approve", action=_StepAction, dest="approve", nargs=0,
+                   help="the preceding --step (which has a --value, the exact text) asks the human to approve that text: "
+                        "as written, with their changes, or not to be sent; read the result with `ftask approved`")
+    p.add_argument("--to", action=_StepAction, dest="to", metavar="TEXT",
+                   help="for an --approve step: who the text goes to, shown above it (e.g. an email address)")
+    p.add_argument("--subject", action=_StepAction, dest="subject", metavar="TEXT",
+                   help="for an --approve step: the subject line, shown above the text")
+    p.add_argument("--not-before", action=_StepAction, dest="not_before", metavar="ISO",
+                   help="for an --approve step: the time (ISO-8601, UTC if no offset) before which the approved text must not be used")
     p.add_argument("--notify-cmd", dest="notify_cmd", metavar="CMD",
                    help="shell command run (as the current user) whenever the human acts on this task: marks it "
                         "done/cancelled/reopened, ticks a step, writes a note or uploads a file. Event JSON on stdin; "
                         "env FTASK_ID/KEY/EVENT/PROJECT. Runs arbitrary commands: only set it from an agent on this machine. "
                         "'' clears it.")
+    p.add_argument("--line", metavar="ID", help="product line this task belongs to, a short id such as shop "
+                   "(left out on a re-add, the task keeps its line; '' clears it)")
+    p.add_argument("--kind", metavar="KIND", help="what kind of ask this is: " + ", ".join(st.KINDS) + " (same rule as --line)")
+    p.add_argument("--tried", metavar="TEXT",
+                   help="what you tried yourself before handing this over, and why it did not work (one or two sentences); "
+                        "required for a new " + ", ".join(st.TRY_FIRST_KINDS) + " task for the human (shown to them)")
+    p.add_argument("--call-window", metavar="WINDOW", action="append",
+                   help="when this task may show in To do, in the board's time zone (setting timezone): 08:00-08:30 (every day) or 2026-12-17 14:00-14:30 "
+                        "(that day only); repeat for more. Outside them the board lists it under Waiting with its next time "
+                        ". JSON: \"call_windows\". --call-window '' clears them.")
+    p.add_argument("--lane", metavar="LANE", help="agent tasks only: which agent run takes it (chores, inbox, builds, "
+                   "marketplaces, events-seasonal, repo:<name>, ...). JSON: \"lane\"")
+    p.add_argument("--size", metavar="SIZE", help="agent tasks only: " + ", ".join(st.SIZES) + " (default chore). "
+                   "A chore put off " + str(st.DEFER_CAP) + " times may not be put off again. JSON: \"size\"")
+    p.add_argument("--defer-reason", dest="defer_reason", metavar="TEXT",
+                   help="when this add parks an agent task that came due: why it waits (kept on the task and counted)")
     p.add_argument("--json", metavar="FILE|-", help="read the full task (or array of tasks) as JSON")
     p.add_argument("--reopen", action="store_true", help="reopen the task if it is done/cancelled")
     p.set_defaults(func=cmd_add)
 
+    p = sub.add_parser("agent", parents=[by], formatter_class=raw,
+        help="the agents' own queue: queue, next, claim, release, defer, promote, drop, stats",
+        description="Agent tasks (the agent project in settings.json, default 'Agents') as a work queue. Each has a lane (which agent run "
+                    "takes it) and a size (chore, build, watch, recurring). `next` claims the most urgent due task in a "
+                    "lane so two sessions never start the same one. `defer` parks it with a reason and counts it; a chore "
+                    f"put off {st.DEFER_CAP} times may not be put off again: do it, `promote` it, or `drop` it with a reason.",
+        epilog="examples:\n  ftask agent queue\n  ftask agent next --lane chores --by sweep/chores\n"
+               "  ftask agent defer k3m9xq --until 2026-12-18 --reason 'reply not in yet'\n"
+               "  ftask agent promote k3m9xq            # it is a project: lane builds, off the chore list\n"
+               "  ftask agent drop k3m9xq --reason 'superseded by the new price plan'\n  ftask agent stats --since 7d\n")
+    p.add_argument("action", choices=("queue", "next", "claim", "release", "defer", "promote", "drop", "stats"))
+    p.add_argument("ref", nargs="?", metavar="ID|KEY")
+    p.add_argument("--lane", help="next: the lane to take from (default general = no lane set); queue: only this lane")
+    p.add_argument("--sizes", help="next: sizes to take, comma-separated (default chore,recurring)")
+    p.add_argument("--minutes", type=int, default=90, help="next/claim: how long the claim lasts (default 90)")
+    p.add_argument("--force", action="store_true", help="claim: take it even while another claim runs; next: take one "
+                   "more while you still hold a claim (say why in the task's note)")
+    p.add_argument("--until", help="defer: YYYY-MM-DD")
+    p.add_argument("--reason", help="defer/drop: why")
+    p.add_argument("--size", help="promote: build (default), watch or recurring")
+    p.add_argument("--to-lane", dest="lane_to", help="promote: the lane (default builds for a build)")
+    p.add_argument("--quiet", action="store_true", help="drop: no notice on the board")
+    p.add_argument("--since", default="7d", help="stats: since (default 7d)")
+    p.add_argument("--limit", type=int, default=40, help="queue: rows per section (default 40)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_agent)
+
+    p = sub.add_parser("run", formatter_class=raw,
+        help="agent runs: start, compact, push, end, list, stats (written by hooks)",
+        description="One row per agent session: its kind, the area or queue lane it works, model, start "
+                    "and end with a reason, compactions, human pushes received, tokens, and the board tasks it touched "
+                    "and closed (from the session id on events). Your agent's session hooks or scheduler write it.\n\n"
+                    "kinds: seat = a long-lived session that owns one area (--seat names the area); worker = a run "
+                    "started for one job (--lane names its queue lane); responder = a fresh session started to answer "
+                    "a message; other = anything else.",
+        epilog="examples:\n  ftask run list --since 1d\n  ftask run stats --since 7d\n"
+               "  ftask run start --session $ID --kind seat --seat docs --pane %3\n"
+               "  ftask run end --session $ID --reason clear --transcript /path/to/session.jsonl\n")
+    p.add_argument("action", choices=("start", "compact", "push", "end", "list", "stats"))
+    p.add_argument("--session", help="the Claude Code session id")
+    p.add_argument("--kind", default="other", choices=st.RUN_KINDS)
+    p.add_argument("--seat", help="kind seat: the area this session owns")
+    p.add_argument("--lane", help="kind worker: the queue lane it works")
+    p.add_argument("--model")
+    p.add_argument("--cwd")
+    p.add_argument("--pane", help="the terminal pane it runs in (any id your multiplexer uses), for push hooks")
+    p.add_argument("--actor", help="the --by name this run uses (default: derived from folder and session)")
+    p.add_argument("--source", help="start: startup, resume, clear, fork")
+    p.add_argument("--prev", help="start: the session this one replaced (rotation)")
+    p.add_argument("--reason", help="end: why (clear, logout, prompt_input_exit, other, rotated, done, timebox, limit)")
+    p.add_argument("--transcript", help="end: transcript path, to count tokens")
+    p.add_argument("--note")
+    p.add_argument("--since", help="list/stats: since (e.g. 1d, 7d)")
+    p.add_argument("--open", action="store_true", help="list: only runs still open")
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_run)
+
     p = sub.add_parser("list", formatter_class=raw, help="list tasks",
         epilog="examples:\n  ftask list\n  ftask list --project Shop --status done\n  ftask list --status all --json\n")
     p.add_argument("--project", help="only this project (case-insensitive)")
+    p.add_argument("--line", metavar="ID", help="only this product line")
+    p.add_argument("--kind", metavar="KIND", help="only this kind of ask: " + ", ".join(st.KINDS))
     p.add_argument("--status", metavar="S", help="open|waiting|done|cancelled, comma list, 'active' (default: open+waiting) or 'all'")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=cmd_list)
@@ -568,7 +1270,43 @@ file request:
         p = sub.add_parser(name, parents=[by], formatter_class=raw, help=hlp,
                            epilog=f"example:\n  ftask {name} k3m9xq\n")
         p.add_argument("ref", metavar="ID|KEY")
+        if name == "done":
+            p.add_argument("--evidence", help="what you checked and what it showed (added to the note); required for "
+                                              "an agent build")
         p.set_defaults(func=_simple_status(status, past))
+
+    p = sub.add_parser("reply", parents=[by], formatter_class=raw,
+        help="answer the human's chat message on a task (shown in the task's thread on the board)",
+        description="The human can type a message to you on any open task in the board; it reaches the agent that "
+                    "owns the task straight away as an '[ftask] Message from the human ...' prompt. Answer it with "
+                    "this command: the reply appears in the same thread and the task shows an unread-reply badge. A "
+                    "reply never changes the task's status, note or ticks.",
+        epilog="examples:\n  ftask reply acme/shop/resubmit-listing \"Done, the screenshots are 1080px now.\"\n"
+               "  echo \"long reply\" | ftask reply k3m9xq -\n\n"
+               "The actors 'human' and 'founder' are refused here: a message is only written by the human on the web board.\n")
+    p.add_argument("ref", metavar="ID|KEY")
+    p.add_argument("text", nargs="+", metavar="TEXT", help="reply text ('-' reads stdin)")
+    p.set_defaults(func=cmd_reply)
+
+    p = sub.add_parser("handled", parents=[by], formatter_class=raw,
+        help="confirm you acted on the human's close (done/cancelled) or message on a task, and say what you did",
+        description="When the human closes a task or messages you on it, act on it and then record what you did with "
+                    "this command. Until you do, the task is listed by `ftask unhandled`, re-pushed to you, and after "
+                    "that given to a follow-up worker. "
+                    "If nothing was needed, say so ('FYI only, nothing to do'). Never changes the task.",
+        epilog="examples:\n  ftask handled acme/books/upload \"Uploaded both covers; listing live 14:10.\"\n"
+               "  ftask handled k3m9xq \"Cancelled: removed the dated follow-up and the draft.\"\n")
+    p.add_argument("ref", metavar="ID|KEY")
+    p.add_argument("text", nargs="+", metavar="TEXT", help="what you did ('-' reads stdin)")
+    p.set_defaults(func=cmd_handled)
+
+    p = sub.add_parser("unhandled", formatter_class=raw,
+        help="human closes and messages that no agent has confirmed with `ftask handled`",
+        epilog="examples:\n  ftask unhandled\n  ftask unhandled --older-than 30m --json\n  ftask unhandled --since 2d\n")
+    p.add_argument("--since", help="only human actions after this time (ISO or 2h, 7d)")
+    p.add_argument("--older-than", help="only human actions at least this old (30m, 2h)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_unhandled)
 
     p = sub.add_parser("wait", parents=[by], formatter_class=raw,
         help="two uses: --on TEXT marks a task waiting; otherwise blocks until the human acts",
@@ -578,19 +1316,21 @@ file request:
                     "--for done   the task is done or cancelled (answers at once if it already is)\n"
                     "--for note   the human wrote a note\n"
                     "--for upload the human uploaded a file\n"
+                    "--for answer the human answered a multiple-choice step\n"
+                    "--for message the human sent a chat message (always counts, even when notify-on is close)\n"
                     "--for any    any of the above, or the human ticked a step / reopened it (default)\n\n"
                     "Every result prints 'cursor: N'. Pass it back as --since N so nothing is missed between calls "
                     "(with --since, only events after N count). With --on TEXT this command instead marks the task "
                     "as waiting on a third party (the older meaning).",
-        epilog="examples:\n  ftask wait shop/x/y --for done          # run in the background; exits when done\n"
+        epilog="examples:\n  ftask wait acme/x/y --for done          # run in the background; exits when done\n"
                "  ftask wait k3m9xq --for any --timeout 3600 --json\n"
-               "  ftask wait --key-prefix shop/ --for any --since 120\n"
+               "  ftask wait --key-prefix acme/ --for any --since 120\n"
                '  ftask wait k3m9xq --on "Apple review (2-3 days)"   # mark the task as waiting on a third party\n'
                "\nexit codes: 0 event happened | 124 timeout | 3 task not found | 130 interrupted\n"
-               "Human events are those recorded by the web UI (actor 'human'; use --by human on the CLI).\n")
+               "Human events are those recorded by the web board after the human signs in (stored actor 'founder', which the CLI refuses, as it refuses 'human').\n")
     p.add_argument("ref", nargs="?", metavar="ID|KEY")
     p.add_argument("--on", metavar="TEXT", help="mark the task waiting on this (instead of blocking)")
-    p.add_argument("--for", dest="for_kind", choices=("done", "note", "upload", "any"), default=None)
+    p.add_argument("--for", dest="for_kind", choices=("done", "note", "upload", "answer", "message", "any"), default=None)
     p.add_argument("--timeout", type=float, metavar="SECONDS", help="give up after this long (exit 124)")
     p.add_argument("--since", type=int, metavar="CURSOR", help="only events after this cursor (as printed by a previous wait)")
     p.add_argument("--key-prefix", dest="key_prefix", metavar="PREFIX", help="wait on any task whose key starts with this")
@@ -601,7 +1341,7 @@ file request:
         description="Copy a local file into the task's file store. The UI shows a Download link and the full local path "
                     "with a Copy button (for web forms that need the file picked from disk). Attaching the same name "
                     "again replaces the earlier version; identical content is a no-op.",
-        epilog="examples:\n  ftask attach website/invoice ./build/invoice.pdf --label 'Invoice PDF'\n"
+        epilog="examples:\n  ftask attach acme/shop/listing ./build/cover.pdf --label 'Cover PDF'\n"
                "  ftask attach k3m9xq ./icon.png --step 2\n")
     p.add_argument("ref", metavar="ID|KEY")
     p.add_argument("path", metavar="PATH")
@@ -612,11 +1352,10 @@ file request:
     p = sub.add_parser("files", formatter_class=raw, help="list files on a task (both directions) with absolute paths",
         description="Lists every file attached to the task: 'agent -> human' (ftask attach) and "
                     "'human -> agent' (uploaded in the UI). The path is absolute: read human uploads from there.",
-        epilog="examples:\n  ftask files shop/rec\n  ftask files k3m9xq --json\n  ftask files --all\n")
+        epilog="examples:\n  ftask files acme/books/recording\n  ftask files k3m9xq --json\n  ftask files --all\n")
     p.add_argument("ref", nargs="?", metavar="ID|KEY")
     p.add_argument("--all", action="store_true", help="files of every task")
-    p.add_argument("--from-human", "--from-founder", dest="from_founder", action="store_true",
-                   help="only files the human uploaded")
+    p.add_argument("--from-human", "--from-founder", dest="from_founder", action="store_true", help="only files the human uploaded")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_files)
 
@@ -626,6 +1365,21 @@ file request:
     p.add_argument("file_id", metavar="FILE_ID")
     p.set_defaults(func=cmd_detach)
 
+    p = sub.add_parser("_ask-pick", help=argparse.SUPPRESS)  # internal (push hook): choose the product of an ask that has none
+    p.add_argument("ref")
+    p.set_defaults(func=cmd_ask_pick)
+    p = sub.add_parser("_ask-route", help=argparse.SUPPRESS)  # internal (push hook): record where an ask went
+    p.add_argument("ref")
+    p.add_argument("how", choices=("pushed", "held", "opening", "opened", "busy", "responder"))
+    p.add_argument("--seat", default="")
+    p.add_argument("--session", default="")
+    p.add_argument("--pane", default="")
+    p.set_defaults(func=cmd_ask_route)
+    p = sub.add_parser("_delivered", help=argparse.SUPPRESS)  # internal (push hook): where the human's chat messages went
+    p.add_argument("ref")
+    p.add_argument("how", choices=st.DELIVERED_HOWS)
+    p.add_argument("--upto", type=int, default=None)
+    p.set_defaults(func=cmd_delivered)
     p = sub.add_parser("_hook-run", help=argparse.SUPPRESS)  # internal: runs hooks for events; spawned by the recording process
     p.add_argument("--seq", required=True)
     p.set_defaults(func=cmd_hook_run)
@@ -653,20 +1407,94 @@ file request:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_events)
 
+    p = sub.add_parser("stats", formatter_class=raw, help="estimated versus measured minutes for tasks the human closed",
+        description="For the tasks the human closed (done or cancelled) in the window: per group, the number of tasks, "
+                    "the agents' estimate (sum of --minutes), the human's measured time (see docs/REFERENCE.md, Optional files) "
+                    "and measured / estimated. Agents' own tasks (see `ftask agent --help`) are left out. --by role needs a lines file.",
+        epilog="examples:\n  ftask stats\n  ftask stats --since 30d --by kind\n  ftask stats --since 2026-11-01 --by project --json\n")
+    p.add_argument("--since", metavar="ISO|REL", help="closed since this time (ISO-8601, or 7d, 12h; default 7d)")
+    p.add_argument("--by", choices=st.STATS_BY, default="line", help="group by (default: line)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("approved", formatter_class=raw,
+        help="what the human approved on an approve step: decision, to, subject, sha256, not_before, ready",
+        description="For the approve steps of one task (step N, 1-based as `ftask show` numbers them, or all of them): their decision "
+                    "(as_written, changed, refused, pending, or stale when the text was changed after they decided), to, subject, the "
+                    "SHA-256 of the approved text, not_before and whether the step is ready (approved, not_before absent or passed, "
+                    "text intact, not yet marked used). --text-only N prints exactly the approved text (their edit if they changed it) to "
+                    "stdout, with no newline added and nothing else, and exits 0; if the step is refused, not decided, stale, "
+                    "or not_before has not passed it prints nothing on stdout, says why on stderr and exits 1. ftask sends nothing.",
+        epilog="examples:\n  ftask approved studio/sam-reply\n  ftask approved studio/sam-reply 2 --json\n"
+               "  ftask approved studio/sam-reply 2 --text-only > /tmp/body.txt\n\n"
+               "exit codes: 0 ok (--text-only: approved, text printed) | 1 --text-only and the text is not approved for use | 2 usage/validation\n"
+               "(not an approve step, --text-only without N) | 3 task not found | 4 ambiguous id\n")
+    p.add_argument("ref", metavar="ID|KEY")
+    p.add_argument("step", nargs="?", type=int, metavar="N", help="step number (1-based); omitted: every approve step")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--text-only", action="store_true", help="print exactly the approved text of step N (exit 1 if not approved for use)")
+    p.set_defaults(func=cmd_approved)
+
+    p = sub.add_parser("ready", formatter_class=raw, help="approved texts across ALL tasks that are ready to use and not yet marked used",
+        description="Every approve step of every task (any status) that the human approved, whose not_before is absent or has passed, "
+                    "and that no agent has marked used (`ftask used`). Read-only. ftask sends nothing: you send, then mark it used.",
+        epilog="examples:\n  ftask ready\n  ftask ready --json\n")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_ready)
+
+    p = sub.add_parser("used", parents=[by], formatter_class=raw, help="record that you used the approved text of step N (so `ready` stops listing it)",
+        description="Writes a `used` event (by --by / FTASK_BY, never the human; no hook or push). Refused when the step is not approved "
+                    "or its not_before has not passed. Marking it twice is harmless. If the human approves again later (a new decision) "
+                    "the step is ready again.",
+        epilog='example:\n  ftask used studio/sam-reply 2 --note "sent from the shop inbox at 09:02" --by studio/claude\n')
+    p.add_argument("ref", metavar="ID|KEY")
+    p.add_argument("step", type=int, metavar="N", help="step number (1-based)")
+    p.add_argument("--note", metavar="TEXT", help="what you did (shown in the history)")
+    p.set_defaults(func=cmd_used)
+
+    p = sub.add_parser("budget", formatter_class=raw, help="this week's hours budget against the human's measured time",
+        description="Needs a budget file (FTASK_BUDGET, or the path in ~/.config/ftask/budget-file for the real database; "
+                    "see docs/REFERENCE.md, Optional files). For the current ISO week (Monday 00:00 to Sunday 24:00, in the board's time zone), per "
+                    "bucket and in total: the budget, the human's measured time (from their own events, grouped by the role of the "
+                    "task's line), what is left, and the open tasks with the hours they ask for. Without a budget file it says so "
+                    "(--json: {\"active\": false}) and exits 0.",
+        epilog="examples:\n  ftask budget\n  ftask budget --json\n")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_budget)
+
+    p = sub.add_parser("backfill-lines", formatter_class=raw,
+        help="set the line on tasks that have none, from a JSON map (never run automatically)",
+        description="Sets `line` only on tasks whose line is empty: a key prefix first (the longest that matches), then the "
+                    "exact project. Records one event per changed task with the actor 'backfill'.",
+        epilog='map file:\n  {"by_key_prefix": {"acme/shop/": "shop"}, "by_project": {"Shop": "shop"}}\n'
+               "examples:\n  ftask backfill-lines --map map.json --dry-run\n  ftask backfill-lines --map map.json\n")
+    p.add_argument("--map", required=True, metavar="FILE", help="JSON file ('-' reads stdin)")
+    p.add_argument("--dry-run", action="store_true", help="count what would change, change nothing")
+    p.set_defaults(func=cmd_backfill_lines)
+
     p = sub.add_parser("backup", formatter_class=raw, help="write a consistent copy of the database",
-                       epilog="example:\n  ftask backup ~/backups/tasks-2026-10-22.db\n")
+                       epilog="examples:\n  ftask backup ~/backups/tasks-2026-10-22.db\n"
+                              "  ftask backup --rotate ~/.local/share/ftask/backups --keep 14   # the nightly timer\n")
     p.add_argument("dest", nargs="?", help="destination file (default: next to the db, timestamped)")
+    p.add_argument("--rotate", metavar="DIR", help="write tasks-<UTC time>.db in DIR, check it opens cleanly, and keep only "
+                                                   "the newest --keep copies there")
+    p.add_argument("--keep", type=int, default=14, help="copies kept with --rotate (default 14, at least 1)")
     p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("passphrase", help="set or change the human's board passphrase (the human, in their own terminal)",
+        epilog="The board records your answers, ticks and Done as yours only after you sign in with this passphrase.\n"
+               "It asks for the current one when changing. Needs a terminal. Only a hash is stored.\n")
+    p.set_defaults(func=lambda store, args: auth.set_passphrase_interactive())
 
     p = sub.add_parser("path", help="print the database path")
     p.set_defaults(func=cmd_path)
 
     p = sub.add_parser("serve", formatter_class=raw, help="run the web UI (default http://127.0.0.1:4747)",
         epilog="examples:\n  ftask serve\n  ftask serve --port 4747\n\n"
-               "Binds to 127.0.0.1 only by default. There is no login: do not expose it beyond localhost.\n")
+               "Binds to 127.0.0.1 only by default. The human signs in (passphrase from `ftask passphrase`) to see tasks and to\n"
+               "record answers, ticks, notes, uploads and Done. Reach it from a phone over a private network, never the internet.\n")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=4747)
-    p.add_argument("--open", action="store_true", help="open the board in your browser once it is listening")
     p.add_argument("--allow-host", action="append", default=[], metavar="NAME",
                    help="extra Host header name to accept (e.g. behind a reverse proxy); repeatable")
     p.add_argument("--max-upload-gb", type=float, metavar="GB",
@@ -677,33 +1505,58 @@ file request:
         epilog="example:\n  ftask snippet >> AGENTS.md\n  ftask snippet >> CLAUDE.md\n")
     p.set_defaults(func=cmd_snippet, no_store=True)
 
+    p = sub.add_parser("mcp", formatter_class=raw, help="run as an MCP server on stdin/stdout (Codex, Cursor and other MCP clients)",
+        epilog="examples (the client starts it; you do not run it by hand):\n  claude mcp add ftask -- ftask mcp\n"
+               "  codex mcp add ftask -- ftask mcp\n\n"
+               "The tools are the agent's side of the board: add, wait, show, list, news, reply, handled, approved, used,\n"
+               "attach, close. Set FTASK_BY in the client's settings to choose the name the board shows.\n")
+    p.set_defaults(func=cmd_mcp)
+
     p = sub.add_parser("service", formatter_class=raw, help="optional: keep `ftask serve` running (systemd user unit / launchd agent)",
         description="Install, remove or inspect a background service that runs `ftask serve` at login. "
                     "Linux: a systemd user unit. macOS: a launchd agent. Not needed to use ftask.",
         epilog="examples:\n  ftask service install --print     # show what would be written, change nothing\n"
-               "  ftask service install\n  ftask service status\n  ftask service uninstall\n")
+               "  ftask service install\n"
+               "  ftask service install --allow-host mybox.tailnet-name.ts.net   # phone over Tailscale\n"
+               "  ftask service status\n  ftask service uninstall\n")
     p.add_argument("action", choices=["install", "uninstall", "status"])
     p.add_argument("--manager", choices=["systemd", "launchd"], help="default: systemd on Linux, launchd on macOS")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=4747)
+    p.add_argument("--allow-host", action="append", default=[], metavar="NAME",
+                   help="install: extra Host name the service accepts, passed to `ftask serve --allow-host` (repeatable), "
+                        "e.g. the Tailscale name your phone uses")
     p.add_argument("--print", action="store_true", help="install: print the unit/plist instead of writing it")
     p.add_argument("--no-start", action="store_true", help="install: write the file but do not start the service")
     p.set_defaults(func=cmd_service, no_store=True)
+    # internal commands stay callable but out of `ftask --help` (argparse would list them as ==SUPPRESS==)
+    sub._choices_actions = [a for a in sub._choices_actions if a.help != argparse.SUPPRESS]
     return ap
 
 
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
+    if not args.cmd:                               # just `ftask`: somebody having a first look
+        ap.print_help()
+        return 2
     try:
         store = None if getattr(args, "no_store", False) else st.Store(args.db)
         return args.func(store, args) or 0
     except st.FtaskError as e:
         print(f"{PROG}: error: {e}", file=sys.stderr)
         return e.code
+    except (OverflowError, UnicodeError, RecursionError, sqlite3.DataError) as e:
+        print(f"{PROG}: error: a value is out of range or not readable text ({type(e).__name__})", file=sys.stderr)
+        return 2
     except sqlite3.OperationalError as e:
         print(f"{PROG}: database error: {e}", file=sys.stderr)
         return 5
+    except sqlite3.DatabaseError as e:         # e.g. "database disk image is malformed"
+        if type(e) is not sqlite3.DatabaseError:        # a broken rule or a wrong call is a fault of ours, not damage
+            raise
+        print(f"{PROG}: the database is damaged: {e}", file=sys.stderr)
+        return 1
     except BrokenPipeError:
         try:
             sys.stdout.close()

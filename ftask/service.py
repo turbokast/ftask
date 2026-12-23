@@ -34,8 +34,11 @@ def ftask_argv() -> list[str]:
     return [sys.executable, "-m", "ftask"]
 
 
-def serve_argv(host: str, port: int) -> list[str]:
-    return ftask_argv() + ["serve", "--host", host, "--port", str(port)]
+def serve_argv(host: str, port: int, allow_hosts=()) -> list[str]:
+    argv = ftask_argv() + ["serve", "--host", host, "--port", str(port)]
+    for name in allow_hosts or ():
+        argv += ["--allow-host", name]
+    return argv
 
 
 def _sd_quote(arg: str) -> str:
@@ -94,9 +97,9 @@ def _run(cmd: list[str], check=True) -> subprocess.CompletedProcess:
     return p
 
 
-def install(manager: str, host: str, port: int, print_only: bool, start: bool) -> int:
+def install(manager: str, host: str, port: int, print_only: bool, start: bool, allow_hosts=()) -> int:
     env = {"FTASK_DB": os.environ["FTASK_DB"]} if os.environ.get("FTASK_DB") else {}
-    argv = serve_argv(host, port)
+    argv = serve_argv(host, port, allow_hosts)
     text = render_systemd(argv, env) if manager == "systemd" else render_launchd(argv, env)
     target = unit_path(manager)
     if print_only:

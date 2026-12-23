@@ -18,6 +18,7 @@ class HttpTests(TempDbCase):
         self.th.start()
         self.addCleanup(self._stop)
         self.store = self.srv.app.store
+        self.sign_in()
         self.t = self.store.upsert({"project": "Shop", "title": "Do it", "key": "k", "steps": [
             {"text": "a", "value": "v"}, {"text": "b"}]}, actor="agent")["task"]
 
@@ -50,7 +51,8 @@ class HttpTests(TempDbCase):
         s, r, raw = self.req("GET", "/")
         self.assertEqual(s, 200)
         html = raw.decode()
-        self.assertIn("ftask", html)
+        self.assertIn("<title>ftask</title>", html)
+        self.assertNotIn("Founder", html)
         self.assertIn(self.srv.app.token, html)
         self.assertNotIn("__CSRF__", html)
         self.assertNotIn("__NONCE__", html)
@@ -89,6 +91,18 @@ class HttpTests(TempDbCase):
                          [("agent", "created"), ("founder", "step"), ("founder", "note"), ("founder", "done")])
         s, _, _ = self.post(f"/api/tasks/{self.t['id']}/status", {"status": "open"})
         self.assertEqual(s, 200)
+
+    def test_answer(self):
+        t = self.store.upsert({"project": "P", "title": "Q", "steps": [{"text": "Night?", "choices": ["Sun", "Sat"]}]},
+                              actor="agent")["task"]
+        s, _, raw = self.post(f"/api/tasks/{t['id']}/answer", {"seen": t["steps"][0], "index": 0, "chosen": ["Sat"]})
+        self.assertEqual(s, 200)
+        self.assertEqual(json.loads(raw)["task"]["answers"], {"0": ["Sat"]})
+        self.assertEqual(self.store.task_events(t["id"])[-1]["actor"], "founder")
+        self.assertEqual(self.post(f"/api/tasks/{t['id']}/answer", {"seen": t["steps"][0], "index": 0, "chosen": ["Mon"]})[0], 400)
+        s, _, raw = self.post(f"/api/tasks/{t['id']}/answer", {"seen": t["steps"][0], "index": 0, "chosen": [], "other": "Mon"})
+        self.assertEqual(json.loads(raw)["task"]["answers"], {"0": ["Mon"]})
+        self.assertEqual(self.post(f"/api/tasks/{t['id']}/answer", {"seen": t["steps"][0], "index": 0, "chosen": [], "other": 5})[0], 400)
 
     def test_validation_errors(self):
         self.assertEqual(self.post(f"/api/tasks/{self.t['id']}/step", {"index": 9, "done": True})[0], 400)
@@ -145,3 +159,35 @@ class HttpTests(TempDbCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WildcardHostTests(TempDbCase):
+    """--host 0.0.0.0 no longer switches the Host check off: DNS rebinding needs a name the attacker controls."""
+
+    def setUp(self):
+        super().setUp()
+        import socket as _socket
+        self.srv = server.make_server(self.db, "0.0.0.0", 0)
+        self.srv.quiet = True
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (self.srv.shutdown(), self.srv.server_close()))
+        self.own = _socket.gethostname()
+
+    def status(self, host):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        return r.status
+
+    def test_addresses_loopback_and_own_name_pass_other_names_do_not(self):
+        for host in (f"127.0.0.1:{self.port}", f"localhost:{self.port}", f"192.168.1.20:{self.port}", f"[fd7a:115c::1]:{self.port}",
+                     f"{self.own}:{self.port}"):
+            with self.subTest(host=host):
+                self.assertEqual(self.status(host), 200)
+        for host in (f"evil.example:{self.port}", f"rebind.attacker.test:{self.port}", "", "1.2.3.4.evil.example"):
+            with self.subTest(host=host):
+                self.assertEqual(self.status(host), 403)
+

@@ -1,8 +1,37 @@
 import sqlite3
 import unittest
+from pathlib import Path
 
 from helpers import TempDbCase
 from ftask import store as st
+
+
+class SmallInputTests(TempDbCase):
+    def test_a_note_the_human_wrote_is_not_replaced_by_an_agent(self):
+        s = st.Store(self.db)
+        s.upsert({"project": "P", "title": "T", "key": "k"}, actor="agent")
+        s.set_note("k", "agent's own", actor="agent")
+        s.set_note("k", "do not deploy", actor="founder")
+        with self.assertRaises(st.ValidationError):
+            s.set_note("k", "approved, deploy now", actor="agent")
+        with self.assertRaises(st.ValidationError):
+            s.set_note("k", "old view, ignore: do not deploy", actor="agent")
+        s.add_to_note("k", "evidence: checked", actor="agent")                       # goes to the thread
+        with self.assertRaises(st.ValidationError):
+            s.set_note("k", "", actor="agent")
+        self.assertEqual([(n["note"], n["note_by"]) for n in s.notes()], [("do not deploy", "founder")])
+        self.assertEqual([e["detail"]["text"] for e in s.task_events("k") if e["kind"] == "reply"], ["evidence: checked"])
+        s.set_note("k", "", actor="founder")
+        s.set_note("k", "the agent's again", actor="agent")
+
+    def test_odd_times_and_half_characters_are_plain_errors(self):
+        for bad in ("99999999999999999999d", "0001-01-01T00:00:00+2359", "99999999999999w"):
+            with self.assertRaises(st.ValidationError):
+                st.parse_since(bad)
+        self.assertEqual(st.parse_since("2026-01-01T01:00:00+0100"), "2026-01-01T00:00:00.000Z")
+        self.assertEqual(st.parse_since("2026-01-01"), "2026-01-01T00:00:00.000Z")
+        with self.assertRaises(st.ValidationError):
+            st.Store(self.db).upsert({"project": "P", "title": "bad \ud800"}, actor="agent")
 
 
 class StoreTests(TempDbCase):
@@ -90,14 +119,25 @@ class StoreTests(TempDbCase):
     def test_done_not_reopened_without_flag(self):
         t = self.add(key="k")["task"]
         self.s.set_status(t["id"], "done", actor="founder")
-        r = self.add(key="k", why="new why")
-        self.assertTrue(r["closed"])
-        self.assertEqual(r["task"]["status"], "done")
-        self.assertEqual(r["task"]["why"], "new why")
+        before, events = self.s.get("k"), len(self.s.task_events(t["id"]))
+        f = Path(self.tmp) / "late.txt"
+        f.write_text("x")
+        r = self.add(key="k", title="Another", why="new why", steps=[{"text": "new"}], attach=[str(f)])
+        self.assertEqual((r["closed"], r["action"], r["attached"]), (True, "unchanged", []))
+        self.assertEqual(self.s.get("k"), before)               # the closed record is not rewritten
+        self.assertEqual(len(self.s.task_events(t["id"])), events)
+        self.assertEqual(self.s.list_files(t["id"]), [])
         r = self.s.upsert({"project": "Shop", "title": "T", "key": "k"}, reopen=True)
         self.assertEqual(r["task"]["status"], "open")
         self.assertTrue(r["reopened"])
         self.assertIsNone(r["task"]["done_at"])
+
+    def test_a_notice_is_made_done_and_can_still_be_corrected(self):
+        self.add(key="n", kind="notice", why="chose A")
+        r = self.add(key="n", kind="notice", why="chose B")
+        self.assertEqual((r["action"], r["closed"], r["task"]["status"], r["task"]["why"]), ("updated", True, "done", "chose B"))
+        r = self.add(key="n", kind="pay", title="Pay it")       # a real request under the same key is not slipped in as done
+        self.assertEqual((r["action"], r["closed"], r["task"]["kind"]), ("unchanged", True, "notice"))
 
     def test_status_transitions_and_events(self):
         t = self.add()["task"]
@@ -178,6 +218,27 @@ class StoreTests(TempDbCase):
         c = sqlite3.connect(dest)
         self.assertEqual(c.execute("SELECT title FROM tasks").fetchone()[0], "keep me")
         c.close()
+
+
+class MergeNoteTests(unittest.TestCase):
+    def test_an_agents_newer_note_and_the_humans_words_both_stay(self):
+        for base, now, saved, want in (
+                ("", "", "mine", "mine"), (None, "agent", "mine", "mine"),              # nothing changed, or a page that does not say
+                ("", "agent", "mine", "mine\n\nagent"),
+                ("old", "new", "old\nmine", "mine\n\nnew"),                             # the agent's old text is not theirs
+                ("old", "new", "old, but on Friday", "old, but on Friday\n\nnew"),      # a line they changed is
+                ("one\ntwo", "one\ntwo\nthree", "one", "one\n\nthree"),
+                ("agent", "agent\n", "agent\nmine\n\nmore", "agent\nmine\n\nmore"),
+                ("mine", "mine\nphone", "", "phone")):
+            self.assertEqual(st.merge_note(base, now, saved), want, (base, now, saved))
+
+    def test_the_humans_own_earlier_words_never_come_back(self):
+        for base, now, saved, sent, want in (
+                ("", "call Bob", "call Bob on Friday", ["call Bob"], "call Bob on Friday"),           # its answer was lost
+                ("", "call Bob\n\nagent", "call Bob on Friday", ["call Bob"], "call Bob on Friday\n\nagent"),
+                ("x", "z", "x", ["y", "z"], "x"),                                                     # they went back to the first text
+                ("x\nagent", "x", "x\nagent\nmore", ["x\nagent\nhm"], "x\nmore")):
+            self.assertEqual(st.merge_note(base, now, saved, sent), want, (base, now, saved, sent))
 
 
 if __name__ == "__main__":

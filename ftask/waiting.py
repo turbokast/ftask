@@ -12,20 +12,27 @@ import time
 from . import hooks
 from . import store as st
 
-KINDS = ("done", "note", "upload", "any")
+KINDS = ("done", "note", "upload", "answer", "message", "any")
 EXIT_TIMEOUT = 124
 CLOSED_KINDS = ("done", "cancelled")
 
 
-def matches(ev, kind) -> bool:
+def matches(ev, kind, close_only=False) -> bool:
     k = ev["kind"]
-    if kind == "done":
+    msg = k == "message" and ev["actor"] == hooks.FOUNDER
+    if kind == "message":
+        return msg
+    if kind == "any" and msg:
+        return True  # a chat message always counts, even under notify-on = close
+    if kind == "done" or close_only:
         return k in CLOSED_KINDS
     if kind == "note":
-        return k == "note" and ev["actor"] == hooks.HUMAN
+        return k == "note" and ev["actor"] == hooks.FOUNDER
     if kind == "upload":
         return k == "upload"
-    return k in CLOSED_KINDS or hooks.is_human_event(ev)
+    if kind == "answer":
+        return k == "answer" and ev["actor"] == hooks.FOUNDER
+    return k in CLOSED_KINDS or hooks.is_founder_event(ev)
 
 
 def wait(store: st.Store, *, ref=None, key_prefix=None, kind="any", since=None, timeout=None, sleep=time.sleep):
@@ -51,7 +58,9 @@ def wait(store: st.Store, *, ref=None, key_prefix=None, kind="any", since=None, 
         cursor = cur_max if since is None else int(since)
         # State-based answers: a task that is already finished satisfies `--for done` at once; `--for any`
         # does too unless the caller passed a cursor (then only events after the cursor count).
-        if task is not None and task["status"] in st.CLOSED and (kind == "done" or (kind == "any" and since is None)):
+        close_only = hooks.notify_mode(store.path) == "close"
+        if task is not None and task["status"] in st.CLOSED and (
+                kind == "done" or (since is None and (kind == "any" or close_only))):
             return {"timeout": False, "cursor": max(cursor, cur_max), "events": [], "task": task,
                     "reason": "already-" + task["status"]}
         wid = store.register_waiter(task_id, key_prefix, kind)
@@ -65,7 +74,7 @@ def wait(store: st.Store, *, ref=None, key_prefix=None, kind="any", since=None, 
                 # advance past everything examined (also events of other tasks)
                 top = batch[-1]["seq"] if batch else 0
                 scanned_to = top if len(batch) >= 1000 else max(cur_max, top)
-                hits = [e for e in batch if matches(e, kind)]
+                hits = [e for e in batch if matches(e, kind, close_only)]
                 if hits:
                     t = store.get(hits[0]["task_id"])
                     return {"timeout": False, "cursor": scanned_to, "events": hits, "task": t, "reason": "event"}

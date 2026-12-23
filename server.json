@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.turbokast/ftask",
+  "title": "ftask",
+  "description": "A task board where agents hand work to their human: questions, approvals, steps, files.",
+  "version": "0.3.0",
+  "websiteUrl": "https://ftask.pages.dev",
+  "repository": {
+    "url": "https://github.com/turbokast/ftask",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "ftask",
+      "version": "0.3.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}

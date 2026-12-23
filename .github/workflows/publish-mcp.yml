@@ -1,0 +1,26 @@
+# Lists this version in the official MCP registry (server.json). Run by hand, after the same version is on PyPI:
+#   gh workflow run publish-mcp.yml --ref main
+# No key is stored: GitHub proves to the registry that this repository is asking.
+name: publish-mcp
+on: workflow_dispatch
+permissions: {}
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Get server.json at this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/contents/server.json?ref=$GITHUB_SHA" -H "Accept: application/vnd.github.raw+json" > server.json
+      - name: Get the publisher, checked against its known fingerprint
+        run: |
+          curl -fsSLo p.tar.gz https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz
+          echo "19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821  p.tar.gz" | sha256sum -c
+          tar xzf p.tar.gz mcp-publisher
+      - run: ./mcp-publisher login github-oidc
+      - run: ./mcp-publisher publish

@@ -55,3 +55,13 @@ def real_db_path() -> Path:
 
 def hooks_dir() -> Path:
     return config_dir() / "hooks"
+
+
+def config_dir_at(home: Path) -> Path:
+    """The config directory under a given home directory (auth.py takes the home from the password database, not $HOME)."""
+    if sys.platform == "darwin":
+        base = home / "Library" / "Application Support"
+    else:
+        base = home / ".config"
+    new, old = base / APP, base / LEGACY_APP
+    return old if old.is_dir() and not new.is_dir() else new

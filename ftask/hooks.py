@@ -5,38 +5,38 @@ detached runner process (`ftask _hook-run`) so the request / command never waits
 for each human event, the matching executables in the hooks directory and the task's `notify_cmd`, each with a
 time limit, and appends the outcome to hooks.log.
 
-A "human event" is an event whose actor is `human` (stored as `founder`; the web UI records it, and on the CLI use
-`--by human` / FTASK_BY=human) of kind done, cancelled, reopened, note, step or upload.
+A "human event" is an event whose actor is `founder` (the stored name for the human: only the signed-in web board
+records it; the CLI refuses that actor) of kind done, cancelled, reopened, note, step, upload, answer or message.
 
-Hooks directory: $FTASK_HOOKS_DIR, else <config dir>/hooks (~/.config/ftask/hooks on Linux) -- but only for the real database. A
+Hooks directory: $FTASK_HOOKS_DIR, else ~/.config/ftask/hooks -- but only for the real database. A
 temporary database (FTASK_DB elsewhere) never triggers the real hooks unless FTASK_HOOKS_DIR is set explicitly.
 """
 from __future__ import annotations
 
 import json
+import sqlite3
 import os
 import pwd
 import signal
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+from . import paths, settings
 
-from . import paths
-
-HUMAN = "founder"  # stored actor / file-direction value for the person using the UI. Kept as the pre-release
-# spelling so existing databases keep working; `--by human` is accepted and normalised to it.
-HUMAN_KINDS = ("done", "cancelled", "reopened", "note", "step", "upload")
-HOOK_FOR_KIND = {"done": "on-done", "note": "on-note", "upload": "on-upload"}
+FOUNDER = "founder"
+FOUNDER_KINDS = ("done", "cancelled", "reopened", "note", "step", "upload", "answer", "message")
+HOOK_FOR_KIND = {"done": "on-done", "note": "on-note", "upload": "on-upload", "answer": "on-answer",
+                 "message": "on-message"}
 DEFAULT_TIMEOUT = 30.0
 LOG_MAX = 1_000_000
 OUTPUT_KEEP = 2000
 
 
 def real_default_db() -> Path:
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
     return paths.real_db_path()
 
 
@@ -50,7 +50,31 @@ def hooks_dir(db_path):
         same = False
     if not same:
         return None
-    return paths.hooks_dir()
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return paths.config_dir() / "hooks"
+
+
+def notify_mode(db_path=None) -> str:
+    """'close' = agents are only woken when the human marks a task done or cancelled (notes, answers, ticks and
+    uploads are still recorded and are delivered together with the close); 'all' = every human action wakes them.
+    Either way a chat `message` (the human typing to the agent on the task) is delivered at once.
+    $FTASK_NOTIFY_ON wins; else ~/.config/ftask/notify-on (first word), read only for the real database."""
+    env = os.environ.get("FTASK_NOTIFY_ON")
+    if env:
+        return "close" if env.strip().lower() == "close" else "all"
+    if db_path is not None:
+        try:
+            if Path(db_path).resolve() != real_default_db().resolve():
+                return "all"
+        except OSError:
+            return "all"
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    f = paths.config_dir() / "notify-on"
+    try:
+        words = f.read_text().split()
+    except OSError:
+        return "all"
+    return "close" if words and words[0].lower() == "close" else "all"
 
 
 def log_path(db_path) -> Path:
@@ -72,7 +96,7 @@ def hook_files(db_path, kind) -> list:
     names = []
     if kind in HOOK_FOR_KIND:
         names.append(HOOK_FOR_KIND[kind])
-    if kind in HUMAN_KINDS:
+    if kind in FOUNDER_KINDS:
         names.append("on-any")
     out = []
     for n in names:
@@ -85,23 +109,27 @@ def hook_files(db_path, kind) -> list:
     return out
 
 
-def is_human_event(ev) -> bool:
-    return ev["actor"] == HUMAN and ev["kind"] in HUMAN_KINDS
+def is_founder_event(ev) -> bool:
+    return ev["actor"] == FOUNDER and ev["kind"] in FOUNDER_KINDS
 
 
 # --------------------------------------------------------------------------
 # recording side: decide whether anything needs to run, then spawn the runner
 # --------------------------------------------------------------------------
 
-OWNER_ENV = {  # environment variables that identify the agent that ran an ftask command
-    "herdr_pane": "HERDR_PANE_ID", "herdr_socket": "HERDR_SOCKET_PATH", "herdr_workspace": "HERDR_WORKSPACE_ID",
+OWNER_ENV = {  # environment variables the agent tools set themselves, which identify the agent that ran an ftask command
     "claude_session": "CLAUDE_CODE_SESSION_ID", "codex_thread": "CODEX_THREAD_ID", "ai_agent": "AI_AGENT",
 }
+OWNER_PREFIX = "FTASK_OWNER_"   # your own: FTASK_OWNER_PANE=... is passed to your hooks as owner["pane"]
 
 
 def owner_context() -> dict:
-    """Where the current (agent-side) ftask command runs from; {} when nothing identifies an agent."""
+    """Where the current (agent-side) ftask command runs from; {} when nothing identifies an agent. Besides the agent
+    tools' own variables, every FTASK_OWNER_<NAME> variable is kept as <name>, so a push hook can find its way back to the
+    agent (a terminal pane, a socket, a chat thread) without ftask knowing what it is."""
     ctx = {k: os.environ[v] for k, v in OWNER_ENV.items() if os.environ.get(v)}
+    ctx.update({v[len(OWNER_PREFIX):].lower(): os.environ[v] for v in sorted(os.environ)
+                if v.startswith(OWNER_PREFIX) and len(v) > len(OWNER_PREFIX) and os.environ[v]})
     if not ctx:
         return {}
     try:
@@ -111,13 +139,26 @@ def owner_context() -> dict:
     return ctx
 
 
+def unattended() -> tuple:
+    """Actor prefixes of runs nobody is sitting at (the board itself, board/ask, plus settings' unattended_actors, e.g.
+    "cron/,watch/"): they never become a task's owner, so a reply keeps going to the session that last worked the task."""
+    extra = [x.strip() for x in settings.get().get("unattended_actors", "").split(",") if x.strip()]
+    return tuple(["board/"] + extra)
+
+
 def record_owners(conn, rows) -> None:
     """Remember the agent context of the last agent-side event on each task (best effort)."""
     ctx = owner_context()
     if not ctx:
         return
     from .store import now
-    tids = sorted({r["task_id"] for r in rows if r["actor"] != HUMAN})
+    # "backfill" (ftask backfill-lines) labels thousands of old tasks in one go: it must not make whoever ran it their owner
+    # a `used` event (an agent says it sent the text the human approved) is bookkeeping: the agent that sends is not thereby the task's owner
+    # a `seen` event (`ftask show` by an agent after their message) is reading, not working: it never makes the reader the owner
+    # unattended runs (settings' unattended_actors) end when their run ends: never the owner,
+    # so a human reply keeps going to the interactive session that last worked the task (or the responder when none)
+    tids = sorted({r["task_id"] for r in rows if r["actor"] not in (FOUNDER, "backfill")
+                   and not str(r["actor"] or "").startswith(unattended()) and r["kind"] not in ("used", "released", "seen")})
     if not tids:
         return
     blob = json.dumps(ctx, ensure_ascii=False)
@@ -146,7 +187,7 @@ def after_commit(conn, seqs) -> None:
     todo = []
     for r in rows:
         ev = {"actor": r["actor"], "kind": r["kind"]}
-        if not is_human_event(ev):
+        if not is_founder_event(ev):
             continue
         if (r["notify_cmd"] or "") or hook_files(db_path, r["kind"]):
             todo.append(r["seq"])
@@ -281,7 +322,7 @@ def run_events(db_path, seqs) -> int:
             if not evs or evs[0]["seq"] != seq:
                 continue
             ev = evs[0]
-            if not is_human_event(ev):
+            if not is_founder_event(ev):
                 continue
             row = conn.execute("SELECT notify_cmd FROM tasks WHERE id=?", (ev["task_id"],)).fetchone()
             notify[seq] = (row["notify_cmd"] if row else "") or ""

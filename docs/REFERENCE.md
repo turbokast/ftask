@@ -5,25 +5,57 @@ Full command, data-model, file, notification and security reference. For the 60-
 ## CLI
 
 ```
+# tasks
 ftask add --project P --title T [--why ..] [--minutes N] [--priority N] [--key K] [--by LABEL]
-          [--waiting-on ..] [--step "text" [--value "exact text"] [--link URL]]... [--reopen]
-          [--upload [--accept "video/*,.csv"] [--label TEXT]]  # after a --step: that step asks the human for a file
-          [--notify-cmd "CMD"]
+          [--kind decide|approve|sign-in|pay|call|console|read|post|do|notice] [--line ID] [--tried TEXT]
+          [--waiting-on ..] [--call-window WINDOW] [--reopen] [--notify-cmd "CMD"]
+          [--step "text" [--value "exact text"] [--link URL]]...
+          [--upload [--accept "video/*,.csv"] [--label TEXT]]      # after a --step: that step asks the human for a file
+          [--choice "Option"]... [--multi]                          # after a --step: one-click question (2-20 options)
+          [--approve [--to ADDR] [--subject TEXT] [--not-before ISO]]  # after a --step: approve this exact text
+          [--lane LANE] [--size chore|build|watch|recurring] [--defer-reason TEXT]   # agent-queue tasks
 ftask add --json FILE|-            # whole task (or an array of tasks) as JSON; best for long values
-ftask list [--project P] [--status open|waiting|done|cancelled|active|all] [--json]
-ftask show ID|KEY [--json]         # steps, ticks, note, full history
-ftask done|open|cancel ID|KEY      ftask wait ID|KEY --on TEXT      ftask note ID|KEY TEXT
+ftask list [--project P] [--line ID] [--kind KIND] [--status open|waiting|done|cancelled|active|all] [--json]
+ftask show ID|KEY [--json]         # steps, ticks, answers, thread, note, full history
+ftask done ID|KEY [--evidence TEXT]   # agent builds need --evidence
+ftask open|cancel ID|KEY           ftask wait ID|KEY --on TEXT      ftask note ID|KEY TEXT
+
+# the human's answers, approvals and messages
+ftask reply ID|KEY TEXT            # answer the human's message; shows in the task's thread
+ftask handled ID|KEY TEXT          # confirm you acted on a close or a message, and say what you did
+ftask unhandled [--since ..] [--older-than ..] [--json]   # closes and messages nobody has confirmed
+ftask approved ID|KEY [N] [--text-only] [--json]           # the approved text (exit 1 if refused or undecided)
+ftask ready [--json]               # approved texts across all tasks whose time has come, not yet used
+ftask used ID|KEY N [--note TEXT]  # you sent it: `ready` stops listing it
+
+# files
 ftask attach ID|KEY PATH [--step N] [--label TEXT]   # copy a file in for the human (Download + full path in the UI)
-ftask files ID|KEY [--json]        # every file on the task, both directions, with absolute paths
+ftask files [ID|KEY] [--all] [--from-human] [--json]  # every file on the task, both directions, with absolute paths
 ftask detach ID|KEY FILE_ID
-ftask wait ID|KEY [--for done|note|upload|any] [--timeout S] [--since CURSOR] [--json]   # block until the human acts
+
+# being told when the human acts
+ftask wait ID|KEY [--for done|note|upload|answer|message|any] [--timeout S] [--since CURSOR] [--json]
 ftask wait --key-prefix shop/ --for any [--since CURSOR]
-ftask notes [--since ISO|2h|7d] [--json]    # tasks with a human note, or completed recently (agents poll this)
-ftask events [--since ..] [--after SEQ] [--json]   # append-only history: who changed what, when
-ftask serve [--host 127.0.0.1] [--port 4747] [--open]
-ftask service install|uninstall|status [--print] [--no-start] [--manager systemd|launchd]
+ftask notes [--since ISO|2h|7d] [--json]    # tasks with a human note, or completed recently
+ftask events [--since ..] [--after SEQ] [--limit N] [--json]   # append-only history: who changed what, when
+
+# agents' own queue and runs
+ftask agent queue|next|claim|release|defer|promote|drop|stats [ID|KEY] [--lane L] [--sizes S] [--until DATE]
+            [--reason TEXT] [--force] [--json]
+ftask run start|compact|push|end|list|stats [...]   # agent sessions, written by hooks
+
+# time
+ftask stats [--since 7d] [--by line|kind|project|role] [--json]   # estimated vs measured minutes
+ftask budget [--json]              # this week's hours budget against measured time (needs the budget file)
+ftask backfill-lines --map FILE [--dry-run]
+
+# the board
+ftask passphrase                   # the human sets the board passphrase, in their own terminal
+ftask serve [--host 127.0.0.1] [--port 4747] [--allow-host NAME]... [--max-upload-gb GB]
+ftask service install|uninstall|status [--allow-host NAME]... [--print] [--no-start] [--manager systemd|launchd]
+ftask mcp          # the board as an MCP server on stdin/stdout, started by the client
 ftask snippet      # CLAUDE.md / AGENTS.md instructions for agents
-ftask backup [DEST]   ftask path
+ftask backup [DEST]   ftask path   ftask --version
 ```
 
 `ftask --help` and `ftask <command> --help` have examples. Exit codes: 0 ok, 1 error, 2 usage/validation, 3 not found, 6 disk full, 124 wait timed out,
@@ -37,12 +69,40 @@ Semantics worth knowing:
   `created_at`, `updated_at`, `done_at` (when closed: done or cancelled). Timestamps are UTC ISO-8601.
 * **Idempotent upsert**: `add --key K` updates the existing task in place. Only the fields you pass change. Ticked steps
   and the note are kept unless the *number* of steps changes (then ticks reset). Re-adding identical data is a no-op
-  (no event, no UI refresh). A done/cancelled task stays closed unless `--reopen`.
-* `--step` starts a step; the `--value` / `--link` after it attach to that step. Links must be `http(s)://` or `mailto:`.
+  (no event, no UI refresh). A done/cancelled task is left exactly as it is
+  (fields, steps and files) unless you pass `--reopen`; only a `notice`, which is made already done, can still be corrected.
+* `--step` starts a step; the `--value` / `--link` after it attach to that step. Links must be `http(s)://`, `mailto:`, `tel:` or `sms:`.
 * Any command accepts an id, a unique id prefix (3+ chars) or the key.
 * `--waiting-on` makes the task `waiting`; clearing it (JSON `"waiting_on": ""`) makes it `open` again.
 * **History**: every change appends an event (`created`, `updated`, `waiting`, `done`, `cancelled`, `reopened`, `note`,
-  `step`) with actor (`human` for the web UI; stored as `founder`), timestamp and detail. Agents read it with `ftask events`, or `ftask notes`.
+  `step`, `upload`, `answer`, `message`, `reply`, `handled`, `used`, `claimed`, `released`) with actor (`human` for the web UI; stored as `founder`), timestamp and detail. Agents read it with `ftask events`, or `ftask notes`.
+
+## MCP server
+
+`ftask mcp` serves the board to an MCP client over stdin and stdout; the client starts it (set-up in the
+[README](../README.md#codex-cursor-and-other-mcp-clients)). It uses the same database and settings as the CLI, so tasks from both show on one
+board. It speaks MCP 2026-07-28 and the earlier versions that start with `initialize` (2025-11-25, 2025-06-18, 2025-03-26,
+2024-11-05).
+
+| Tool | What it does | On the command line |
+| --- | --- | --- |
+| `ftask_add` | add or update a task (`project`, `title` and `key` are required) | `ftask add` |
+| `ftask_wait` | wait for the human on one task or a key prefix | `ftask wait` |
+| `ftask_show`, `ftask_list` | read tasks | `ftask show`, `ftask list` |
+| `ftask_news` | what changed lately, and what nobody has confirmed | `ftask notes`, `ftask unhandled` |
+| `ftask_reply`, `ftask_handled` | write in the thread; confirm you acted | the same |
+| `ftask_approved`, `ftask_used` | the approved text; record that it was used | the same |
+| `ftask_attach` | give the human a file | `ftask attach` |
+| `ftask_close` | `finished` (you did it yourself) or `withdrawn`, with a message in the thread | `ftask done`, `ftask cancel` |
+
+* **Waiting.** `ftask_wait` returns after 50 seconds unless told otherwise (`timeout_seconds`, up to an hour), because many
+  clients give up on a tool call after a minute. It then says `timed_out` and gives a cursor to pass as `since` next time, so
+  nothing is missed. It sends progress messages to clients that ask for them. A wait does not hold up other calls.
+* **Differences from the CLI.** `key` is required. `ftask_approved` refuses a text already marked used. `notify_cmd` (a shell
+  command), agent-queue fields and agent builds are left to the CLI.
+* **The name on the board** is `FTASK_BY` from the client's settings, else the Claude Code or Codex session, else the folder and
+  the client's name. `human` and `founder` are refused.
+* **Files.** `ftask_attach`, and `attach` on a step, copy any file your user can read onto the board, as `ftask attach` does.
 
 ## Files (both directions)
 
@@ -68,9 +128,9 @@ created_at, label, direction) and logged as events (`upload`, `attached`, `detac
 
 ## Being notified when the human acts
 
-"Human events" are `done`, `cancelled`, `reopened`, `step`, `note` and `upload` recorded with actor `human` (the web UI; from a terminal use
-`--by human` or `FTASK_BY=human`). For compatibility with early databases the stored value is the string `founder`, and that is what
-`--json` output shows in `actor` and in a file's `direction`; `human` is accepted wherever you pass an actor..
+"Human events" are `done`, `cancelled`, `reopened`, `step`, `note`, `upload`, `answer` (a choice or an approve/refuse) and `message` (a chat line on the task) recorded from the signed-in board (actor `human`; no command
+can record one). For compatibility with early databases the stored value is the string `founder`, and that is what
+`--json` output shows in `actor` and in a file's `direction`; `human` is accepted wherever you pass an actor.
 
 1. **`ftask wait`** blocks until something happens, then prints it and exits 0 (124 on `--timeout`). Run it as a background
    command (e.g. Claude Code's Bash `run_in_background`) and the agent is notified when it exits:
@@ -78,13 +138,13 @@ created_at, label, direction) and logged as events (`upload`, `attached`, `detac
    Every result prints `cursor: N`; pass it as `--since N` next time so nothing is missed (`--since 0` replays history).
    `--key-prefix shop/` watches every task whose key starts with it. It polls one indexed row with 0.1 to 1 s backoff
    (negligible CPU) and registers itself so the UI knows someone is listening.
-2. **Hooks**: executables `on-done`, `on-note`, `on-upload`, `on-any` in `<config dir>/hooks/`, run by whichever
+2. **Hooks**: executables `on-done`, `on-note`, `on-upload`, `on-answer`, `on-message`, `on-any` in `<config dir>/hooks/`, run by whichever
    process recorded the event (UI server or CLI), detached so nothing waits for them. stdin is the event JSON; env
    `FTASK_ID FTASK_KEY FTASK_EVENT FTASK_PROJECT FTASK_TITLE FTASK_SEQ FTASK_DB FTASK_OWNER` (the last is the agent that owns the task, see [below](#push-human-replies-to-the-agent-that-owns-the-task)). 30 s limit (`FTASK_HOOK_TIMEOUT`), killed
    after that; output and exit codes go to `<data dir>/hooks.log`. Events recorded from inside a hook
    never trigger hooks (no loops). Hooks only run for the real database (or when `FTASK_HOOKS_DIR` is set), so tests with a
    temporary `FTASK_DB` never fire them. Examples (not installed): `docs/hooks/on-any.example` shows a `notify-send` desktop
-   notification; `docs/hooks/on-any.herdr-push.example` pushes the reply to the agent's terminal.
+   notification; `docs/hooks/on-any.push.example` pushes the reply to the agent through a command you choose.
 3. **`--notify-cmd "CMD"`** (JSON `notify_cmd`) stores a command on one task; the same runner executes it for that task's
    human events, with the same stdin/env/time limit/log. **It runs arbitrary shell commands as your user**, so only agents
    on this machine should set it, and the UI cannot. Clear it with `--notify-cmd ""`.
@@ -100,10 +160,10 @@ that last acted on the task. The context is taken from these environment variabl
 
 | Key in `FTASK_OWNER` | Environment variable |
 | --- | --- |
-| `herdr_pane`, `herdr_socket`, `herdr_workspace` | `HERDR_PANE_ID`, `HERDR_SOCKET_PATH`, `HERDR_WORKSPACE_ID` |
 | `claude_session` | `CLAUDE_CODE_SESSION_ID` |
 | `codex_thread` | `CODEX_THREAD_ID` |
 | `ai_agent` | `AI_AGENT` |
+| `<name>` (lower case) | any `FTASK_OWNER_<NAME>` you set in the agent's environment, e.g. `FTASK_OWNER_PANE=$TMUX_PANE` gives `pane` |
 | `cwd` | the working directory (only recorded together with at least one of the above) |
 
 If none of those variables is set, nothing is recorded. Human events never change the owner. Hooks and `--notify-cmd` commands
@@ -112,17 +172,33 @@ to the variables listed above. It is local data and is never sent anywhere by ft
 
 Two example hooks use it (copy and edit them; they are not installed by default):
 
-* `docs/hooks/on-any.herdr-push.example` (install as `<config dir>/hooks/on-any`). Merges events that arrive together,
-  skips bare step ticks, then delivers one message: `herdr agent prompt <pane> <text>` to the owner's pane if `herdr` is installed
-  and an agent is still running there (otherwise to an agent in the same folder, idle first), else a JSON line appended to
-  `inbox.jsonl` in the database's directory. Environment: `FTASK_INBOX` / `FTASK_INBOX_DIR` (inbox location),
-  `FTASK_PUSH_SETTLE` (seconds to wait for follow-up events, default 4), `HERDR_BIN_PATH`.
+* `docs/hooks/on-any.push.example` (install as `<config dir>/hooks/on-any`). Merges events that arrive together,
+  skips bare step ticks, then delivers one message by running `FTASK_PUSH_CMD`, a command line you choose (split like a
+  shell line but run without a shell; each part may name owner keys in braces plus `{text}`, e.g.
+  `tmux send-keys -t {pane} {text} Enter`). If it is unset, needs a key the owner lacks, or fails, the message becomes a JSON
+  line appended to `inbox.jsonl` in the database's directory. Environment: `FTASK_PUSH_CMD`, `FTASK_INBOX` /
+  `FTASK_INBOX_DIR` (inbox location), `FTASK_PUSH_SETTLE` (seconds to wait for follow-up events, default 4).
 * `docs/hooks/inbox-hook.example` (any path, e.g. `<config dir>/inbox-hook`). A Claude Code / Codex hook for `SessionStart`
   and `UserPromptSubmit` that prints the queued entries belonging to the current session (matching session id or folder) as
   additional context, then moves them to `inbox.done.jsonl` so each is shown once. It never fails the agent.
 
+Install both:
+
+```sh
+mkdir -p ~/.config/ftask/hooks            # macOS: ~/Library/Application Support/ftask/hooks
+cp docs/hooks/on-any.push.example ~/.config/ftask/hooks/on-any
+cp docs/hooks/inbox-hook.example ~/.config/ftask/inbox-hook
+chmod +x ~/.config/ftask/hooks/on-any ~/.config/ftask/inbox-hook
+```
+
+Without `FTASK_PUSH_CMD` the on-any example still works: every reply goes to the inbox and the inbox hook delivers it.
+Ticked steps are not pushed on their own; they ride along with the next note, upload or Done.
+A new ask from the Ask page goes to the agent that last worked on a task of the same product line (`--line`); when there is
+none, the inbox hook shows it to the next session that starts, in any folder.
+
 Claude Code (`~/.claude/settings.json`) and Codex (`~/.codex/hooks.json`, with `[features] hooks = true` in
-`~/.codex/config.toml`) take the same hook block for the inbox hook:
+`~/.codex/config.toml`) take the same hook block for the inbox hook (use the absolute path to
+your home directory instead of `/home/you`):
 
 ```json
 {
@@ -144,26 +220,117 @@ Ctrl+Enter, with a visible "Saved"), and Mark done / Reopen. It refreshes itself
 `/api/version`. No external resources; light/dark by `prefers-color-scheme`; keyboard and screen-reader friendly; works at
 phone width. The view and project filter live in the URL hash (`#view=waiting&project=Shop`).
 
-Security: there is no login, so it binds `127.0.0.1` only. It also rejects foreign `Host` headers (DNS rebinding),
-requires a CSRF token + JSON content type + same-origin `Origin` on every POST, and sends a strict CSP. Do not expose it
-beyond localhost (a non-loopback `--host` prints a warning).
+Security: it binds `127.0.0.1` by default. Tasks are shown only to a signed-in session, and every POST except `/api/login`
+needs one (header `X-Ftask-Session`), started with the passphrase set by `ftask passphrase` (scrypt hash in a `0600` file;
+sessions live in server memory and expire after 8 hours without use). The HttpOnly, SameSite=Strict `ftask_session` cookie
+carries a DIFFERENT token that only opens links (`/api/files/N/...`, `/x/` pages, `/api/tasks/ID/go/N`): browsers send
+`localhost` cookies to every port, so another local server could receive it. With it alone nothing can be changed and the task
+list, tasks, events, budget and config answer 401; files and `/x/` pages can be read until you sign out or the session ends. Form posts on `/x/` pages (the Ask page,
+plugins) need the cookie plus a form token, an HMAC with a server secret that is never served; pages carry an empty
+`_ftoken` field and the board's one small script fills it from `GET /api/form-token`, which answers only to the session
+header. A tab without the session (opened on its own) can read the page but shows "not signed in" when you send. Passphrase
+attempts are limited per client address: after 5 wrong ones in 5 minutes that address is locked, twice as long each time
+it comes back (up to an hour; an address quiet for an hour after its lock starts over), and 100 failures from all addresses
+together pause sign-in for everyone. Programs on the same machine, and everything behind a local proxy such as
+`tailscale serve`, share one address, so they share one lock. Signing out with only the cookie clears the cookie in that
+browser and leaves the session alone; reads by cookie do not extend the session. Only a signed-in request is recorded as the human (stored actor
+`founder`); the CLI refuses `--by founder` and `--by human`. It also rejects foreign `Host` headers (DNS rebinding) unless
+named with `--allow-host`; on `--host 0.0.0.0` it also accepts IP addresses and this machine's own name, never another name.
+It requires a CSRF token + JSON content type + same-origin `Origin` on every POST, rate-limits
+passphrase attempts and sends a strict CSP. At most 128 connections are open at once (when it is full, idle ones and
+those without the session header give way first), and a client that is not signed in has 60 seconds for a whole request. Reach it from a phone through a private network such as Tailscale
+(`tailscale serve`), never the public internet (a non-loopback `--host` prints a warning).
 
-JSON API (used by the UI): `GET /api/version`, `GET /api/tasks`, `GET /api/tasks/ID`, `GET /api/events`,
-`GET /api/config`, `GET /api/files/N/download`, `POST /api/tasks/ID/{step,note,status}`,
-`POST /api/tasks/ID/upload?name=..&step=..` (raw body), `POST /api/files/N/remove`. Tasks are created through the CLI only.
+JSON API (used by the UI): `GET /api/version`, `GET /api/session`, `GET /api/csrf`, `GET /api/form-token` (session header only), `GET /api/tasks`, `GET /api/tasks/ID`,
+`GET /api/tasks/ID/go/N` (opens step N's link), `GET /api/events`, `GET /api/config`, `GET /api/budget`,
+`GET /api/files/N/download`, `GET /api/files/N/view`, `POST /api/login`, `POST /api/logout`,
+`POST /api/tasks/ID/{step,answer,approve,note,status,copy,message,read}`, `POST /api/tasks/ID/upload?name=..&step=..` (raw body),
+`POST /api/files/N/remove`; `answer` and `approve` (except `clear`) need `"seen"`: the step's `text`, `value`, `link`, `to`, `subject`, `not_before`
+and `choices` as the page showed them, or `{"rev": ...}` from the masked step in streaming mode. A step that has changed since
+answers 409 `StepChanged` and nothing is recorded; the Ask page lives under `/x/ask`. Agents create tasks through the CLI; over HTTP only an ask typed on the Ask page (`/x/ask`) creates one.
+
+## Optional files
+
+Each is optional; a missing or invalid file changes nothing. Each is found through an environment variable, or else (for the
+real database only, never a scratch `FTASK_DB`) a pointer file in the config folder whose first non-empty line is an
+absolute path.
+
+| File | Variable | Pointer file | Used by |
+| --- | --- | --- | --- |
+| Lines file | `FTASK_LINES` | `lines-file` | `--line`, `ftask stats --by role`, the budget |
+| Budget file | `FTASK_BUDGET` | `budget-file` | `ftask budget`, the "budget" order of To do |
+| Ask products | `FTASK_ASK_PRODUCTS` | `ask-products-file` | the product list on the Ask page |
+
+Lines file:
+
+```json
+{"roles": ["client", "product"],
+ "lines": {"shop": {"role": "product", "group": "Products"}, "acme": {"role": "client", "group": "Client work"}}}
+```
+
+Budget file (bucket ids, roles and labels are yours; `points`, 0-100, is what a task in the bucket adds to its rank in the
+"budget" order, default share x 50; roles in no bucket fall in "other"):
+
+```json
+{"weekly_hours": 30,
+ "buckets": {"clients":  {"share": 0.6,  "roles": ["client"],  "label": "Client work"},
+             "products": {"share": 0.25, "roles": ["product"], "label": "Products", "points": 25}}}
+```
+
+Ask products (without it, every line that has tasks is offered under the project name it uses most; when the human leaves
+the product to the board, it asks the `claude` CLI to pick one if it is installed, else the fallback is used):
+
+```json
+{"fallback": "shop", "products": [{"line": "shop", "name": "Shop", "project": "Shop", "about": "the online shop"}]}
+```
+
+`notify-on` (or `FTASK_NOTIFY_ON`): the first word `close` means hooks and `ftask wait` wake agents only when the human
+marks a task done or cancelled (everything else they did rides along); `all` (the default) wakes them on every action.
+A chat message always wakes them at once.
+
+Phone alerts, `alerts.json` in the config folder (or `FTASK_ALERTS`; off without it): when an agent adds an urgent task, ftask
+asks an [ntfy](https://ntfy.sh) server to send your phone one fixed sentence, "An urgent task needs you on the board." It never
+sends the title, project or any detail. Choose a long random topic (at least 12 characters) and subscribe to it in the ntfy app:
+
+```json
+{"ntfy_topic": "a-long-random-name-of-yours", "server": "https://ntfy.sh", "max_priority": 10, "quiet": "22:00-07:00",
+ "board_url": "https://yourmachine.your-tailnet.ts.net/", "min_gap_s": 120}
+```
+
+Only `ntfy_topic` is required; the other values shown are the defaults, except `board_url` (empty), the page a tap opens. The
+address it opens contains the task's id.
+
+Measured time (`ftask stats`, `ftask budget`): the human's own events on the board are sorted by time and the gaps between
+them added up, each gap counted as at most five minutes. It is an estimate of attention, not a stopwatch.
 
 ## Backup
 
 Everything is in one SQLite file: `<data dir>/tasks.db` (WAL mode, so `-wal`/`-shm` files sit beside it
-while running). Take a consistent copy with `ftask backup ~/backups/tasks.db` (uses SQLite's online backup), or copy the
-file while the service is stopped. Restore by putting a copy at that path. Schema changes are applied automatically
-(`PRAGMA user_version` migrations in `ftask/store.py`). **Back up the `files/` directory too** (`cp -a`); `ftask backup` covers only the database.
+while running). Take a consistent copy with `ftask backup ~/backups/tasks.db` (uses SQLite's online backup; the copy is readable by you only; it is put together beside the database first, so that disk needs room for one more copy), or copy the
+file while the service is stopped. **Back up the `files/` directory too** (`cp -a`); `ftask backup` covers only the database. A backup of a
+damaged database is refused, so the good ones before it stay. Schema changes are applied automatically (`PRAGMA user_version`
+migrations in `ftask/store.py`), so an older copy opens in a newer version.
+
+Restore with the board stopped, in the data folder (the folder of `ftask path`). `COPY` is the backup; with `ftask backup --rotate` it is
+the newest `tasks-<time>.db` in that folder. What was there is moved aside, not deleted, and nothing moves when the backup is missing:
+
+```sh
+COPY=~/backups/tasks.db
+OLD=before-restore-$(date +%Y%m%d-%H%M%S)
+cp "$COPY" restored.db && mkdir "$OLD" && find . -maxdepth 1 -name 'tasks.db*' -exec mv {} "$OLD"/ \; &&
+  mv restored.db tasks.db && cp -a ~/backups/files .
+```
+
+`tasks.db*` takes the `-wal` file along: one left by a board that was killed would undo the restore. Delete the `before-restore-...` folder
+once the board looks right.
 
 ## Tests
 
 ```
-python3 -m unittest discover -s tests
+python3 -m pytest tests
 ```
+
+(pytest loads `tests/conftest.py`, which sets the test settings; plain `unittest` does not.)
 
 Covers the store, the CLI (subprocess), idempotent upsert, concurrent writers (many processes), and the HTTP API
 including CSRF/Origin/Host rejection, uploads (a 160 MB streamed file; set `FTASK_BIG_TEST=1` for 2 GiB), traversal and

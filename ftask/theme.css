@@ -1,0 +1,54 @@
+/* The board's theme: typefaces and design tokens, shared by the board page (ui.html) and every plugin page the
+   board frames (frame.py). Design context: .impeccable.md. Change colours, type and spacing here only. */
+@font-face { font-family: "Instrument Sans"; src: url(/fonts/instrument-sans-normal.woff2) format("woff2"); font-weight: 400 700; font-stretch: 75% 100%; font-style: normal; font-display: swap; }
+@font-face { font-family: "Instrument Sans"; src: url(/fonts/instrument-sans-italic.woff2) format("woff2"); font-weight: 400 700; font-stretch: 75% 100%; font-style: italic; font-display: swap; }
+@font-face { font-family: "Atkinson Mono"; src: url(/fonts/atkinson-mono.woff2) format("woff2"); font-weight: 200 800; font-display: swap; }
+@font-face { font-family: "Mona Sans"; src: url(/fonts/mona-sans.woff2) format("woff2"); font-weight: 200 900; font-stretch: 75% 125%; font-display: swap; }
+
+:root {
+  /* platinum and black ink; colour appears when they answer (--heat) */
+  --paper: #eceff1;                --surface: #fbfcfc;                --sunken: #e1e6e8;
+  --ink: #0b0d0e;                  --ink-2: #3a4348;                  --ink-3: #566067;
+  --rule: #d0d7da;                 --rule-2: #b7c1c6;                 --ctl: #6f7a80;
+  /* jobs, not decoration: go = the next action and done; ask = needs your answer; hot = urgent / danger; link = links, focus */
+  --go: #0b0d0e;                   --go-ink: #fff;                    --go-soft: #dbe1e4;               --go-text: #0b0d0e;
+  --ask: #b98a4e;                  --ask-soft: #f3e7d7;               --ask-text: #6a4212;              --ask-line: #b98a4e;
+  --hot: #b3261e;                  --hot-soft: #fae3e0;
+  --link: #1d4f9c;                 --focus: #2a67c4;                  --new: #2a67c4;
+  --code-bg: #e6eaec;
+  --metal: linear-gradient(100deg, #000 10%, #2b3236 48%, #0b0d0e 80%);
+  --heat: linear-gradient(100deg, #2b62c9, #7f9fe6 38%, #e3ab66 72%, #cc7830);
+  --lacquer: var(--surface);
+  --shadow-1: 0 1px 2px rgb(11 13 14 / .06);
+  --shadow-2: 0 2px 6px rgb(11 13 14 / .07), 0 14px 36px rgb(11 13 14 / .12);
+  --on-air: oklch(52% 0.2 27);
+  /* space, radius, type */
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px; --s7: 48px;
+  --r1: 6px; --r2: 10px; --r3: 14px;
+  --sans: "Mona Sans", "Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "Atkinson Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --display: "Mona Sans", "Instrument Sans", system-ui, sans-serif;
+  --t-xs: .78rem; --t-sm: .875rem; --t-md: 1rem; --t-lg: 1.125rem;
+  --ease: cubic-bezier(.22, 1, .36, 1);      /* ease-out-quint */
+  --tabbar: 64px;
+  /* layers, lowest first */
+  --z-pane: 5; --z-sticky: 20; --z-head: 30; --z-bar: 40; --z-onair: 50; --z-alert: 60; --z-toast: 70;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  /* black lacquer and platinum; heated-titanium gold for what waits on you, its blue for links */
+  :root {
+    --paper: #000;                   --surface: #111416;                --sunken: #0a0c0d;
+    --ink: #f4f6f7;                  --ink-2: #c3cace;                  --ink-3: #9aa3a9;
+    --rule: #272d31;                 --rule-2: #3a4247;                 --ctl: #7b858b;
+    --go: #e3e8ea;                   --go-ink: #000;                    --go-soft: #23292c;               --go-text: #e3e8ea;
+    --ask: #e0b98a;                  --ask-soft: #2a221a;               --ask-text: #efd3b0;              --ask-line: #a8845c;
+    --hot: #ff8a75;                  --hot-soft: #331a16;
+    --link: #9cc4f5;                 --focus: #9cc4f5;                  --new: #9cc4f5;
+    --code-bg: #0a0c0d;
+    --metal: linear-gradient(100deg, #aeb7bc, #f7f9fa 48%, #c3cbcf);
+    --heat: linear-gradient(100deg, #3f7bf0, #a9c4f7 40%, #f0c793 70%, #d07a35);
+    --lacquer: linear-gradient(165deg, #1a1f22, #0d1011 46%, #0a0c0d);
+    --shadow-1: none; --shadow-2: 0 12px 40px #000;
+  }
+}

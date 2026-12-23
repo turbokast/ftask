@@ -1,3 +1,4 @@
+import http.client
 import os
 import subprocess
 import sys
@@ -9,6 +10,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FTASK = str(ROOT / "bin" / "ftask")
 sys.path.insert(0, str(ROOT))
+os.environ["FTSECRETS_SOCKET"] = "off"  # the tests never talk to a real broker, whatever this machine has installed
+
+
+def _with_session(token):
+    original = http.client.HTTPConnection.request
+
+    def request(conn, method, url, body=None, headers=None, **kw):
+        headers = dict(headers or {})
+        headers.setdefault("X-Ftask-Session", token)
+        return original(conn, method, url, body, headers, **kw)
+    return original, request
 
 
 def eventually(fn, timeout=10.0, interval=0.05):
@@ -29,7 +41,7 @@ class TempDbCase(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self.db = os.path.join(self._tmp.name, "sub", "tasks.db")  # parent dir does not exist yet
         self.data_dir = Path(self.db).parent
-        self.hooks_dir = self.tmp / "hooks"  # never the real the user's real hooks directory
+        self.hooks_dir = self.tmp / "hooks"  # never the real ~/.config/founder-tasks/hooks
         self.hooks_dir.mkdir()
         saved = {k: os.environ.get(k) for k in ("FTASK_HOOKS_DIR", "FTASK_DB", "FTASK_BY", "FTASK_IN_HOOK")}
         os.environ["FTASK_HOOKS_DIR"] = str(self.hooks_dir)
@@ -44,6 +56,21 @@ class TempDbCase(unittest.TestCase):
                 else:
                     os.environ[k] = v
         self.addCleanup(restore)
+
+    def sign_in(self):
+        """Every http.client request this test makes carries a human session for `self.srv`, as the board's
+        browser does after the passphrase. `sign_out()` removes it."""
+        self.sign_out()
+        self.session_token = self.srv.app.sessions.create()
+        original, request = _with_session(self.session_token)
+        http.client.HTTPConnection.request = request
+        self._orig_request = original
+        self.addCleanup(self.sign_out)
+
+    def sign_out(self):
+        if getattr(self, "_orig_request", None):
+            http.client.HTTPConnection.request = self._orig_request
+            self._orig_request = None
 
     def env(self, extra=None):
         e = dict(os.environ, FTASK_DB=self.db, FTASK_HOOKS_DIR=str(self.hooks_dir))

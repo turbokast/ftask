@@ -1,0 +1,382 @@
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from helpers import FTASK, TempDbCase
+from ftask import paths
+from ftask import auth, server
+from ftask import store as st
+
+PASSPHRASE = "correct horse battery staple"
+
+
+class AuthFileCase(TempDbCase):
+    def setUp(self):
+        super().setUp()
+        self.auth_file = self.tmp / "cfg" / "founder-auth.json"
+        auth.PATH_OVERRIDE = self.auth_file
+        self.addCleanup(lambda: setattr(auth, "PATH_OVERRIDE", None))
+
+
+class PassphraseStoreTests(AuthFileCase):
+    def test_only_a_salted_hash_is_stored_in_a_private_file(self):
+        auth.store_passphrase(PASSPHRASE)
+        raw = self.auth_file.read_text()
+        self.assertNotIn(PASSPHRASE, raw)
+        self.assertEqual(oct(self.auth_file.stat().st_mode & 0o777), "0o600")
+        self.assertTrue(auth.verify(PASSPHRASE))
+        self.assertFalse(auth.verify(PASSPHRASE + "x"))
+        self.assertFalse(auth.verify(""))
+
+    def test_short_passphrase_refused_and_nothing_written(self):
+        with self.assertRaises(auth.AuthError):
+            auth.store_passphrase("short")
+        self.assertFalse(self.auth_file.exists())
+
+    def test_verify_is_false_without_a_file_or_with_a_damaged_one(self):
+        self.assertFalse(auth.verify(PASSPHRASE))
+        self.auth_file.parent.mkdir(parents=True)
+        self.auth_file.write_text("{not json")
+        self.assertFalse(auth.verify(PASSPHRASE))
+
+    def test_interactive_set_needs_a_terminal(self):
+        with mock.patch("sys.stdin.isatty", return_value=False):
+            self.assertEqual(auth.set_passphrase_interactive(), 2)
+        self.assertFalse(self.auth_file.exists())
+
+    def test_interactive_set_and_change_ask_for_the_current_passphrase(self):
+        answers = iter([PASSPHRASE, PASSPHRASE])
+        with mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stderr.isatty", return_value=True), \
+                mock.patch("getpass.getpass", side_effect=lambda *_: next(answers)):
+            self.assertEqual(auth.set_passphrase_interactive(), 0)
+        self.assertTrue(auth.verify(PASSPHRASE))
+        with mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stderr.isatty", return_value=True), \
+                mock.patch("getpass.getpass", side_effect=["wrong guess here", "a new passphrase 123", "a new passphrase 123"]):
+            self.assertEqual(auth.set_passphrase_interactive(), 1)
+        self.assertTrue(auth.verify(PASSPHRASE))
+        with mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stderr.isatty", return_value=True), \
+                mock.patch("getpass.getpass", side_effect=[PASSPHRASE, "a new passphrase 123", "a new passphrase 123"]):
+            self.assertEqual(auth.set_passphrase_interactive(), 0)
+        self.assertTrue(auth.verify("a new passphrase 123"))
+        self.assertFalse(auth.verify(PASSPHRASE))
+
+
+class SessionTests(unittest.TestCase):
+    def test_tokens_expire_and_can_be_revoked(self):
+        now = [0.0]
+        s = auth.Sessions(ttl=10, clock=lambda: now[0])
+        token = s.create()
+        self.assertTrue(s.valid(token))
+        self.assertFalse(s.valid("") or s.valid("nope"))
+        now[0] = 11
+        self.assertFalse(s.valid(token))
+        token = s.create()
+        s.revoke(token)
+        self.assertFalse(s.valid(token))
+
+    def test_use_extends_the_session_but_idle_time_still_expires_it(self):
+        now = [0.0]
+        s = auth.Sessions(ttl=10, clock=lambda: now[0])
+        token = s.create()
+        for t in (8, 16, 24):                                 # used every 8s: still valid well past the first 10s
+            now[0] = t
+            self.assertTrue(s.valid(token))
+        now[0] = 35                                           # 11s idle
+        self.assertFalse(s.valid(token))
+        now[0] = 36
+        self.assertFalse(s.valid(token))                      # an expired token is not revived
+
+    def test_attempts_are_counted_before_the_check_and_lock_until_the_window_passes(self):
+        now = [0.0]
+        s = auth.Sessions(max_failures=3, window=60, clock=lambda: now[0])
+        self.assertEqual([s.begin_attempt() for _ in range(5)], [True, True, True, False, False])
+        now[0] = 61
+        self.assertTrue(s.begin_attempt())
+
+    def test_one_address_cannot_lock_out_another(self):
+        now = [0.0]
+        s = auth.Sessions(max_failures=3, window=60, clock=lambda: now[0])
+        self.assertEqual([s.begin_attempt("10.0.0.9") for _ in range(5)], [True, True, True, False, False])
+        self.assertTrue(s.begin_attempt("127.0.0.1"))          # the human on another address still gets in
+
+    def test_the_lock_doubles_each_time_an_address_comes_back(self):
+        now = [0.0]
+        s = auth.Sessions(max_failures=2, window=60, max_lock=200, clock=lambda: now[0])
+        self.assertEqual([s.begin_attempt("a") for _ in range(3)], [True, True, False])   # locked 0..60
+        now[0] = 61
+        self.assertEqual([s.begin_attempt("a") for _ in range(3)], [True, True, False])   # locked 61..181
+        now[0] = 180
+        self.assertFalse(s.begin_attempt("a"))
+        now[0] = 182
+        self.assertEqual([s.begin_attempt("a") for _ in range(3)], [True, True, False])   # capped at 200: 182..382
+        now[0] = 381
+        self.assertFalse(s.begin_attempt("a"))
+        now[0] = 383
+        self.assertTrue(s.begin_attempt("a"))
+        s.create("a")                                           # a good login forgets the address's history
+        now[0] = 384
+        self.assertEqual([s.begin_attempt("a") for _ in range(3)], [True, True, False])
+        now[0] = 445
+        self.assertTrue(s.begin_attempt("a"))                   # back to one window
+
+    def test_many_addresses_together_hit_the_overall_ceiling(self):
+        s = auth.Sessions(max_failures=5, window=60, global_failures=6)
+        self.assertEqual([s.begin_attempt(f"10.0.0.{i}") for i in range(8)], [True] * 6 + [False, False])
+
+    def test_locked_addresses_still_count_towards_the_overall_ceiling(self):
+        now = [0.0]
+        s = auth.Sessions(max_failures=5, window=60, global_failures=20, clock=lambda: now[0])
+        let_through = sum(s.begin_attempt(f"10.0.0.{a}") for a in range(50) for _ in range(6))
+        self.assertEqual(let_through, 20)
+        self.assertFalse(s.begin_attempt("127.0.0.1"))
+        now[0] = 61                                             # and it ends with the window
+        self.assertTrue(s.begin_attempt("127.0.0.1"))
+
+    def test_the_cookie_token_is_separate_and_only_for_reading(self):
+        now = [0.0]
+        s = auth.Sessions(ttl=10, clock=lambda: now[0])
+        token = s.create()
+        cookie = s.cookie_for(token)
+        self.assertTrue(cookie and cookie != token)
+        self.assertTrue(s.valid_cookie(cookie))
+        self.assertFalse(s.valid(cookie))                       # never a session token
+        self.assertFalse(s.valid_cookie(token))
+        self.assertEqual(s.cookie_for(cookie), "")
+        now[0] = 11
+        self.assertFalse(s.valid_cookie(cookie))                # expires with its session
+        token = s.create()
+        cookie = s.cookie_for(token)
+        s.revoke(token)                                         # signing out ends the cookie with the session
+        self.assertFalse(s.valid_cookie(cookie))
+
+    def test_a_good_login_clears_the_count(self):
+        s = auth.Sessions(max_failures=2)
+        s.begin_attempt()
+        s.create()
+        self.assertEqual([s.begin_attempt(), s.begin_attempt(), s.begin_attempt()], [True, True, False])
+
+    def test_the_auth_file_is_the_accounts_own_and_has_no_environment_override(self):
+        auth.PATH_OVERRIDE = None
+        import pwd
+        with mock.patch.dict(os.environ, {"HOME": "/tmp/elsewhere", "FTASK_AUTH_FILE": "/tmp/own.json"}):
+            self.assertEqual(auth.auth_path(), paths.config_dir_at(Path(pwd.getpwuid(os.getuid()).pw_dir)) / "founder-auth.json")
+
+
+class CliRefusesFounderTests(AuthFileCase):
+    def test_every_way_of_naming_the_founder_is_refused_and_records_nothing(self):
+        self.ftask("add", "--project", "P", "--title", "T", "--key", "k",
+                   "--step", "pick", "--choice", "yes", "--choice", "no", check=0)
+        for args, env in [
+            (("reply", "k", "yes", "--by", "founder"), {}),
+            (("reply", "k", "yes", "--by", " FOUNDER "), {}),
+            (("reply", "k", "yes"), {"FTASK_BY": "Founder"}),
+            (("done", "k", "--by", "founder"), {}),
+            (("note", "k", "hi", "--by", "founder"), {}),
+            (("add", "--project", "P", "--title", "T2", "--key", "k2", "--by", "founder"), {}),
+            (("reply", "k", "yes", "--by", "human"), {}),      # the docs' word for the person is reserved too
+            (("done", "k"), {"FTASK_BY": " Human "}),
+        ]:
+            p = self.ftask(*args, env=env)
+            self.assertEqual(p.returncode, 2, (args, p.stdout, p.stderr))
+            self.assertIn("reserved", p.stderr)
+        t = json.loads(self.ftask("show", "k", "--json", check=0).stdout)
+        self.assertEqual((t["status"], t["answers"], t["note"]), ("open", {}, ""))
+        self.assertEqual([e["actor"] for e in t["events"]], ["cli"])
+
+    def test_json_tasks_cannot_name_the_founder_as_creator(self):
+        for field in ("created_by", "by"):
+            p = self.ftask("add", "--json", "-", input=json.dumps(
+                {"project": "P", "title": "T", "key": "kx", field: "Founder"}))
+            self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertEqual(self.ftask("show", "kx").returncode, 3)
+
+    def test_other_actor_labels_still_work(self):
+        self.ftask("add", "--project", "P", "--title", "T", "--key", "k", check=0)
+        self.ftask("note", "k", "hello", "--by", "acme/claude", check=0)
+        for sneaky in ("founder\x01", "Human\u200b", " founder "):
+            self.assertEqual(self.ftask("note", "k", "x", "--by", sneaky).returncode, 2, repr(sneaky))
+        t = json.loads(self.ftask("show", "k", "--json", check=0).stdout)
+        self.assertEqual(t["events"][-1]["actor"], "acme/claude")
+
+    def test_passphrase_command_refuses_without_a_terminal(self):
+        p = self.ftask("passphrase", input="")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("without a terminal", p.stderr)
+
+
+class BoardSignInTests(AuthFileCase):
+    def setUp(self):
+        super().setUp()
+        auth.store_passphrase(PASSPHRASE)
+        self.srv = server.make_server(self.db, "127.0.0.1", 0)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (self.srv.shutdown(), self.srv.server_close()))
+        self.store = self.srv.app.store
+        self.t = self.store.upsert({"project": "P", "title": "T", "key": "k", "steps": [
+            {"text": "pick", "choices": ["yes", "no"]}]}, actor="agent")["task"]
+
+    def call(self, method, path, body=None, session=None, csrf=True):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        h = {"Host": f"localhost:{self.port}", "Content-Type": "application/json"}
+        if csrf:
+            h["X-CSRF-Token"] = self.srv.app.token
+        if session is not None:
+            h["X-Ftask-Session"] = session
+        c.request(method, path, body=None if body is None else json.dumps(body), headers=h)
+        r = c.getresponse()
+        raw = r.read()
+        c.close()
+        return r.status, r, (json.loads(raw) if raw else None)
+
+    def login(self, passphrase=PASSPHRASE):
+        s, r, j = self.call("POST", "/api/login", {"passphrase": passphrase})
+        cookie = r.getheader("Set-Cookie")   # the session is also a read-only cookie for links (downloads, /x/ pages)
+        if s == 200:
+            self.assertIn("HttpOnly", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+        else:
+            self.assertIsNone(cookie)
+        return s, j, (j or {}).get("session")
+
+    def answer(self, session):
+        return self.call("POST", f"/api/tasks/{self.t['id']}/answer", {"index": 0, "chosen": ["yes"], "seen": self.t["steps"][0]}, session=session)
+
+    def test_a_board_write_without_a_session_is_refused_and_records_nothing(self):
+        for session in (None, "forged", ""):
+            s, _, j = self.answer(session)
+            self.assertEqual((s, j["code"]), (401, "login"))
+        self.assertEqual(self.store.get(self.t["id"])["answers"], {})
+        self.assertEqual([e["kind"] for e in self.store.task_events(self.t["id"])], ["created"])
+
+    def test_wrong_passphrase_gives_no_session_and_five_wrong_ones_lock_the_login(self):
+        for _ in range(5):
+            s, j, session = self.login("wrong passphrase here")
+            self.assertEqual((s, session), (401, None))
+        s, j, session = self.login(PASSPHRASE)
+        self.assertEqual((s, session), (429, None))
+
+    def test_signed_in_answer_is_recorded_as_the_founder_with_the_ui_marker(self):
+        s, j, session = self.login()
+        self.assertEqual((s, j["signed_in"]), (200, True))
+        s, _, j = self.answer(session)
+        self.assertEqual(s, 200)
+        ev = [e for e in self.store.task_events(self.t["id"]) if e["kind"] == "answer"][-1]
+        self.assertEqual((ev["actor"], ev["detail"]["chosen"], ev["detail"]["via"]), ("founder", ["yes"], "ui-session"))
+
+    def test_the_marker_is_only_on_ui_events_and_not_set_by_other_store_calls(self):
+        self.store.set_note(self.t["id"], "x", actor="acme/claude")
+        ev = self.store.task_events(self.t["id"])[-1]
+        self.assertNotIn("via", ev["detail"])
+        self.assertIsNone(st.VIA.get())
+
+    def test_logout_ends_the_session(self):
+        _, _, session = self.login()
+        self.assertEqual(self.answer(session)[0], 200)
+        self.assertEqual(self.call("POST", "/api/logout", {}, session=session)[0], 200)
+        self.assertEqual(self.answer(session)[0], 401)
+
+    def test_a_file_that_arrives_after_the_session_ended_is_not_kept(self):
+        token = self.login()[2]
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        self.addCleanup(s.close)
+        s.sendall((f"POST /api/tasks/{self.t['id']}/upload?name=a.txt HTTP/1.1\r\nHost: localhost:{self.port}\r\nContent-Type: application/octet-stream\r\n"
+                   f"X-CSRF-Token: {self.srv.app.token}\r\nX-Ftask-Session: {token}\r\nContent-Length: 5\r\n\r\n").encode())
+        time.sleep(0.5)
+        auth.store_passphrase("a different long passphrase")
+        s.sendall(b"hello")
+        self.assertIn(b" 401 ", s.recv(4096).split(b"\r\n")[0])
+        self.assertEqual(self.store.get(self.t["id"])["files"], [])
+
+    def test_a_change_whose_body_arrives_after_the_session_ended_is_refused(self):
+        token = self.login()[2]
+        body = b'{"note": "too late"}'
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        self.addCleanup(s.close)
+        s.sendall((f"POST /api/tasks/{self.t['id']}/note HTTP/1.1\r\nHost: localhost:{self.port}\r\nContent-Type: application/json\r\n"
+                   f"X-CSRF-Token: {self.srv.app.token}\r\nX-Ftask-Session: {token}\r\nContent-Length: {len(body)}\r\n\r\n").encode())
+        time.sleep(0.5)                          # the headers have been read and the session was still good
+        auth.store_passphrase("a different long passphrase")
+        s.sendall(body)
+        self.assertIn(b" 401 ", s.recv(4096).split(b"\r\n")[0])
+        self.assertEqual(self.store.get(self.t["id"])["note"], "")
+
+    def test_a_new_passphrase_ends_every_session(self):
+        """Someone who learned the old passphrase signed in before it was changed."""
+        token = self.login()[2]
+        cookie = self.srv.app.sessions.cookie_for(token)
+        self.assertEqual(self.call("GET", "/api/tasks", session=token)[0], 200)
+        auth.store_passphrase("a different long passphrase")
+        self.assertEqual(self.call("GET", "/api/tasks", session=token)[0], 401)
+        self.assertEqual(self.call("POST", f"/api/tasks/{self.t['id']}/note", {"note": "x"}, session=token)[0], 401)
+        self.assertFalse(self.srv.app.sessions.valid_cookie(cookie))
+        self.assertFalse(self.srv.app.sessions.known(token, cookie))
+        self.assertEqual(self.login()[0], 401)
+        self.assertEqual(self.call("GET", "/api/tasks", session=self.login("a different long passphrase")[2])[0], 200)
+
+    def test_a_sign_in_that_overlaps_the_change_gets_no_lasting_session(self):
+        """The old passphrase is checked, it is changed, and only then is the session made."""
+        real = auth.verify
+
+        def slow(p):
+            ok = real(p)
+            auth.store_passphrase("a different long passphrase")
+            return ok
+        with mock.patch.object(auth, "verify", slow):
+            tok = self.login()[2]
+        self.assertEqual(self.call("GET", "/api/tasks", session=tok or "none")[0], 401)
+
+    def test_an_auth_file_that_is_gone_ends_the_sessions_too(self):
+        token = self.login()[2]
+        auth.auth_path().unlink()
+        self.assertEqual(self.call("GET", "/api/tasks", session=token)[0], 401)
+
+    def test_a_cookie_is_not_a_credential(self):
+        _, _, session = self.login()
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("POST", f"/api/tasks/{self.t['id']}/answer", body=json.dumps({"index": 0, "chosen": ["yes"]}),
+                  headers={"Host": f"localhost:{self.port}", "Content-Type": "application/json",
+                           "X-CSRF-Token": self.srv.app.token, "Cookie": f"ftask_session={session}"})
+        self.assertEqual(c.getresponse().status, 401)
+        c.close()
+
+    def test_parallel_wrong_guesses_are_capped_by_the_limit(self):
+        results = []
+
+        def guess():
+            results.append(self.login("wrong passphrase here")[0])
+        threads = [threading.Thread(target=guess) for _ in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(results).count(401), 5)
+        self.assertEqual(sorted(results).count(429), 7)
+
+    def test_login_without_a_configured_passphrase_says_how_to_set_one(self):
+        self.auth_file.unlink()
+        s, _, j = self.call("POST", "/api/login", {"passphrase": "anything at all"})
+        self.assertEqual(s, 503)
+        self.assertIn("ftask passphrase", j["error"])
+
+    def test_login_still_needs_the_csrf_token(self):
+        s, _, j = self.call("POST", "/api/login", {"passphrase": PASSPHRASE}, csrf=False)
+        self.assertEqual((s, j["code"]), (403, "csrf"))
+
+    def test_session_endpoint_reports_state(self):
+        s, _, j = self.call("GET", "/api/session")
+        self.assertEqual((s, j), (200, {"signed_in": False, "passphrase_set": True}))
+        _, _, session = self.login()
+        self.assertTrue(self.call("GET", "/api/session", session=session)[2]["signed_in"])
+
+
+if __name__ == "__main__":
+    unittest.main()

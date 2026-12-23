@@ -8,10 +8,14 @@ import unittest
 from pathlib import Path
 
 from helpers import TempDbCase, eventually
-from ftask import hooks, paths
+from ftask import paths
+from ftask import hooks
+from ftask import store as st
 from ftask import server
 from ftask import store as st
 
+
+OWNER_VARS = (*hooks.OWNER_ENV.values(), "FTASK_OWNER_PANE")   # the agent context these tests set
 
 class HookTests(TempDbCase):
     def setUp(self):
@@ -47,9 +51,9 @@ cat > "{self.out}/{name}.$seq.json"
         self.assertEqual((ev["kind"], ev["actor"], ev["task_id"], ev["task_key"], ev["task_title"], ev["task_project"]),
                          ("done", "founder", self.t["id"], "acme/shop/pay", "Pay the invoice", "Shop"))
         self.assertEqual(ev["seq"], int(seq))
-        log = (self.data_dir / "hooks.log").read_text()
-        self.assertIn("on-done", log)
-        self.assertIn("rc=0", log)
+        path = self.data_dir / "hooks.log"      # written after the hook has ended, so a moment after its output
+        eventually(lambda: path.exists() and "rc=0" in path.read_text())
+        self.assertIn("on-done", path.read_text())
 
     def test_which_hooks_run_for_which_events(self):
         for n in ("on-done", "on-note", "on-upload", "on-any"):
@@ -83,18 +87,19 @@ cat > "{self.out}/{name}.$seq.json"
         self.s.set_status("acme/shop/pay", "done", actor="founder")
         self.assertLess(time.monotonic() - t0, 1.5)
         t0 = time.monotonic()
-        p = self.ftask("done", "acme/shop/pay", "--by", "founder")  # already done: no event, just checking speed
+        p = self.ftask("done", "acme/shop/pay")  # already done: no event, just checking speed
         self.assertEqual(p.returncode, 0)
         self.assertFalse((self.out / "finished").exists())
         eventually(lambda: (self.out / "finished").exists(), timeout=15)
 
-    def test_cli_with_by_founder_runs_hooks_and_returns_fast(self):
-        self.write_hook("on-any", "sleep 3\ncat > %s/cli.json\n" % self.out)
-        t0 = time.monotonic()
-        self.ftask("note", "acme/shop/pay", "from the terminal", "--by", "founder", check=0)
-        self.assertLess(time.monotonic() - t0, 2.5)
-        eventually(lambda: (self.out / "cli.json").exists(), timeout=15)
-        self.assertEqual(json.loads((self.out / "cli.json").read_text())["detail"]["note"], "from the terminal")
+    def test_cli_refuses_the_founder_actor_and_runs_no_hook(self):
+        self.write_hook("on-any", "touch %s/cli.json\n" % self.out)
+        p = self.ftask("note", "acme/shop/pay", "from the terminal", "--by", "founder", check=2)
+        self.assertIn("reserved", p.stderr)
+        self.ftask("note", "acme/shop/pay", "from the terminal", env={"FTASK_BY": " Human "}, check=2)
+        time.sleep(1.0)
+        self.assertFalse((self.out / "cli.json").exists())
+        self.assertNotEqual(self.s.get("acme/shop/pay")["note"], "from the terminal")
 
     def test_hook_timeout_kills_and_logs(self):
         self.write_hook("on-done", "echo started\nsleep 30\ntouch %s/survived\n" % self.out)
@@ -116,9 +121,9 @@ cat > "{self.out}/{name}.$seq.json"
         self.assertIn("oops", (self.data_dir / "hooks.log").read_text())
 
     def test_hooks_do_not_recurse(self):
-        # a hook that itself records a founder event must not retrigger hooks
+        # a hook that itself records a human event must not retrigger hooks
         self.write_hook("on-note", 'echo x >> "%s/ran"\nftask_py="%s"\n' % (self.out, "")
-                        + f'{os.sys.executable} {Path(__file__).resolve().parent.parent / "bin" / "ftask"} note "$FTASK_ID" "again" --by founder\n')
+                        + f'PYTHONPATH={Path(__file__).resolve().parent.parent} {os.sys.executable} -c "from ftask.store import Store; import os; Store(os.environ[\'FTASK_DB\']).set_note(os.environ[\'FTASK_ID\'], \'again\', actor=\'founder\')"\n')
         self.s.set_note("acme/shop/pay", "first", actor="founder")
         eventually(lambda: (self.out / "ran").exists())
         eventually(lambda: self.s.get("acme/shop/pay")["note"] == "again")
@@ -129,7 +134,7 @@ cat > "{self.out}/{name}.$seq.json"
         del os.environ["FTASK_HOOKS_DIR"]
         self.assertIsNone(hooks.hooks_dir(self.db))
         real = hooks.real_default_db()
-        self.assertEqual(hooks.hooks_dir(real), paths.hooks_dir())
+        self.assertEqual(hooks.hooks_dir(real), paths.config_dir() / "hooks")
 
     def test_notify_cmd_runs_for_founder_events_only(self):
         out = self.out
@@ -138,7 +143,7 @@ cat > "{self.out}/{name}.$seq.json"
                           actor="agent")
         self.assertEqual(r["action"], "updated")
         self.assertEqual(self.s.get("acme/shop/pay")["notify_cmd"], cmd)
-        self.s.set_note("acme/shop/pay", "agent note", actor="shop/claude")  # not a founder event
+        self.s.set_note("acme/shop/pay", "agent note", actor="shop/claude")  # not a human event
         self.s.set_note("acme/shop/pay", "founder note", actor="founder")
         txt = eventually(lambda: [p for p in out.iterdir() if p.suffix == ".txt"])
         self.assertEqual(txt[0].read_text().strip(), "note acme/shop/pay Shop")
@@ -159,7 +164,7 @@ cat > "{self.out}/{name}.$seq.json"
         self.addCleanup(lambda: os.environ.pop("FTASK_HOOK_TIMEOUT", None))
         self.ftask("add", "--project", "P", "--title", "T", "--key", "p/t", "--notify-cmd", "sleep 20", check=0)
         t0 = time.monotonic()
-        self.ftask("done", "p/t", "--by", "founder", check=0)
+        st.Store(self.db).set_status("p/t", "done", actor="founder")
         self.assertLess(time.monotonic() - t0, 2.5)
         eventually(lambda: "TIMEOUT" in ((self.data_dir / "hooks.log").read_text() if (self.data_dir / "hooks.log").exists() else ""), timeout=15)
         self.assertIn("notify_cmd: sleep 20", self.ftask("show", "p/t", check=0).stdout)
@@ -174,6 +179,7 @@ class HttpHookTests(TempDbCase):
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(lambda: (self.srv.shutdown(), self.srv.server_close()))
         self.store = self.srv.app.store
+        self.sign_in()
         self.t = self.store.upsert({"project": "P", "title": "T", "key": "k"}, actor="agent")["task"]
 
     def post(self, path, body):
@@ -225,6 +231,10 @@ class HttpHookTests(TempDbCase):
         self.assertTrue(j["listeners"]["notify_cmd"])
 
 
+if __name__ == "__main__":
+    unittest.main()
+
+
 class OwnerTests(TempDbCase):
     """Agent-side events remember the agent's pane/session/folder; human hooks receive it as FTASK_OWNER."""
 
@@ -232,7 +242,7 @@ class OwnerTests(TempDbCase):
         super().setUp()
         self.out = self.tmp / "out"
         self.out.mkdir()
-        self.saved = {k: os.environ.get(k) for k in hooks.OWNER_ENV.values()}
+        self.saved = {k: os.environ.get(k) for k in OWNER_VARS}
         for k in self.saved:
             os.environ.pop(k, None)
 
@@ -244,11 +254,6 @@ class OwnerTests(TempDbCase):
                 os.environ[k] = v
         super().tearDown()
 
-    def write_hook(self, name, body):
-        p = self.hooks_dir / name
-        p.write_text("#!/bin/sh\n" + body + "\n")
-        p.chmod(0o755)
-
     def owner(self, key):
         s = st.Store(self.db)
         tid = s.get(key)["id"]
@@ -256,28 +261,37 @@ class OwnerTests(TempDbCase):
         return json.loads(row["context"]) if row else None
 
     def test_agent_event_records_owner_and_hook_gets_it(self):
-        os.environ["HERDR_PANE_ID"] = "w9:p1"
+        os.environ["FTASK_OWNER_PANE"] = "w9:p1"
         os.environ["CLAUDE_CODE_SESSION_ID"] = "sess-1"
         s = st.Store(self.db)
         s.upsert({"project": "Shop", "title": "Pay", "key": "o/k"}, actor="agent")
-        self.assertEqual((self.owner("o/k")["herdr_pane"], self.owner("o/k")["claude_session"]), ("w9:p1", "sess-1"))
+        self.assertEqual((self.owner("o/k")["pane"], self.owner("o/k")["claude_session"]), ("w9:p1", "sess-1"))
         self.assertIn("cwd", self.owner("o/k"))
-        os.environ["HERDR_PANE_ID"] = "w9:p2"   # a later agent touching the task becomes its owner
+        os.environ["FTASK_OWNER_PANE"] = "w9:p2"   # a later agent touching the task becomes its owner
         s.set_note("o/k", "agent note", actor="agent")
-        self.assertEqual(self.owner("o/k")["herdr_pane"], "w9:p2")
-        for k in hooks.OWNER_ENV.values():       # the web UI process has no agent context
+        self.assertEqual(self.owner("o/k")["pane"], "w9:p2")
+        for k in OWNER_VARS:       # the human's UI process has no agent context
             os.environ.pop(k, None)
         self.write_hook("on-any", f'printf "%s" "$FTASK_OWNER" > "{self.out}/owner.$FTASK_SEQ"')
-        s.set_note("o/k", "human reply", actor="founder")
+        s.set_note("o/k", "founder reply", actor="founder")
         f = eventually(lambda: sorted(self.out.iterdir()))[0]
-        self.assertEqual(json.loads(f.read_text())["herdr_pane"], "w9:p2")
-        self.assertEqual(self.owner("o/k")["herdr_pane"], "w9:p2")   # human events never change the owner
+        self.assertEqual(json.loads(f.read_text())["pane"], "w9:p2")
+        self.assertEqual(self.owner("o/k")["pane"], "w9:p2")   # human events never change the owner
+
+    def test_unattended_runs_never_become_the_owner(self):
+        # an unattended run (settings' unattended_actors) has an agent context of its own; it must not take a task from the session
+        os.environ["FTASK_UNATTENDED_ACTORS"] = "lane/, watch/,tracker/"
+        self.addCleanup(os.environ.pop, "FTASK_UNATTENDED_ACTORS", None)
+        os.environ["FTASK_OWNER_PANE"] = "w9:p1"
+        s = st.Store(self.db)
+        s.upsert({"project": "Agents", "title": "Agent: x", "key": "o/agents/u"}, actor="work/claude")
+        os.environ["FTASK_OWNER_PANE"] = "w9:headless"
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "lane-sess"
+        for actor in ("lane/chores", "watch/script", "tracker/script"):
+            s.set_note("o/agents/u", f"from {actor}", actor=actor)
+        self.assertEqual(self.owner("o/agents/u")["pane"], "w9:p1")
 
     def test_no_agent_context_records_nothing(self):
         s = st.Store(self.db)
         s.upsert({"project": "Shop", "title": "Pay", "key": "o/n"}, actor="agent")
         self.assertIsNone(self.owner("o/n"))
-
-
-if __name__ == "__main__":
-    unittest.main()

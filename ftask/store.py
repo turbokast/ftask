@@ -5,6 +5,7 @@ the web server) serialise cleanly; WAL + busy_timeout make waiting cheap.
 """
 from __future__ import annotations
 
+import contextvars
 import errno
 import hashlib
 import json
@@ -12,18 +13,51 @@ import os
 import random
 import re
 import secrets
+import shutil
 import sqlite3
 import stat
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import budget as bg, settings
 from . import files as fs
+from . import lines as ln
+from . import redact
 from . import paths
 
 STATUSES = ("open", "waiting", "done", "cancelled")
 CLOSED = ("done", "cancelled")
 DEFAULT_PRIORITY = 100
+
+# What kind of ask a task is (one place; empty is allowed). `line` is a short id of a product line (see lines.py).
+KINDS = ("decide", "approve", "sign-in", "pay", "call", "console", "read", "post", "do", "notice")
+# "notice": something an agent decided and did on its own recommendation (default and proceed): made already done, so
+# it never sits in their To do; the board shows "Undo this",
+# which sends the agent the message "Undo this, please."
+# Kinds of work an agent can often do itself with a browser, saved logins, email and API keys. A new task of one of
+# these kinds for the human must say what the agent tried first (`tried`), so the human is not handed work an agent
+# could have done. The agents' own tasks are exempt.
+TRY_FIRST_KINDS = ("do", "console", "sign-in")
+# The agents' own queue. size says what sort of agent work a task is:
+#   chore      a job that should be done when it comes due (the default for an agent task)
+#   build      a project with a plan, advanced by the builds lane, never on the daily chore list
+#   watch      waits for something outside (a reply, a page change); ops/watch reopens it on a hit or its deadline
+#   recurring  a check that is meant to come back (weekly checks)
+# lane says which kind of agent run takes it (inbox, chores, builds, marketplaces, events-seasonal, repo:<name>, ...).
+SIZES = ("chore", "build", "watch", "recurring")
+# A chore that came due and was parked again this many times may not be parked again: do it, promote it, or cancel it.
+DEFER_CAP = 3
+DEFER_REFUSED = ("{ref} has been put off {n} times already (last reason: {reason}). A chore may not be put off a "
+                 "{nth} time. Do one of: (1) do it now and mark it done; (2) promote it if it is really a project: "
+                 "`ftask agent promote {ref}` (size build, lane builds), or re-run add with --size build / watch / "
+                 "recurring if that is what it is; (3) cancel it with the reason: `ftask agent drop {ref} --reason "
+                 "'...'` (the human gets one notice). No endless snoozing.")
+LANE_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]*$")
+TRIED_MISSING = ("a {kind} task for the human needs --tried: one or two sentences on what you tried yourself first "
+                 "(a browser, saved logins, email, the API) and why it did not work. If you have not tried, try first.")
+LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")  # no spaces, starts with a letter or digit (as the key slugs do)
 
 ID_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz"  # no 0/1/i/l/o
 ID_LEN = 6
@@ -44,9 +78,20 @@ LIMITS = {
     "step_label": 100,
     "accept": 200,
     "file_label": 200,
+    "choice": 200,
+    "tried": 1000,
+    "other": 2000,
+    "message": 4000,
+    "reply": 20000,
+    "choices": 20,
+    "line": 64,
+    "approve_line": 500,
+    "lane": 64,
+    "defer_reason": 1000,
 }
 
 BUSY_TIMEOUT_MS = 30000
+SECRETS_LOG = "secrets"  # task id of events about the secrets store that belong to no task (there is no such task row)
 
 
 class FtaskError(Exception):
@@ -64,6 +109,11 @@ class NotFound(FtaskError):
 
 
 class Ambiguous(FtaskError):
+    code = 4
+
+
+class StepChanged(FtaskError):
+    """The step is not the one the page showed: an agent changed it after the human opened it."""
     code = 4
 
 
@@ -94,6 +144,12 @@ _REL = re.compile(r"^(\d+)\s*([smhdw])$")
 _REL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
 
+def _from_iso(s: str) -> datetime:
+    """datetime.fromisoformat, with the two common forms Python 3.9 and 3.10 refuse: a final Z, and +0100 without a colon."""
+    return datetime.fromisoformat(re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", re.sub(r"[zZ]$", "+00:00", s))
+                                  if "T" in s or " " in s else s)
+
+
 def parse_since(text: str) -> str:
     """Accept ISO date/datetime (UTC assumed when no offset) or relative like 2h, 7d."""
     s = (text or "").strip()
@@ -101,17 +157,23 @@ def parse_since(text: str) -> str:
         raise ValidationError("empty time value")
     m = _REL.match(s)
     if m:
-        dt = datetime.now(timezone.utc) - timedelta(seconds=int(m.group(1)) * _REL_UNITS[m.group(2)])
+        try:
+            dt = datetime.now(timezone.utc) - timedelta(seconds=int(m.group(1)) * _REL_UNITS[m.group(2)])
+        except OverflowError:
+            raise ValidationError(f"{text!r} is too long ago")
     else:
         try:
-            dt = datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00"))
+            dt = _from_iso(s)
         except ValueError:
             raise ValidationError(
                 f"cannot parse time {text!r}; use ISO-8601 (2026-10-22, 2026-10-22T09:30:00Z) or relative (30m, 2h, 7d)"
             )
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    try:
+        return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    except OverflowError:
+        raise ValidationError(f"{text!r} is not a usable time")
 
 
 # --------------------------------------------------------------------------
@@ -186,8 +248,8 @@ MIGRATIONS = [
         created_at TEXT NOT NULL
     );
     """,
-    # v3: who last acted on a task from the agent side (terminal pane, session, folder), so human events
-    # can be pushed back to that agent (see hooks.owner_context and the FTASK_OWNER hook variable)
+    # v3: who last acted on a task from the agent side (terminal pane, session, folder), so human
+    # events can be pushed back to that agent (see hooks.owner_context and the FTASK_OWNER hook variable)
     """
     CREATE TABLE owners (
         task_id  TEXT PRIMARY KEY,
@@ -195,11 +257,77 @@ MIGRATIONS = [
         at       TEXT NOT NULL
     );
     """,
+    # v4: multiple-choice steps; the human's answers by step index ({"2": ["Sunday 19:00"]})
+    """
+    ALTER TABLE tasks ADD COLUMN answers TEXT NOT NULL DEFAULT '{}';
+    """,
+    # v5: which product line a task belongs to, and what kind of ask it is. Both optional, nullable, additive:
+    # old agents never send them and old rows stay NULL (no rewrite of existing rows, so it is instant on a big table)
+    """
+    ALTER TABLE tasks ADD COLUMN line TEXT;
+    ALTER TABLE tasks ADD COLUMN kind TEXT;
+    CREATE INDEX idx_tasks_line ON tasks(line);
+    """,
+    # v6: what the agent tried before handing the human a do / console / sign-in task
+    """
+    ALTER TABLE tasks ADD COLUMN tried TEXT NOT NULL DEFAULT '';
+    """,
+    # v7: call windows:
+    # a JSON list of "HH:MM-HH:MM" (every day) or "YYYY-MM-DD HH:MM-HH:MM" (that day only), in the board's zone
+    """
+    ALTER TABLE tasks ADD COLUMN call_windows TEXT NOT NULL DEFAULT '[]';
+    """,
+    # v8: the agents' own queue: which lane takes it, what size of work it is, who holds it until when,
+    # and how often it came due and was parked again (with the last reason). Additive and nullable: old rows stay as
+    # they are; a NULL size counts as a chore.
+    """
+    ALTER TABLE tasks ADD COLUMN lane TEXT;
+    ALTER TABLE tasks ADD COLUMN size TEXT;
+    ALTER TABLE tasks ADD COLUMN claimed_by TEXT NOT NULL DEFAULT '';
+    ALTER TABLE tasks ADD COLUMN claim_until TEXT;
+    ALTER TABLE tasks ADD COLUMN defers INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE tasks ADD COLUMN defer_reason TEXT NOT NULL DEFAULT '';
+    CREATE INDEX idx_tasks_lane ON tasks(lane);
+    """,
+    # v9: agent runs: one row per agent session (seat = owns one area, worker = one job,
+    # responder = answers one message) with how it started and ended, how often it was compacted and pushed to, and what it cost; and the
+    # session id on every agent-side event, so a task links to the transcript that did the work. Additive.
+    """
+    ALTER TABLE events ADD COLUMN session TEXT;
+    CREATE INDEX idx_events_session ON events(session);
+    CREATE TABLE runs (
+        session      TEXT PRIMARY KEY,
+        kind         TEXT NOT NULL,
+        seat         TEXT,
+        lane         TEXT,
+        model        TEXT,
+        cwd          TEXT,
+        pane         TEXT,
+        actor        TEXT,
+        source       TEXT,
+        prev_session TEXT,
+        started_at   TEXT NOT NULL,
+        ended_at     TEXT,
+        end_reason   TEXT,
+        compactions  INTEGER NOT NULL DEFAULT 0,
+        pushes       INTEGER NOT NULL DEFAULT 0,
+        tokens_in    INTEGER,
+        tokens_out   INTEGER,
+        note         TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX idx_runs_started ON runs(started_at);
+    """,
 ]
+RUN_KINDS = ("seat", "worker", "responder", "other")
+CLAIM_HEARTBEAT_MIN = 90   # any event by the claim holder keeps its claim for at least this long
 
 
 def default_db_path() -> Path:
-    return paths.default_db_path()
+    env = os.environ.get("FTASK_DB")
+    if env:
+        return Path(env).expanduser()
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return paths.real_db_path()
 
 
 class Conn(sqlite3.Connection):
@@ -297,6 +425,9 @@ class _Tx:
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
+_SURROGATE = re.compile("[\ud800-\udfff]")     # half of a character: it cannot be stored as UTF-8
+
+
 def _str(name, v, limit, *, required=False, multiline=False):
     if v is None:
         v = ""
@@ -305,7 +436,7 @@ def _str(name, v, limit, *, required=False, multiline=False):
     v = v.replace("\r\n", "\n").strip() if not multiline else v.replace("\r\n", "\n")
     if multiline:
         v = v.strip("\n")
-    if _CTRL.search(v):
+    if _CTRL.search(v) or _SURROGATE.search(v):
         raise ValidationError(f"{name} contains control characters")
     if required and not v.strip():
         raise ValidationError(f"{name} is required")
@@ -339,8 +470,11 @@ def normalize_link(v):
     v = _str("link", v, LIMITS["step_link"])
     if not v:
         return ""
-    if not re.match(r"^(https?://|mailto:)\S+$", v, re.I):
-        raise ValidationError(f"link must be an http(s):// or mailto: URL without spaces, got {v!r}")
+    if not re.match(r"^(https?://|mailto:|tel:|sms:)\S+$", v, re.I):
+        raise ValidationError(f"link must be an http(s)://, mailto:, tel: or sms: address without spaces, got {v!r}; "
+                              "for anything else put the text in --value so it gets a Copy button")
+    if re.match(r"^(tel|sms):", v, re.I) and not re.fullmatch(r"(?i)(tel|sms):\+?[0-9][0-9 ()-]{4,30}", v):
+        raise ValidationError(f"a tel: or sms: link must be a phone number such as tel:+442079460000, got {v!r}")
     return v
 
 
@@ -381,6 +515,71 @@ def _attach_list(v, what):
     return [_abs_file(x, what) for x in items]
 
 
+# A last step that only says to press Done: the Done button is right under the steps. A bare one (text only, nothing to copy, open, answer or upload) is
+# dropped when a task is created; a task that already has one keeps it (dropping it would change the step count and clear their
+# ticks), and the board does not show it.
+PRESS_DONE_RE = re.compile(r"^\W*(?:then\s+|and\s+|finally,?\s+)?(?:when[^,]{0,30},\s*)?(?:press|click|tap|hit)\s+(?:the\s+)?\W*done\b", re.I)
+PRESS_DONE_MORE = re.compile(r"\bthen\b|\band\b|;|\balso\b", re.I)   # "Press Done, then reply ...": a second instruction, kept
+
+
+def is_press_done(step) -> bool:
+    if not isinstance(step, dict) or set(step) - {"text"}:
+        return False
+    t = str(step.get("text") or "").strip()
+    m = PRESS_DONE_RE.match(t)
+    return len(t) <= 100 and bool(m) and not PRESS_DONE_MORE.search(t[m.end():])
+
+
+# A step's brief: what the human needs in front of them for that step (facts, a script, the history), drawn by the board
+# under the step text.
+#   facts:   [[label, value], ...]        e.g. ["Best time", "12:00 to 13:00"]; a value starting http(s):// is shown as a link
+#   history: [[when, text], ...]          earlier calls and events, newest first
+#   script:  [{"title", "say", "note"}]   what to say, in order; "say" is read out, "note" is a quiet hint
+# Plain text only (the page escapes it); on air the whole brief is hidden.
+BRIEF_LIMITS = {"facts": 30, "history": 15, "script": 14, "label": 40, "value": 600, "when": 40, "text": 400,
+                "title": 80, "say": 900, "note": 400}
+
+
+def normalize_brief(b, i):
+    if b is None:
+        return None
+    if not isinstance(b, dict) or set(b) - {"facts", "history", "script"}:
+        raise ValidationError(f"step {i} brief must be an object with facts, history and/or script")
+    L, out = BRIEF_LIMITS, {}
+
+    def pairs(name, a, b_, la, lb):
+        rows = b.get(name) or []
+        if not isinstance(rows, list) or len(rows) > L[name]:
+            raise ValidationError(f"step {i} brief {name} must be a list of at most {L[name]} pairs")
+        res = []
+        for r in rows:
+            if not (isinstance(r, (list, tuple)) and len(r) == 2):
+                raise ValidationError(f"step {i} brief {name}: each item is a [{a}, {b_}] pair")
+            res.append([_str(f"step {i} brief {a}", r[0], la, required=True), _str(f"step {i} brief {b_}", r[1], lb, multiline=True) or ""])
+        return res
+
+    if "facts" in b:
+        out["facts"] = pairs("facts", "label", "value", L["label"], L["value"])
+    if "history" in b:
+        out["history"] = pairs("history", "when", "text", L["when"], L["text"])
+    if "script" in b:
+        rows = b.get("script") or []
+        if not isinstance(rows, list) or len(rows) > L["script"]:
+            raise ValidationError(f"step {i} brief script must be a list of at most {L['script']} parts")
+        sc = []
+        for r in rows:
+            if not isinstance(r, dict) or set(r) - {"title", "say", "note"}:
+                raise ValidationError(f"step {i} brief script: each part is an object with title, say and note")
+            part = {"title": _str(f"step {i} brief script title", r.get("title"), L["title"], required=True)}
+            for k in ("say", "note"):
+                v = _str(f"step {i} brief script {k}", r.get(k), L[k], multiline=True)
+                if v:
+                    part[k] = v
+            sc.append(part)
+        out["script"] = sc
+    return out or None
+
+
 def normalize_steps(steps, attach_out=None):
     """Validate steps. `attach` (path or list of paths) is not stored in the step: it is collected into
     attach_out as (step_index, absolute_path) and copied in after the task is saved."""
@@ -396,7 +595,8 @@ def normalize_steps(steps, attach_out=None):
             s = {"text": s}
         if not isinstance(s, dict):
             raise ValidationError(f"step {i} must be a string or an object with text/value/link")
-        unknown = set(s) - {"text", "value", "link", "upload", "accept", "label", "attach"}
+        unknown = set(s) - {"text", "value", "link", "upload", "accept", "label", "attach", "choices", "multi", "login", "secret",
+                            "approve", "to", "subject", "not_before", "brief"}
         if unknown:
             raise ValidationError(f"step {i} has unknown fields: {', '.join(sorted(unknown))}")
         step = {"text": _str(f"step {i} text", s.get("text"), LIMITS["step_text"], required=True)}
@@ -405,7 +605,7 @@ def normalize_steps(steps, attach_out=None):
             if not isinstance(value, str):
                 raise ValidationError(f"step {i} value must be a string")
             value = value.replace("\r\n", "\n")
-            if _CTRL.search(value):
+            if _CTRL.search(value) or _SURROGATE.search(value):
                 raise ValidationError(f"step {i} value contains control characters")
             if len(value) > LIMITS["step_value"]:
                 raise ValidationError(f"step {i} value is too long")
@@ -429,6 +629,34 @@ def normalize_steps(steps, attach_out=None):
                 step["accept"] = accept
             if label:
                 step["label"] = label
+        brief = normalize_brief(s.get("brief"), i)
+        if brief:
+            step["brief"] = brief
+        choices = _choices(s.get("choices"), i)
+        multi = s.get("multi")
+        if multi is not None and not isinstance(multi, bool):
+            raise ValidationError(f"step {i} multi must be true or false")
+        if multi and not choices:
+            raise ValidationError(f"step {i}: multi only makes sense with choices")
+        if choices:
+            step["choices"] = choices
+            if multi:
+                step["multi"] = True
+        login = _login_step(s.get("login"), i)
+        if login:
+            if choices or up:
+                raise ValidationError(f"step {i}: a login step cannot also be a question or a file request")
+            step["login"] = login
+        secret = _secret_step(s.get("secret"), i)
+        if secret:
+            if choices or up or login:
+                raise ValidationError(f"step {i}: a secret step cannot also be a question, a file request or a login")
+            step["secret"] = secret
+        approve = _approve_fields(s, step, i)
+        if approve:
+            if choices or up or login or secret:
+                raise ValidationError(f"step {i}: an approve step cannot also be a question, a file request, a login or a secret")
+            step.update(approve)
         out.append(step)
         if attach_out is not None:
             for path in _attach_list(s.get("attach"), f"step {i} attach"):
@@ -436,8 +664,184 @@ def normalize_steps(steps, attach_out=None):
     return out
 
 
+def _iso_utc_ms(dt) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _approve_fields(s, step, i):
+    """The approve-step keys of one step: {"approve": True, "to"?, "subject"?, "not_before"?} or None. A step that approves
+    an exact text carries that text in `value`; `to` and `subject` are short lines shown above it; `not_before` (ISO-8601,
+    a time without an offset counts as UTC) is the time before which the approved text must not be used, kept as UTC."""
+    approve = s.get("approve")
+    if approve is not None and not isinstance(approve, bool):
+        raise ValidationError(f"step {i} approve must be true or false")
+    to = _str(f"step {i} to", s.get("to"), LIMITS["approve_line"])
+    subject = _str(f"step {i} subject", s.get("subject"), LIMITS["approve_line"])
+    nb = s.get("not_before")
+    if nb is not None and nb != "" and not isinstance(nb, str):
+        raise ValidationError(f"step {i} not_before must be an ISO-8601 time")
+    nb = (nb or "").strip()
+    if not approve:
+        if to or subject or nb:
+            raise ValidationError(f"step {i}: to/subject/not_before only make sense with \"approve\": true")
+        return None
+    if not (step.get("value") or "").strip():
+        raise ValidationError(f"step {i}: an approve step needs a value (the exact text to approve)")
+    out = {"approve": True}
+    if to:
+        out["to"] = to
+    if subject:
+        out["subject"] = subject
+    if nb:
+        try:
+            dt = _from_iso(nb)
+        except ValueError:
+            raise ValidationError(f"step {i} not_before must be an ISO-8601 time such as 2026-12-08T09:00:00Z, got {nb!r}") from None
+        out["not_before"] = _iso_utc_ms(dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc))
+    return out
+
+
+def _login_step(v, i):
+    """Login steps belong to the private edition (a password store); here they are refused."""
+    if v is None or v == {}:
+        return None
+    kind = "login"
+    raise ValidationError(f"step {i} {kind}: login and secret steps are not part of the open-source edition")
+
+def _secret_step(v, i):
+    """Secret steps belong to the private edition (a secrets store); here they are refused."""
+    if v is None or v == {}:
+        return None
+    kind = "secret"
+    raise ValidationError(f"step {i} {kind}: login and secret steps are not part of the open-source edition")
+
+def _choices(v, i):
+    """A question step's options: 2 to LIMITS["choices"] distinct non-empty strings, order kept."""
+    if v is None or v == []:
+        return []
+    if not isinstance(v, list):
+        raise ValidationError(f"step {i} choices must be a list of strings")
+    out = []
+    for c in v:
+        if isinstance(c, str) and len(c.strip()) > LIMITS["choice"]:
+            raise ValidationError(f"step {i} choice is too long ({len(c.strip())} > {LIMITS['choice']} characters): a choice "
+                                  "is a button, so keep it to the decision and put the detail in the step text or --why")
+        c = _str(f"step {i} choice", c, LIMITS["choice"], required=True)
+        if c in out:
+            raise ValidationError(f"step {i} has the choice {c!r} twice")
+        out.append(c)
+    if not 2 <= len(out) <= LIMITS["choices"]:
+        raise ValidationError(f"step {i} needs 2 to {LIMITS['choices']} choices (got {len(out)})")
+    return out
+
+
 FIELD_ORDER = ("project", "title", "why", "minutes", "priority", "key", "waiting_on", "steps", "created_by", "status",
-               "notify_cmd", "upload", "accept", "upload_label", "attach")
+               "notify_cmd", "upload", "accept", "upload_label", "attach", "line", "kind", "tried", "call_windows",
+               "lane", "size", "defer_reason")
+
+
+def _check_tried(task, kind, tried, actor) -> None:
+    """Refuse a human task of a try-first kind that does not say what the agent tried (see TRY_FIRST_KINDS)."""
+    if kind not in TRY_FIRST_KINDS or (tried or "").strip() or _actor(actor) == "founder":
+        return
+    if is_agent_task({"project": task.get("project"), "title": task.get("title"), "key": task.get("key"),
+                      "waiting_on": task.get("waiting_on")}):
+        return
+    raise ValidationError(TRIED_MISSING.format(kind=kind))
+
+
+def normalize_line(v):
+    """A line id ('' or None clears it, giving None)."""
+    v = _str("line", v, LIMITS["line"])
+    if not v:
+        return None
+    if not LINE_RE.match(v):
+        raise ValidationError(f"line must be a short id of letters, digits, '.', '_' or '-' (no spaces), got {v!r}")
+    return v
+
+
+_WAIT_DATE = re.compile(r"\s*date\s+(\d{4}-\d+-\d+(?:st|nd|rd|th)?)", re.I)
+
+
+def _waiting_on(value) -> str:
+    """'date YYYY-MM-DD ...' is what brings an agent's job back on its day: a day that does not exist would never come."""
+    text = _str("waiting_on", value, LIMITS["waiting_on"])
+    m = _WAIT_DATE.match(text or "")
+    if m:
+        try:
+            datetime.strptime(m[1], "%Y-%m-%d")
+            ok = len(m[1]) == 10
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ValidationError(f"waiting_on: {m[1]} is not a day in the calendar (write YYYY-MM-DD); the task would never come back")
+    return text
+
+
+CALL_WINDOW_RE = re.compile(r"^(?:(\d{4}-\d{2}-\d{2}) )?([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]|24):([0-5]\d)$")
+MAX_CALL_WINDOWS = 8
+
+
+def normalize_call_windows(v):
+    """Times a task may show in To do: a list of "HH:MM-HH:MM" (every day) or
+    "YYYY-MM-DD HH:MM-HH:MM" (that day only), in the board's zone. [] or None: always shown. Outside them the board lists it
+    under Waiting with its next time."""
+    if v is None or v == "":
+        return []
+    if isinstance(v, str):
+        v = [x for x in re.split(r"\s*(?:,|;|\bor\b)\s*", v) if x.strip()]
+    if not isinstance(v, list):
+        raise ValidationError("call_windows must be a list of \"HH:MM-HH:MM\" or \"YYYY-MM-DD HH:MM-HH:MM\"")
+    if len(v) > MAX_CALL_WINDOWS:
+        raise ValidationError(f"call_windows: at most {MAX_CALL_WINDOWS} windows")
+    out = []
+    for w in v:
+        w = re.sub(r"\s*-\s*", "-", str(w).strip()).replace(".", ":")
+        m = CALL_WINDOW_RE.match(w)
+        if not m:
+            raise ValidationError(f"call window {w!r} must look like 08:00-08:30 or 2026-12-17 14:00-14:30 (the board's time zone)")
+        if m.group(1):
+            try:
+                datetime.strptime(m.group(1), "%Y-%m-%d")
+            except ValueError:
+                raise ValidationError(f"call window {w!r}: {m.group(1)} is not a date") from None
+        a, b = f"{m.group(2)}:{m.group(3)}", f"{m.group(4)}:{m.group(5)}"
+        if not a < b or b > "24:00":
+            raise ValidationError(f"call window {w!r}: the end must be after the start, on the same day")
+        if w not in out:
+            out.append(w)
+    return out
+
+
+def normalize_lane(v):
+    """A lane id ('' or None clears it, giving None): lower case, digits and . _ - : (e.g. chores, repo:shop)."""
+    v = _str("lane", v, LIMITS["lane"])
+    if not v:
+        return None
+    v = v.lower()
+    if not LANE_RE.match(v):
+        raise ValidationError(f"lane must be a short id of lower-case letters, digits, '.', '_', '-' or ':', got {v!r}")
+    return v
+
+
+def normalize_size(v):
+    """One of SIZES ('' or None clears it, giving None, which counts as a chore)."""
+    v = _str("size", v, 20)
+    if not v:
+        return None
+    if v not in SIZES:
+        raise ValidationError(f"size must be one of {', '.join(SIZES)}, got {v!r}")
+    return v
+
+
+def normalize_kind(v):
+    """One of KINDS ('' or None clears it, giving None)."""
+    v = _str("kind", v, 40)
+    if not v:
+        return None
+    if v not in KINDS:
+        raise ValidationError(f"kind must be one of {', '.join(KINDS)}, got {v!r}")
+    return v
 
 
 def normalize_fields(data: dict) -> dict:
@@ -467,7 +871,7 @@ def normalize_fields(data: dict) -> dict:
             raise ValidationError("key must not contain whitespace")
         out["key"] = k or None
     if "waiting_on" in data:
-        out["waiting_on"] = _str("waiting_on", data["waiting_on"], LIMITS["waiting_on"])
+        out["waiting_on"] = _waiting_on(data["waiting_on"])
     attach = []
     if "steps" in data:
         out["steps"] = normalize_steps(data["steps"], attach)
@@ -485,6 +889,20 @@ def normalize_fields(data: dict) -> dict:
         out["accept"] = normalize_accept(data["accept"])
     if "upload_label" in data:
         out["upload_label"] = _str("upload_label", data["upload_label"], LIMITS["step_label"])
+    if "line" in data:
+        out["line"] = normalize_line(data["line"])
+    if "kind" in data:
+        out["kind"] = normalize_kind(data["kind"])
+    if "tried" in data:
+        out["tried"] = _str("tried", data["tried"], LIMITS["tried"], multiline=True).strip()
+    if "call_windows" in data:
+        out["call_windows"] = normalize_call_windows(data["call_windows"])
+    if "lane" in data:
+        out["lane"] = normalize_lane(data["lane"])
+    if "size" in data:
+        out["size"] = normalize_size(data["size"])
+    if "defer_reason" in data:
+        out["defer_reason"] = _str("defer_reason", data["defer_reason"], LIMITS["defer_reason"]).strip()
     if "created_by" in data:
         out["created_by"] = _str("created_by", data["created_by"], LIMITS["created_by"])
     if "status" in data:
@@ -518,8 +936,114 @@ def _pid_alive(pid, pidstart="") -> bool:
     return True
 
 
+AGENT_CREDENTIAL_REFUSAL = ("this text looks like a password, key or token, so it is refused (task text is read by every "
+                            "agent and shown on the board). Keep the value in your own secrets store and name it here; "
+                            "if it is not a secret, reword the part that "
+                            "looks like one (a long random string, a key=value pair or a URL carrying a token)")
+
+
+def _refuse_credential(text, actor="founder") -> None:
+    """Chat messages, task notes and own answers are read by agents: a password, key or token pasted into one is refused,
+    here as well as in the page (the page checks first so it is never sent). An agent is told what to do instead."""
+    if redact.looks_like_credential(text):
+        raise ValidationError(redact.CREDENTIAL_REFUSAL if _actor(actor) == "founder" else AGENT_CREDENTIAL_REFUSAL)
+
+
+def is_approval(a) -> bool:
+    """An answer that is a decision on an approve step (a dict) rather than a list of chosen options."""
+    return isinstance(a, dict)
+
+
+SEEN_FIELDS = redact.SEEN_FIELDS
+STAGE_PREFIX = ".ftask-backup-"       # the private folder a backup is put together in
+
+
+def shown_step(steps, index, seen, kind) -> dict:
+    """The step a click is about. `kind` is the field that makes it that kind of step (`choices`, `approve`). When the page
+    showed one and it is no longer there (an agent removed it or put another kind in its place), that is a changed step too."""
+    step = steps[index] if 0 <= index < len(steps) else None
+    if seen is not None and (step is None or not step.get(kind)):
+        raise StepChanged(f"the agent replaced or removed step {index + 1} after you opened it, so nothing was saved")
+    if step is None:
+        raise ValidationError(f"step index {index} out of range (task has {len(steps)} steps)")
+    if step.get(kind):
+        _check_seen(step, seen, index)
+    return step
+
+
+def _check_seen(step, seen, index) -> None:
+    """`seen` is the step as the page showed it. A click is about what was on the screen, so a step that differs in any of
+    SEEN_FIELDS (an agent changed it meanwhile) is refused and nothing is recorded. On air it is {"rev": redact.step_rev}.
+    None: the caller showed nothing."""
+    if seen is None:
+        return
+    if not isinstance(seen, dict):
+        raise ValidationError("seen must be an object")
+    same = seen["rev"] == redact.step_rev(step) if "rev" in seen else all(seen.get(k) == step.get(k) for k in SEEN_FIELDS)
+    if not same:
+        raise StepChanged(f"the agent changed step {index + 1} after you opened it, so nothing was saved: read it again, then decide")
+
+
+def merge_note(base, now_, saved, sent=()) -> str:
+    """The note to store when the human saves `saved` from a box that showed `base`, and the stored note has become `now_`
+    meanwhile (an agent, or their other device). Line by line: what was taken out of the note meanwhile goes unless they changed
+    it, and what was added stays, below their words. `sent`: what this box sent before without hearing back; it may be stored or
+    not, but its lines are their own earlier words, never somebody else's addition."""
+    if base is None or base == now_:
+        return saved
+    lines = lambda *texts: {x.strip() for t in texts for x in t.split("\n")} - {""}
+    was, is_, mine, own = lines(base), lines(now_), lines(saved), lines(*sent)
+    gone = (was - is_) & own if sent else was - is_             # a line they left out themselves was not taken out by another
+    kept = "\n".join(x for x in saved.split("\n") if x.strip() not in gone).strip()
+    added = "\n".join(x for x in now_.split("\n") if x.strip() in is_ - was - mine - own).strip()
+    return "\n\n".join(x for x in (kept, added) if x) if added or kept != saved.strip() else saved
+
+
+def _approve_same(old, new) -> bool:
+    """The human's decision is about this exact content: the step's text, the text to approve, who it goes to, the subject,
+    and not before when. A later time is still within what they approved; an earlier one, or none, is not."""
+    before, after = old.get("not_before"), new.get("not_before")     # both UTC in one format, so they compare as text
+    if before and (not after or after < before):
+        return False
+    return bool(new.get("approve")) and all(old.get(k) == new.get(k) for k in ("text", "value", "link", "to", "subject"))
+
+
+def _carry_answers(old_steps, old_answers, old_done, new_steps):
+    """What survives when an agent re-adds a task with different steps: (answers, ticked indexes, approvals cleared).
+
+    Question answers: exactly as before (kept only while the step count is the same and that step's text, value, link and choices
+    are unchanged; a different number of steps resets every tick and answer). An approval is kept while its approve step is
+    unchanged at the same position (also when steps were added elsewhere); if its text, value, link, to or subject changed it is
+    replaced by a note {"decision": "stale", "was": ...} (the board then says to approve again) and its tick goes."""
+    same_count = len(new_steps) == len(old_steps)
+    answers, cleared = {}, []
+    for i, a in old_answers.items():
+        if i >= len(new_steps):
+            continue
+        new = new_steps[i]
+        if is_approval(a):
+            if not new.get("approve"):
+                continue
+            if a.get("decision") == "stale" or _approve_same(old_steps[i], new):
+                answers[i] = a
+            else:
+                answers[i] = {"decision": "stale", "was": a.get("decision"), "at": now()}
+                cleared.append(i + 1)
+        elif same_count and all(new.get(k) == old_steps[i].get(k) for k in ("text", "value", "link", "choices")):
+            answers[i] = a
+    live = lambda a: not (is_approval(a) and a.get("decision") == "stale")
+    if same_count:
+        done = [i for i in old_done if i < len(new_steps) and (i not in old_answers or (i in answers and live(answers[i])))]
+    else:
+        done = sorted(i for i, a in answers.items() if is_approval(a) and live(a))
+    return answers, done, cleared
+
+
 def _actor(actor):
-    return (actor or "cli").strip()[: LIMITS["created_by"]] or "cli"
+    actor = str(actor or "cli")
+    if _CTRL.search(actor) or _SURROGATE.search(actor) or "\n" in actor:
+        raise ValidationError("the --by label contains control characters")
+    return actor.strip()[: LIMITS["created_by"]] or "cli"
 
 
 # --------------------------------------------------------------------------
@@ -539,6 +1063,7 @@ def row_to_task(r: sqlite3.Row) -> dict:
         "waiting_on": r["waiting_on"],
         "steps": json.loads(r["steps"]),
         "steps_done": json.loads(r["steps_done"]),
+        "answers": {int(k): v for k, v in json.loads(r["answers"]).items()},
         "note": r["note"],
         "note_at": r["note_at"],
         "created_by": r["created_by"],
@@ -549,6 +1074,16 @@ def row_to_task(r: sqlite3.Row) -> dict:
         "upload": bool(r["upload"]),
         "accept": r["accept"],
         "upload_label": r["upload_label"],
+        "line": r["line"],
+        "kind": r["kind"],
+        "tried": r["tried"] if "tried" in r.keys() else "",
+        "call_windows": json.loads(r["call_windows"]) if "call_windows" in r.keys() else [],
+        "lane": r["lane"] if "lane" in r.keys() else None,
+        "size": r["size"] if "size" in r.keys() else None,
+        "claimed_by": r["claimed_by"] if "claimed_by" in r.keys() else "",
+        "claim_until": r["claim_until"] if "claim_until" in r.keys() else None,
+        "defers": r["defers"] if "defers" in r.keys() else 0,
+        "defer_reason": r["defer_reason"] if "defer_reason" in r.keys() else "",
     }
 
 
@@ -568,14 +1103,166 @@ def row_to_event(r: sqlite3.Row) -> dict:
     return d
 
 
+VIA: contextvars.ContextVar = contextvars.ContextVar("ftask_via", default=None)
+
+
 def _event(conn, task_id, actor, kind, detail=None, at=None):
+    detail = dict(detail or {})
+    if VIA.get() and _actor(actor) == "founder":
+        detail["via"] = VIA.get()
+    who = _actor(actor)
+    session = None if who == "founder" else (os.environ.get("CLAUDE_CODE_SESSION_ID") or None)
     cur = conn.execute(
-        "INSERT INTO events(task_id, at, actor, kind, detail) VALUES (?,?,?,?,?)",
-        (task_id, at or now(), _actor(actor), kind, json.dumps(detail or {}, ensure_ascii=False)),
+        "INSERT INTO events(task_id, at, actor, kind, detail, session) VALUES (?,?,?,?,?,?)",
+        (task_id, at or now(), who, kind, json.dumps(detail, ensure_ascii=False), session),
     )
+    if who != "founder" and kind not in ("claimed", "released", "seen", "delivered"):
+        # heartbeat: the claim holder working on its task keeps the claim (a lapsed claim returns the task to the queue)
+        until = _iso_utc(datetime.now(timezone.utc) + timedelta(minutes=CLAIM_HEARTBEAT_MIN))
+        conn.execute("UPDATE tasks SET claim_until=? WHERE id=? AND claimed_by=? AND claimed_by!='' "
+                     "AND claim_until IS NOT NULL AND claim_until<?", (until, task_id, who, until))
     if getattr(conn, "new_events", None) is not None:
         conn.new_events.append(cur.lastrowid)
     return cur.lastrowid
+
+
+def _parse_at(at):
+    try:
+        return datetime.fromisoformat(str(at).replace("Z", "+00:00")).astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+OPEN_MIN_GAP_S = 60  # at most one "card opened" read event per task per this many seconds
+SINGLE_EVENT_S = 60  # time_spent: one isolated human event counts as this long
+STATS_BY = ("line", "kind", "project", "role")
+
+
+def time_spent(events, cap_seconds=300) -> int:
+    """Estimated active seconds the human spent on ONE task, from their own events on it.
+
+    The rule: take the events whose actor is `founder`, the stored name for the human (everything an agent, a hook or the CLI recorded is ignored), sort
+    them by time (the order of the list does not matter), and add up the gaps between consecutive events, each gap
+    counted as at most `cap_seconds` (default 300: a longer gap means they walked away, so only the first five minutes
+    are theirs). A single isolated event counts as 60 seconds (they must have looked at it for a moment); no human
+    events count as 0. Events with an unreadable time are skipped. Two events at the very same instant give 0 for
+    that gap. This is an estimate of attention, not a stopwatch: time reading before the first event is not seen,
+    except through the `read` event the board records when a task is opened.
+
+    `events`: dicts with `at` (ISO-8601, as the events table stores it) and `actor`. Returns whole seconds."""
+    times = sorted(t for t in (_parse_at(e.get("at")) for e in events if e.get("actor") == "founder") if t is not None)
+    if not times:
+        return 0
+    if len(times) == 1:
+        return SINGLE_EVENT_S
+    total = sum(min((b - a).total_seconds(), cap_seconds) for a, b in zip(times, times[1:]))
+    return int(round(total))
+
+
+def attribute_time(events, cap_seconds=300) -> dict:
+    """The human's active seconds per task, from ONE timeline of their events across every task: {task_id: seconds}.
+
+    Why one timeline: they work through many tasks in one sitting, so summing `time_spent` task by task counts the same
+    minutes once for every task they had open. Here every
+    second of their day is counted at most once. The rule: sort their events (actor `founder`, readable `at`, a `task_id`)
+    by time and look at each gap between consecutive events:
+      - a gap of at most `cap_seconds` is credited to the task of the event that ends it (they were working towards it);
+      - a longer gap between two events on the SAME task counts `cap_seconds` for it (they read on, then walked away:
+        the `time_spent` rule);
+      - a longer gap that ends on a different task counts nothing (a new sitting).
+    A task they touched that ends up with no time (an isolated event) counts SINGLE_EVENT_S, as in `time_spent`. So one
+    task alone gives exactly `time_spent`; across tasks a minute of their day is counted once, not once per open task."""
+    evs = sorted((t, e["task_id"]) for e in events if e.get("actor") == "founder" and e.get("task_id")
+                 for t in [_parse_at(e.get("at"))] if t is not None)
+    out, prev = {}, None
+    for when, tid in evs:
+        add = 0
+        if prev is not None:
+            gap = (when - prev[0]).total_seconds()
+            add = gap if gap <= cap_seconds else (cap_seconds if prev[1] == tid else 0)
+        out[tid] = out.get(tid, 0) + add
+        prev = (when, tid)
+    return {k: int(round(v)) or SINGLE_EVENT_S for k, v in out.items()}
+
+
+def _founder_timeline(c, lo=None, hi=None) -> list:
+    """Every human event (optionally lo <= at < hi, ISO strings), as dicts for attribute_time."""
+    q, args = "SELECT task_id, at, actor FROM events WHERE actor='founder'", []
+    if lo:
+        q += " AND at >= ?"; args.append(lo)
+    if hi:
+        q += " AND at < ?"; args.append(hi)
+    return [{"task_id": r["task_id"], "at": r["at"], "actor": r["actor"]} for r in c.execute(q + " ORDER BY seq", args)]
+
+
+def is_agent_task(t: dict) -> bool:
+    """A task that is the agents' own bookkeeping, not the human's work (names from settings.py). The UI hides the same
+    tasks from To do and Waiting (isAgentTask in ui.html)."""
+    return settings.is_agent_task(t)
+
+
+def _came_due(c, task_id) -> bool:
+    """True when the task's last status change was waiting -> open (it came due, the tracker or watcher reopened it)."""
+    r = c.execute("SELECT kind, detail FROM events WHERE task_id=? AND kind IN ('reopened','waiting','done','cancelled',"
+                  "'created') ORDER BY seq DESC LIMIT 1", (task_id,)).fetchone()
+    if not r or r["kind"] != "reopened":
+        return False
+    try:
+        return json.loads(r["detail"] or "{}").get("from") == "waiting"
+    except ValueError:
+        return False
+
+
+def _defer_check(c, t, old_status, new_status, new_waiting, actor, reason=None):
+    """Parking an agent task again after it came due, or after an agent claimed it, is a defer: count it, keep the reason, and refuse the 4th defer of
+    a chore (DEFER_CAP). Returns None (not a defer) or {"sets": {...}, "detail": {...}}. The human is never refused."""
+    if not (old_status == "open" and new_status == "waiting" and is_agent_task({**t, "waiting_on": new_waiting})):
+        return None
+    # it came due (reopened from a date) or an agent took it from the queue (claimed): parking it again is a defer
+    if not (t.get("claimed_by") or _came_due(c, t["id"])):
+        return None
+    n = int(t.get("defers") or 0)
+    size = t.get("size") or "chore"
+    reason = (reason or "").strip() or (new_waiting or "").strip()
+    if size == "chore" and n >= DEFER_CAP and _actor(actor) != "founder":
+        ref = t.get("key") or t["id"]
+        raise ValidationError(DEFER_REFUSED.format(ref=ref, n=n, nth=_ordinal(n + 1),
+                                                   reason=(t.get("defer_reason") or "none given")[:200]))
+    return {"sets": {"defers": n + 1, "defer_reason": reason[: LIMITS["defer_reason"]]},
+            "detail": {"defer": n + 1, "reason": reason[:300]}}
+
+
+def _ordinal(n):
+    return {1: "1st", 2: "2nd", 3: "3rd"}.get(n, f"{n}th")
+
+
+def _alert(task, db_path) -> None:
+    """Urgent-only phone alert for a new human task (see alerts.py); off without its config. Never raises."""
+    try:
+        from . import alerts
+        from . import hooks
+        r = alerts.send(task, db_path)
+        if r not in ("off", "skip"):
+            with open(hooks.log_path(db_path), "a", encoding="utf-8") as f:
+                f.write(f"{now()} alert {task.get('id')}: {r}\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _founder_events(c, task_ids) -> dict:
+    """{task_id: [{"at", "actor", "kind"}...]} of the human's events on these tasks (agent events are not loaded)."""
+    out = {}
+    wanted = set(task_ids)
+    if not wanted:
+        return out
+    if len(wanted) == 1:
+        q, args = "SELECT task_id, at, actor, kind FROM events WHERE task_id=? AND actor='founder' ORDER BY seq", list(wanted)
+    else:
+        q, args = "SELECT task_id, at, actor, kind FROM events WHERE actor='founder' ORDER BY seq", []
+    for r in c.execute(q, args):
+        if r["task_id"] in wanted:
+            out.setdefault(r["task_id"], []).append({"at": r["at"], "actor": r["actor"], "kind": r["kind"]})
+    return out
 
 
 def _new_id(conn) -> str:
@@ -638,26 +1325,328 @@ def _root(c) -> Path:
     return fs.files_root(c.db_path)
 
 
+CHAT_KINDS = ("message", "reply", "read")
+# events that move the status of the human's chat messages: the push hook recording where a
+# message went (`delivered`, or `routed` for an ask), an agent reading the task (`seen`, written by `ftask show`), an agent
+# answering (`reply`, `handled`)
+STATUS_KINDS = ("delivered", "routed", "seen", "handled")
+DELIVERED_HOWS = ("pushed", "opened", "held", "opening", "busy", "responder", "queued")
+FINAL_HOWS = ("pushed", "opened")   # it is in an agent's window: a later `held` or `queued` mark never undoes that
+
+
+ASK_QUIET_S = 90 * 60           # an open ask with no word from its agent for this long is chased again
+
+
+def _threads(c, task_ids=None) -> dict:
+    """The chat on each task (or only on `task_ids`), from the events table: {task_id: {"thread": [...], "unread_replies": n}}.
+
+    thread = the human's messages and the agents' replies in time order ({seq, at, kind, by, text}).
+    unread_replies = agent replies the human has not yet seen: those after their last message or `read` mark.
+    Each human message also carries "status": {"delivered": {"at", "how"} or None, "seen": at or None,
+    "answered": at or None}: where the push hook put it, when an agent first read the task after it, and when an agent
+    first replied or confirmed it (handled)."""
+    kinds = CHAT_KINDS + STATUS_KINDS
+    q = "SELECT seq, task_id, at, actor, kind, detail FROM events WHERE kind IN (%s)" % ",".join("?" * len(kinds))
+    args = list(kinds)
+    if task_ids is not None:
+        q += " AND task_id IN (%s)" % ",".join("?" * len(task_ids))
+        args += task_ids
+    out = {}
+    for r in c.execute(q + " ORDER BY seq", args):
+        e = out.setdefault(r["task_id"], {"thread": [], "unread_replies": 0})
+        kind, agent = r["kind"], r["actor"] != "founder"
+        if kind in STATUS_KINDS or (kind == "reply" and agent):
+            d = json.loads(r["detail"] or "{}")
+            mine = [m for m in e["thread"] if m["kind"] == "message"]
+            if kind in ("delivered", "routed"):
+                how = d.get("how")
+                upto = d.get("upto") or r["seq"]
+                for m in mine:
+                    old = m["status"]["delivered"]
+                    if m["seq"] <= upto and how in DELIVERED_HOWS and not (old and old["how"] in FINAL_HOWS):
+                        m["status"]["delivered"] = {"at": r["at"], "how": how}
+            elif kind == "seen" and agent:
+                for m in mine:
+                    if m["seq"] <= (d.get("upto") or r["seq"]) and not m["status"]["seen"]:
+                        m["status"]["seen"] = r["at"]
+            elif kind in ("reply", "handled") and agent:
+                for m in mine:
+                    if not m["status"]["answered"]:
+                        m["status"]["answered"] = r["at"]
+            if kind != "reply":
+                continue
+        if kind == "read":
+            if '"opened"' not in r["detail"]:  # a card-opened mark (record_open) only measures time; it is not "replies seen"
+                upto = json.loads(r["detail"] or "{}").get("upto")
+                e["unread_replies"] = sum(1 for m in e["thread"] if m["kind"] == "reply" and m["seq"] > upto) if upto else 0
+            continue
+        if kind == "message" and agent:
+            continue  # only the signed-in board writes messages; anything else is not part of the chat
+        if kind == "reply" and not agent:
+            continue
+        msg = {"seq": r["seq"], "at": r["at"], "kind": kind, "by": r["actor"],
+               "text": json.loads(r["detail"]).get("text", "")}
+        if kind == "message":
+            e["unread_replies"] = 0  # they were looking at the thread when they wrote
+            msg["status"] = {"delivered": None, "seen": None, "answered": None}
+        else:
+            e["unread_replies"] += 1
+        e["thread"].append(msg)
+    return out
+
+
+_NO_THREAD = {"thread": [], "unread_replies": 0}
+
+
 def _task(c, r) -> dict:
-    """row -> task dict including its files."""
-    t = row_to_task(r)
+    """row -> task dict including its files and its chat thread."""
+    t = ln.annotate(row_to_task(r), ln.load(c.db_path))
     root = _root(c)
     t["files"] = [file_to_dict(f, root, t["key"]) for f in
                   c.execute("SELECT * FROM files WHERE task_id=? ORDER BY id", (t["id"],))]
+    t.update(_threads(c, [t["id"]]).get(t["id"], _NO_THREAD))
     return t
 
 
+IDS_MAX = 900  # SQLite before 3.32 takes at most 999 values in one statement
+
+
 def _tasks(c, rows) -> list:
+    """rows -> task dicts with their files and chat. Reads only these tasks' files and events, unless there are too many to name."""
     root = _root(c)
+    ids = [r["id"] for r in rows]
+    if len(ids) > IDS_MAX:
+        ids = None
+    q = "SELECT * FROM files" + ("" if ids is None else " WHERE task_id IN (%s)" % ",".join("?" * len(ids)))
     by_task = {}
-    for f in c.execute("SELECT * FROM files ORDER BY id"):
+    for f in c.execute(q + " ORDER BY id", ids or []):
         by_task.setdefault(f["task_id"], []).append(f)
+    threads = _threads(c, ids)
+    lf = ln.load(c.db_path)
     out = []
     for r in rows:
-        t = row_to_task(r)
+        t = ln.annotate(row_to_task(r), lf)
         t["files"] = [file_to_dict(f, root, t["key"]) for f in by_task.get(t["id"], [])]
+        t.update(threads.get(t["id"], _NO_THREAD))
         out.append(t)
     return out
+
+
+# --------------------------------------------------------------------------
+# weekly hours budget (see budget.py)
+# --------------------------------------------------------------------------
+
+def _local_tz():
+    """The board's zone (settings `timezone`, else this machine's); UTC when there is no tz database."""
+    from . import settings
+    return settings.tz()
+
+
+def _as_utc(now):
+    if now is None:
+        return datetime.now(timezone.utc)
+    if isinstance(now, str):
+        now = _parse_at(now)
+        if now is None:
+            raise ValidationError("now must be an ISO-8601 time")
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)
+
+
+def week_bounds(now=None):
+    """The ISO week that contains `now`, Monday 00:00 to the next Monday 00:00 in the board's zone (settings.tz), as aware datetimes
+    in that zone (the week that has 23 or 25 hours at a clock change is handled: the end is the next local midnight)."""
+    tz = _local_tz()
+    local = _as_utc(now).astimezone(tz)
+    monday = (local - timedelta(days=local.weekday())).date()
+    nxt = monday + timedelta(days=7)
+    return (datetime(monday.year, monday.month, monday.day, tzinfo=tz), datetime(nxt.year, nxt.month, nxt.day, tzinfo=tz))
+
+
+def _iso_utc(dt) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _role_of(line, lf):
+    return ((lf["lines"].get(line or "") if lf else None) or {}).get("role")
+
+
+CALIBRATION_DAYS = 30
+CALIBRATION_MIN_TASKS = 8
+CALIBRATION_CLAMP = (0.5, 1.5)   # floor 0.5: measured time misses thinking done away from the board
+_CALIBRATION_CACHE = {}   # db path -> (monotonic time, result); the board asks often, the answer moves slowly
+
+
+def _calibration(c, now=None) -> dict:
+    """Measured / estimated minutes per kind over the human's closes of the last CALIBRATION_DAYS days. Kinds with
+    fewer than CALIBRATION_MIN_TASKS closes fall back to the overall ratio ("*"); ratios are clamped. {} when too little
+    data. Cached for 10 minutes per database."""
+    key = str(getattr(c, "db_path", ""))
+    hit = _CALIBRATION_CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < 600 and now is None:
+        return hit[1]
+    since = _iso_utc((now or datetime.now(timezone.utc)) - timedelta(days=CALIBRATION_DAYS))
+    rows = c.execute("SELECT * FROM tasks WHERE status IN ('done','cancelled') AND done_at >= ?", (since,)).fetchall()
+    closer = {}
+    for r in c.execute("SELECT task_id, actor FROM events WHERE kind IN ('done','cancelled') AND at >= ? ORDER BY seq", (since,)):
+        closer[r["task_id"]] = r["actor"]
+    tasks = [dict(r) for r in rows]
+    tasks = [t for t in tasks if closer.get(t["id"]) == "founder" and not is_agent_task(t) and (t["minutes"] or 0) > 0]
+    spent = attribute_time(_founder_timeline(c, since))
+    groups = {}
+    for t in tasks:
+        for label in (t["kind"] or "unassigned", "*"):
+            g = groups.setdefault(label, [0, 0, 0])
+            g[0] += 1
+            g[1] += t["minutes"]
+            g[2] += spent.get(t["id"], 0) / 60.0
+    out = {}
+    lo, hi = CALIBRATION_CLAMP
+    for label, (n, est, meas) in groups.items():
+        if n >= CALIBRATION_MIN_TASKS and est:
+            out[label] = round(min(hi, max(lo, meas / est)), 2)
+    _CALIBRATION_CACHE[key] = (time.monotonic(), out)
+    return out
+
+
+def calibrated_minutes(minutes, kind, cal) -> float:
+    """An estimate corrected by the human's measured ratio for its kind (or overall); unchanged without data."""
+    if not minutes:
+        return 0
+    r = cal.get(kind or "unassigned", cal.get("*"))
+    return minutes * r if r else minutes
+
+
+def _budget_week(c, cfg, now=None) -> dict:
+    """The week's budget against what the human really spent (see Store.budget_week)."""
+    start, end = week_bounds(now)
+    s_utc, e_utc = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+    lf = ln.load(c.db_path)
+    slots = {bid: {"id": bid, "label": b["label"], "share": b["share"], "roles": list(b["roles"]),
+                   "budget_minutes": int(round(cfg["weekly_hours"] * 60 * b["share"]))} for bid, b in cfg["buckets"].items()}
+    slots[bg.OTHER] = {"id": bg.OTHER, "label": "Other", "share": None, "roles": [], "budget_minutes": None}
+    for g in slots.values():
+        g.update(measured_seconds=0, open_tasks=0, asked_minutes=0, asked_minutes_estimated=0)
+    task_row = {r["id"]: r for r in c.execute("SELECT id, line, status, minutes, waiting_on, project, title, key, kind FROM tasks")}
+    try:
+        cal = _calibration(c)
+    except Exception:   # a convenience: never break the budget
+        cal = {}
+    # the human's events inside the week, per task: an event belongs to the week it happened in
+    lo = _iso_utc(s_utc - timedelta(days=1))   # coarse SQL window, exact filter below (a stored time may be spelled differently)
+    hi = _iso_utc(e_utc + timedelta(days=1))
+    week_events = [e for e in _founder_timeline(c, lo, hi)
+                   if (lambda w: w is not None and s_utc <= w < e_utc)(_parse_at(e["at"])) and e["task_id"] in task_row]
+    # one timeline across all tasks, so a minute is never counted twice (see attribute_time)
+    for tid, secs in attribute_time(week_events).items():
+        slots[bg.bucket_of(_role_of(task_row[tid]["line"], lf), cfg)]["measured_seconds"] += secs
+    for r in task_row.values():
+        if r["status"] != "open" or is_agent_task(dict(r)):
+            continue
+        g = slots[bg.bucket_of(_role_of(r["line"], lf), cfg)]
+        g["open_tasks"] += 1
+        g["asked_minutes_estimated"] += r["minutes"] or 0
+        g["asked_minutes"] += calibrated_minutes(r["minutes"], r["kind"], cal)   # what it will really take them
+    for g in slots.values():
+        g["asked_minutes"] = round(g["asked_minutes"])
+    total_budget = int(round(cfg["weekly_hours"] * 60))
+    total = {"id": "total", "label": "Total", "budget_minutes": total_budget,
+             "measured_seconds": sum(g["measured_seconds"] for g in slots.values()),
+             "open_tasks": sum(g["open_tasks"] for g in slots.values()),
+             "asked_minutes": sum(g["asked_minutes"] for g in slots.values()),
+             "asked_minutes_estimated": sum(g["asked_minutes_estimated"] for g in slots.values())}
+    rows = list(slots.values())
+    for g in rows + [total]:
+        g["measured_minutes"] = round(g["measured_seconds"] / 60.0, 1)
+        g["left_minutes"] = None if g["budget_minutes"] is None else round(max(0.0, g["budget_minutes"] - g["measured_seconds"] / 60.0), 1)
+    return {"active": True, "path": cfg["path"], "weekly_hours": cfg["weekly_hours"],
+            "week_start": start.isoformat(), "week_end": end.isoformat(), "buckets": rows, "total": total,
+            "calibration": cal}
+
+
+def _ranks(c, now=None) -> dict:
+    """{task id: {"rank", "rank_why", "rank_later"}} for every open task, when a budget is in use, else {}. Never raises:
+    the order is a convenience and must not break the board."""
+    try:
+        cfg = bg.load(c.db_path)
+        if cfg is None:
+            return {}
+        now_dt = _as_utc(now)
+        week = _budget_week(c, cfg, now_dt)
+        left = {g["id"]: g["left_minutes"] for g in week["buckets"]}
+        lf = ln.load(c.db_path)
+        out = {}
+        for r in c.execute("SELECT * FROM tasks WHERE status='open'"):
+            t = row_to_task(r)
+            bucket = bg.bucket_of(_role_of(t["line"], lf), cfg)
+            score, why = bg.rank_task(t, bucket, now_dt, bg.points_of(bucket, cfg))
+            later = bucket != bg.OTHER and left.get(bucket) == 0 and not is_agent_task(t)
+            out[t["id"]] = {"rank": score, "rank_why": why, "rank_later": later}
+        return out
+    except Exception:
+        return {}
+
+
+# --------------------------------------------------------------------------
+# approve steps: the human approves an exact text (an email), agents read what they approved
+# --------------------------------------------------------------------------
+
+DECISIONS = ("as_written", "changed", "refused")
+APPROVED = ("as_written", "changed")
+
+
+def text_sha256(text) -> str:
+    """SHA-256 (hex) of a text's UTF-8 bytes, exactly as stored."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _approval_label(a, ref=None, step=None) -> str:
+    d = a.get("decision")
+    cmd = f" Read it with: ftask approved {ref} {step} --text-only" if ref and step else ""
+    if d == "as_written":
+        return f"APPROVED as written (sha256 {a['sha256'][:12]}).{cmd}"
+    if d == "changed":
+        return f"APPROVED with their changes (sha256 {a['sha256'][:12]}), not the agent's original text.{cmd}"
+    if d == "refused":
+        return "NOT to be sent"
+    return "approval withdrawn: the text or link changed, or the task was cancelled, after they decided"
+
+
+def _approval_info(t, i, now_dt, used=None) -> dict:
+    """One approve step of task `t` (a task dict) with the human's decision on it, for `ftask approved` / `ready`.
+    `used`: the latest `used` event on this step, if any ({"seq", "at", "actor", "note"})."""
+    s = t["steps"][i]
+    a = t["answers"].get(i)
+    a = a if is_approval(a) else None
+    decision = (a or {}).get("decision") or "pending"
+    approved = decision in APPROVED
+    text = (a or {}).get("text") if approved else None
+    intact = approved and isinstance(text, str) and text_sha256(text) == a.get("sha256")   # a hand-edited row is not trusted
+    nb = s.get("not_before")
+    nb_dt = _parse_at(nb) if nb else None
+    passed = nb is None or nb_dt is None or nb_dt <= now_dt
+    was_used = bool(approved and used and used["seq"] > (a.get("seq") or 0))
+    return {"task_id": t["id"], "key": t["key"], "project": t["project"], "title": t["title"], "status": t["status"],
+            "step": i + 1, "index": i, "step_text": s["text"], "to": s.get("to"), "subject": s.get("subject"),
+            "not_before": nb, "decision": decision, "approved": approved, "text": text,
+            "sha256": a.get("sha256") if approved else None, "decided_at": (a or {}).get("at"),
+            "not_before_passed": passed, "intact": intact if approved else None,
+            "used": was_used, "used_at": used["at"] if was_used else None, "used_by": used["actor"] if was_used else None,
+            "used_note": used["note"] if was_used else None,
+            "ready": bool(approved and intact and passed and not was_used and t["status"] != "cancelled")}
+
+
+def _damage(path) -> str:
+    """'' when the database file at `path` is whole, else what is wrong. Damage bad enough makes the check itself fail."""
+    c = sqlite3.connect(str(path))
+    try:
+        found = c.execute("PRAGMA integrity_check(1)").fetchone()[0]
+        return "" if found == "ok" else found
+    except sqlite3.DatabaseError as e:
+        return str(e)
+    finally:
+        c.close()
 
 
 class Store:
@@ -676,7 +1665,11 @@ class Store:
     def version(self) -> int:
         c = self._conn()
         try:
-            return c.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
+            # the board's "opened" marks change nothing anyone sees, so they do not bump the version (each one used to make
+            # every open board refetch the list)
+            r = c.execute("SELECT seq FROM events WHERE NOT (kind='read' AND detail LIKE '%\"opened\"%') "
+                          "ORDER BY seq DESC LIMIT 1").fetchone()
+            return r[0] if r else 0
         finally:
             c.close()
 
@@ -696,15 +1689,17 @@ class Store:
         finally:
             c.close()
 
-    def list(self, statuses=("open", "waiting"), project=None, closed_limit=None) -> list:
+    def list(self, statuses=("open", "waiting"), project=None, closed_limit=None, line=None, kind=None) -> list:
+        if kind:
+            kind = normalize_kind(kind)
         c = self._conn()
         try:
-            return self._list(c, statuses, project, closed_limit)
+            return self._list(c, statuses, project, closed_limit, line, kind)
         finally:
             c.close()
 
     @staticmethod
-    def _list(c, statuses, project, closed_limit=None):
+    def _list(c, statuses, project, closed_limit=None, line=None, kind=None):
         q = "SELECT * FROM tasks"
         where, args = [], []
         if statuses:
@@ -716,32 +1711,99 @@ class Store:
         if project:
             where.append("project = ? COLLATE NOCASE")
             args.append(project)
+        if line:
+            where.append("line = ?")
+            args.append(line)
+        if kind:
+            where.append("kind = ?")
+            args.append(kind)
         if where:
             q += " WHERE " + " AND ".join(where)
         q += " ORDER BY priority ASC, created_at ASC, id ASC"
-        tasks = _tasks(c, c.execute(q, args).fetchall())
-        closed = [t for t in tasks if t["status"] in CLOSED]
+        rows = c.execute(q, args).fetchall()
+        closed = [r for r in rows if r["status"] in CLOSED]
         if closed:
-            closed.sort(key=lambda t: t["done_at"] or t["updated_at"], reverse=True)
+            closed.sort(key=lambda r: r["done_at"] or r["updated_at"], reverse=True)
             if closed_limit is not None:
-                closed = closed[:closed_limit]
-            tasks = [t for t in tasks if t["status"] not in CLOSED] + closed
-        return tasks
+                closed = closed[:closed_limit]  # before their files and chat are read: old closed tasks pile up
+            rows = [r for r in rows if r["status"] not in CLOSED] + closed
+        return _tasks(c, rows)
 
-    def snapshot(self, closed_limit=300) -> dict:
-        """One consistent read for the UI: tasks + per-project counts + version."""
+    DELTA_MAX = 200  # more changed tasks than this since the client's version: send the whole list instead
+
+    def snapshot(self, closed_limit=300, since=None) -> dict:
+        """One consistent read for the UI: tasks + per-project counts + version.
+
+        With `since` (a version the client already holds) the reply is a delta: "order" lists every task id the full
+        list would hold, in its order, and "tasks" holds only the tasks changed after that version (an event after it,
+        or updated_at from 5 s before it on, which also catches a change that wrote no event). The phone board over
+        Tailscale downloaded the whole 2 MB list on every change, and slow overlapping downloads undid fresh ticks."""
         c = self._conn()
         try:
             c.execute("BEGIN")
             version = c.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
+            delta = self._delta(c, since, version, closed_limit) if since is not None else None
+            if delta is not None:
+                # with a budget in use, every open task's rank is sent (a rank also moves with the clock and with the
+                # week's hours, not only with the task), so the page can refresh the ones it already holds
+                ranks = _ranks(c)
+                for t in delta["tasks"]:
+                    t.update(ranks.get(t["id"], {}))
+                if ranks:
+                    delta["ranks"] = ranks
+                c.execute("COMMIT")
+                delta["version"] = version
+                return delta
             tasks = self._list(c, None, None, closed_limit)
             counts = {}
             for r in c.execute("SELECT project, status, COUNT(*) n FROM tasks GROUP BY project, status"):
                 counts.setdefault(r["project"], {s: 0 for s in STATUSES})[r["status"]] = r["n"]
+            ranks = _ranks(c)
+            for t in tasks:
+                t.update(ranks.get(t["id"], {}))
             c.execute("COMMIT")
-            return {"version": version, "tasks": tasks, "counts": counts}
+            out = {"version": version, "tasks": tasks, "counts": counts}
+            if ranks:
+                out["ranks"] = ranks
+            return out
         finally:
             c.close()
+
+    def _delta(self, c, since, version, closed_limit):
+        """The delta form of snapshot(), or None when the client must take the whole list."""
+        try:
+            since = int(since)
+        except (TypeError, ValueError):
+            return None
+        if since <= 0 or since > version:
+            return None
+        base = c.execute("SELECT at FROM events WHERE seq=?", (since,)).fetchone()
+        if not base:
+            return None
+        try:
+            cutoff = (datetime.fromisoformat(base["at"].replace("Z", "+00:00")) - timedelta(seconds=5))
+            cutoff = cutoff.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        except (AttributeError, ValueError):
+            return None
+        rows = c.execute("SELECT id, status, done_at, updated_at FROM tasks ORDER BY priority ASC, created_at ASC, id ASC").fetchall()
+        live = [r["id"] for r in rows if r["status"] not in CLOSED]
+        closed = sorted((r for r in rows if r["status"] in CLOSED), key=lambda r: r["done_at"] or r["updated_at"], reverse=True)
+        if closed_limit is not None:
+            closed = closed[:closed_limit]
+        order = live + [r["id"] for r in closed]
+        changed = {r[0] for r in c.execute("SELECT DISTINCT task_id FROM events WHERE seq > ?", (since,))}
+        changed |= {r[0] for r in c.execute("SELECT id FROM tasks WHERE updated_at >= ?", (cutoff,))}
+        changed &= set(order)
+        if len(changed) > self.DELTA_MAX:
+            return None
+        sent = []
+        if changed:
+            q = "SELECT * FROM tasks WHERE id IN (%s)" % ",".join("?" * len(changed))
+            sent = _tasks(c, c.execute(q, list(changed)).fetchall())
+        counts = {}
+        for r in c.execute("SELECT project, status, COUNT(*) n FROM tasks GROUP BY project, status"):
+            counts.setdefault(r["project"], {s: 0 for s in STATUSES})[r["status"]] = r["n"]
+        return {"delta": True, "since": since, "order": order, "tasks": sent, "counts": counts}
 
     def projects(self) -> list:
         c = self._conn()
@@ -751,6 +1813,8 @@ class Store:
             c.close()
 
     def events(self, since=None, after_seq=None, limit=None) -> list:
+        if limit is not None:
+            limit = _int("limit", limit, 0, 1_000_000)
         c = self._conn()
         try:
             q = (
@@ -790,12 +1854,15 @@ class Store:
                 (close_since,),
             ).fetchall()
             closed_at = {r["task_id"]: r["at"] for r in closed_rows}
+            answered = {r["task_id"]: r["at"] for r in c.execute(
+                "SELECT task_id, MAX(at) AS at FROM events WHERE kind='answer' AND actor=? AND at > ? GROUP BY task_id",
+                ("founder", close_since))}
             out = []
             for r in c.execute("SELECT * FROM tasks ORDER BY updated_at DESC"):
                 t = row_to_task(r)
                 has_note = bool(t["note"]) and (not since or (t["note_at"] or "") > since)
                 just_closed = t["status"] in CLOSED and t["id"] in closed_at
-                if not (has_note or just_closed):
+                if not (has_note or just_closed or t["id"] in answered):
                     continue
                 out.append(
                     {
@@ -806,9 +1873,15 @@ class Store:
                         "status": t["status"],
                         "note": t["note"],
                         "note_at": t["note_at"],
+                        "note_by": self._note_by(c, t["id"]) if t["note"] else "",
                         "closed_at": closed_at.get(t["id"]) if just_closed else None,
                         "steps_done": len(t["steps_done"]),
                         "steps_total": len(t["steps"]),
+                        "answers": [dict({"step": i + 1, "question": t["steps"][i]["text"],
+                                          "chosen": a if not is_approval(a) else [_approval_label(a, t["key"] or t["id"], i + 1)]},
+                                         **({"approval": {k: a.get(k) for k in ("decision", "sha256", "at")}} if is_approval(a) else {}))
+                                    for i, a in sorted(t["answers"].items()) if i < len(t["steps"])],
+                        "answered_at": answered.get(t["id"]),
                         "waiting_on": t["waiting_on"],
                         "updated_at": t["updated_at"],
                     }
@@ -822,6 +1895,10 @@ class Store:
     def upsert(self, data: dict, actor="cli", reopen=False) -> dict:
         """Create a task, or update in place when `key` matches an existing one.
 
+        A closed task is the record of what the human saw and did, so without `reopen` it is left exactly as it is
+        (no field, step or file changes). Only a notice can still be corrected (as a notice): it is made
+        already done, by an agent.
+
         Returns {"task", "action": created|updated|unchanged, "closed": bool,
         "reopened": bool, "changed": [field names]}.
         """
@@ -834,14 +1911,23 @@ class Store:
                 if fields.get("key"):
                     r = c.execute("SELECT * FROM tasks WHERE key=?", (fields["key"],)).fetchone()
                     existing = _task(c, r) if r else None
+                st = fields.get("steps")
+                if st and is_press_done(st[-1]) and not (existing and existing["steps"] and is_press_done(existing["steps"][-1])):
+                    fields["steps"] = st[:-1]
+                sealed = (existing is not None and existing["status"] in CLOSED and not reopen
+                          and not (existing["kind"] == "notice" and fields.get("kind", "notice") == "notice"))
                 if existing is None:
                     res = self._create(c, fields, actor)
+                elif sealed:
+                    res = {"task": existing, "action": "unchanged", "closed": True, "reopened": False, "changed": []}
                 else:
                     res = self._update(c, existing, fields, actor, reopen)
         finally:
             c.close()
+        if res.get("action") == "created":
+            _alert(res["task"], self.path)
         res["attached"] = []
-        if attach:
+        if attach and not sealed:
             nsteps = len(res["task"]["steps"])
             for idx, path in attach:
                 if idx is not None and idx >= nsteps:
@@ -854,15 +1940,17 @@ class Store:
         for req in ("project", "title"):
             if not f.get(req):
                 raise ValidationError(f"{req} is required")
-        status = f.get("status") or ("waiting" if f.get("waiting_on") else "open")
+        _check_tried(f, f.get("kind"), f.get("tried", ""), actor)
+        status = f.get("status") or ("done" if f.get("kind") == "notice" else "waiting" if f.get("waiting_on") else "open")
         if status == "waiting" and not f.get("waiting_on"):
             raise ValidationError("status waiting requires waiting_on")
         ts = now()
         tid = _new_id(c)
         c.execute(
             "INSERT INTO tasks(id,key,project,title,why,minutes,priority,status,waiting_on,steps,steps_done,"
-            "note,created_by,created_at,updated_at,done_at,notify_cmd,upload,accept,upload_label) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "note,created_by,created_at,updated_at,done_at,notify_cmd,upload,accept,upload_label,line,kind,tried,call_windows,"
+            "lane,size) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 tid,
                 f.get("key"),
@@ -884,6 +1972,12 @@ class Store:
                 1 if f.get("upload") else 0,
                 f.get("accept", ""),
                 f.get("upload_label", ""),
+                f.get("line"),
+                f.get("kind"),
+                f.get("tried", ""),
+                json.dumps(f.get("call_windows", [])),
+                f.get("lane"),
+                f.get("size") or ("chore" if is_agent_task(f) else None),
             ),
         )
         _event(c, tid, actor, "created", {"key": f.get("key"), "project": f["project"], "title": f["title"]}, ts)
@@ -893,21 +1987,31 @@ class Store:
     def _update(self, c, ex, f, actor, reopen):
         changed = []
         sets = {}
-        for name in ("project", "title", "why", "minutes", "priority", "notify_cmd", "upload", "accept", "upload_label"):
+        if "kind" in f and f["kind"] != ex["kind"]:   # turned into a try-first kind now: the same rule as a new task
+            _check_tried({**ex, **f}, f["kind"], f.get("tried", ex.get("tried", "")), actor)
+        for name in ("project", "title", "why", "minutes", "priority", "notify_cmd", "upload", "accept", "upload_label",
+                     "line", "kind", "tried", "call_windows", "lane", "size"):
+            # line and kind are optional: left out they keep their value; passed as "" they are cleared (stored as NULL)
             if name in f and f[name] != ex[name]:
-                sets[name] = int(f[name]) if name == "upload" else f[name]
+                sets[name] = int(f[name]) if name == "upload" else json.dumps(f[name]) if name == "call_windows" else f[name]
                 changed.append(name)
         steps_reset = False
+        cleared = []
+        answers, done = ex["answers"], ex["steps_done"]
         if "steps" in f and f["steps"] != ex["steps"]:
             sets["steps"] = json.dumps(f["steps"], ensure_ascii=False)
             changed.append("steps")
+            answers, done, cleared = _carry_answers(ex["steps"], ex["answers"], ex["steps_done"], f["steps"])
             if len(f["steps"]) != len(ex["steps"]):
-                sets["steps_done"] = "[]"
-                steps_reset = ex["steps_done"] != []
+                sets["steps_done"] = json.dumps(done)
+                steps_reset = ex["steps_done"] != done or ex["answers"] != answers
+                if answers != ex["answers"]:
+                    sets["answers"] = json.dumps({str(i): a for i, a in answers.items()}, ensure_ascii=False)
             else:
-                keep = [i for i in ex["steps_done"] if i < len(f["steps"])]
-                if keep != ex["steps_done"]:
-                    sets["steps_done"] = json.dumps(keep)
+                if done != ex["steps_done"]:
+                    sets["steps_done"] = json.dumps(done)
+                if answers != ex["answers"]:
+                    sets["answers"] = json.dumps({str(i): a for i, a in answers.items()}, ensure_ascii=False)
         is_closed = ex["status"] in CLOSED
         new_status = ex["status"]
         new_waiting = ex["waiting_on"]
@@ -937,30 +2041,45 @@ class Store:
             sets["waiting_on"] = new_waiting
             changed.append("waiting_on")
         status_changed = new_status != ex["status"]
+        defer = None
         if status_changed:
             sets["status"] = new_status
             sets["done_at"] = now() if new_status in CLOSED else None
+            defer = _defer_check(c, {**ex, **{k: v for k, v in f.items() if k in ("project", "title", "key", "size")}},
+                                 ex["status"], new_status, new_waiting, actor, f.get("defer_reason"))
+            if defer:
+                sets.update(defer["sets"])
+            if new_status != "open" and ex.get("claimed_by"):
+                sets["claimed_by"], sets["claim_until"] = "", None   # parked or closed: the claim ends
         if not sets:
             return {"task": ex, "action": "unchanged", "closed": is_closed and not reopened,
                     "reopened": False, "changed": []}
         ts = now()
+        if status_changed and "cancelled" in (new_status, ex["status"]):   # on the way out too: see set_status
+            sets.update(self._withdraw_approvals(c, {**ex, "answers": answers, "steps_done": done}, ts))
         sets["updated_at"] = ts
         cols = ", ".join(f"{k}=?" for k in sets)
         c.execute(f"UPDATE tasks SET {cols} WHERE id=?", list(sets.values()) + [ex["id"]])
         if changed:
-            _event(c, ex["id"], actor, "updated", {"fields": changed, "steps_reset": steps_reset}, ts)
+            detail = {"fields": changed, "steps_reset": steps_reset}
+            if cleared:
+                detail["approvals_cleared"] = cleared   # the text of these approve steps changed after the human decided
+            _event(c, ex["id"], actor, "updated", detail, ts)
         if status_changed:
             kind = {"open": "reopened", "waiting": "waiting", "done": "done", "cancelled": "cancelled"}[new_status]
-            _event(c, ex["id"], actor, kind, {"from": ex["status"], "waiting_on": new_waiting}, ts)
+            detail = {"from": ex["status"], "waiting_on": new_waiting}
+            if defer:
+                detail.update(defer["detail"])
+            _event(c, ex["id"], actor, kind, detail, ts)
         task = _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (ex["id"],)).fetchone())
         return {"task": task, "action": "updated", "closed": is_closed and not reopened,
                 "reopened": reopened, "changed": changed}
 
-    def set_status(self, ref, status, actor="cli", waiting_on=None) -> dict:
+    def set_status(self, ref, status, actor="cli", waiting_on=None, defer_reason=None) -> dict:
         if status not in STATUSES:
             raise ValidationError(f"status must be one of {', '.join(STATUSES)}")
         if waiting_on is not None:
-            waiting_on = _str("waiting_on", waiting_on, LIMITS["waiting_on"])
+            waiting_on = _waiting_on(waiting_on)
         c = self._conn()
         try:
             with _Tx(c):
@@ -974,25 +2093,345 @@ class Store:
                 if t["status"] == status and (status != "waiting" or wo == t["waiting_on"]):
                     return {"task": _task(c, t), "changed": False}
                 ts = now()
+                tt = dict(t)
+                defer = _defer_check(c, tt, t["status"], status, wo, actor, defer_reason) if t["status"] != status else None
+                extra = dict(defer["sets"]) if defer else {}
+                if status != "open" and tt.get("claimed_by"):
+                    extra["claimed_by"], extra["claim_until"] = "", None
+                # For good: reopening the task, by anyone, asks the human again. Also on the way out: a task cancelled
+                # before 0.3 withdrew approvals still carries its own.
+                if "cancelled" in (status, t["status"]):
+                    extra.update(self._withdraw_approvals(c, row_to_task(t), ts))
+                cols = "".join(f", {k}=?" for k in extra)
                 c.execute(
-                    "UPDATE tasks SET status=?, waiting_on=?, done_at=?, updated_at=? WHERE id=?",
-                    (status, wo, ts if status in CLOSED else None, ts, t["id"]),
+                    f"UPDATE tasks SET status=?, waiting_on=?, done_at=?, updated_at=?{cols} WHERE id=?",
+                    (status, wo, ts if status in CLOSED else None, ts, *extra.values(), t["id"]),
                 )
                 kind = {"open": "reopened", "waiting": "waiting", "done": "done", "cancelled": "cancelled"}[status]
-                _event(c, t["id"], actor, kind, {"from": t["status"], "waiting_on": wo}, ts)
+                detail = {"from": t["status"], "waiting_on": wo}
+                if defer:
+                    detail.update(defer["detail"])
+                _event(c, t["id"], actor, kind, detail, ts)
                 return {"task": _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()),
                         "changed": True}
         finally:
             c.close()
 
-    def set_note(self, ref, note, actor="cli") -> dict:
+    # ---------------------------------------------------------------- the agents' own queue
+
+    def _agent_row(self, c, ref):
+        t = resolve(c, ref)
+        if not is_agent_task(dict(t)):
+            raise ValidationError(f"{ref} is a task for the human, not an agent task (see `ftask agent --help`: the agent "
+                                  "project, a key with the agent part in it, or the agent marker in waiting_on)")
+        return t
+
+    def claim(self, ref, actor="cli", minutes=90, force=False) -> dict:
+        """Take an agent task for `minutes` so no other session starts it. Refused while someone else's claim runs."""
+        minutes = _int("minutes", minutes, 1, 60 * 24 * 30)
+        actor = _actor(actor)
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = self._agent_row(c, ref)
+                if t["status"] in CLOSED:
+                    raise ValidationError(f"{ref} is {t['status']}")
+                held = t["claimed_by"] and t["claim_until"] and t["claim_until"] > now() and t["claimed_by"] != actor
+                if held and not force:
+                    raise ValidationError(f"{ref} is claimed by {t['claimed_by']} until {t['claim_until']}; pick another "
+                                          "task (`ftask agent next`) or wait")
+                until = _iso_utc(datetime.now(timezone.utc) + timedelta(minutes=int(minutes)))
+                c.execute("UPDATE tasks SET claimed_by=?, claim_until=?, updated_at=? WHERE id=?",
+                          (actor, until, now(), t["id"]))
+                _event(c, t["id"], actor, "claimed", {"until": until, "from": t["claimed_by"] or None})
+                return _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone())
+        finally:
+            c.close()
+
+    def release(self, ref, actor="cli") -> dict:
+        actor = _actor(actor)
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = self._agent_row(c, ref)
+                if t["claimed_by"]:
+                    c.execute("UPDATE tasks SET claimed_by='', claim_until=NULL, updated_at=? WHERE id=?", (now(), t["id"]))
+                    _event(c, t["id"], actor, "released", {"was": t["claimed_by"]})
+                return _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone())
+        finally:
+            c.close()
+
+    def next_agent_task(self, lane, actor="cli", minutes=90, sizes=("chore", "recurring"), force=False) -> dict | None:
+        """Claim and return the most urgent open, unclaimed agent task in `lane` ('general' = no lane set), or None.
+        Atomic: two sessions asking at once never get the same task. One task at a time: refused while
+        the caller still holds a live claim on another open task, unless force."""
+        minutes = _int("minutes", minutes, 1, 60 * 24 * 30)
+        actor = _actor(actor)
+        lane = normalize_lane(lane) or "general"
+        c = self._conn()
+        try:
+            with _Tx(c):
+                ts = now()
+                held = c.execute("SELECT id, key FROM tasks WHERE claimed_by=? AND claimed_by!='' AND status='open' "
+                                 "AND claim_until>?", (actor, ts)).fetchone()
+                if held and not force and actor not in ("cli", ""):
+                    ref = held["key"] or held["id"]
+                    raise ValidationError(
+                        f"you still hold {ref}: finish it (done), put it off (ftask agent defer {ref} --until ... "
+                        f"--reason ...), or let it go (ftask agent release {ref}) before taking the next task. "
+                        "One task at a time; --force only with a reason in the task's note.")
+                lane_sql = "(lane IS NULL OR lane='general')" if lane == "general" else "lane=?"
+                params = [] if lane == "general" else [lane]
+                size_sql = " OR ".join(["size=?"] * len(sizes)) + (" OR size IS NULL" if "chore" in sizes else "")
+                rows = c.execute(
+                    f"SELECT * FROM tasks WHERE status='open' AND {lane_sql} AND ({size_sql}) "
+                    "AND (claimed_by='' OR claim_until IS NULL OR claim_until<=?) "
+                    "ORDER BY priority ASC, updated_at ASC", params + list(sizes) + [ts]).fetchall()
+                for r in rows:
+                    if not is_agent_task(dict(r)):
+                        continue
+                    until = _iso_utc(datetime.now(timezone.utc) + timedelta(minutes=int(minutes)))
+                    c.execute("UPDATE tasks SET claimed_by=?, claim_until=?, updated_at=? WHERE id=?",
+                              (actor, until, ts, r["id"]))
+                    _event(c, r["id"], actor, "claimed", {"until": until, "lane": lane})
+                    return _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (r["id"],)).fetchone())
+                return None
+        finally:
+            c.close()
+
+    # ---------------------------------------------------------------- agent runs (v9)
+
+    def run_start(self, session, kind="other", seat=None, lane=None, model=None, cwd=None, pane=None, actor=None,
+                  source=None, prev_session=None) -> dict:
+        """Record that an agent session started (or was resumed: the row reopens, its counts kept)."""
+        if not session:
+            raise ValidationError("a run needs a session id")
+        kind = kind if kind in RUN_KINDS else "other"
+        c = self._conn()
+        try:
+            with _Tx(c):
+                ts = now()
+                if c.execute("SELECT 1 FROM runs WHERE session=?", (session,)).fetchone():
+                    c.execute("UPDATE runs SET ended_at=NULL, end_reason=NULL, source=?, pane=COALESCE(?, pane), "
+                              "model=COALESCE(?, model) WHERE session=?", (source, pane, model, session))
+                else:
+                    c.execute("INSERT INTO runs(session, kind, seat, lane, model, cwd, pane, actor, source, prev_session, "
+                              "started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                              (session, kind, seat, lane, model, cwd, pane, actor, source, prev_session, ts))
+                return dict(c.execute("SELECT * FROM runs WHERE session=?", (session,)).fetchone())
+        finally:
+            c.close()
+
+    def run_bump(self, session, field) -> int:
+        """Add one to a run's compactions or pushes (a row is made if the start was missed); returns the new count."""
+        if field not in ("compactions", "pushes"):
+            raise ValidationError("field must be compactions or pushes")
+        c = self._conn()
+        try:
+            with _Tx(c):
+                if not c.execute("SELECT 1 FROM runs WHERE session=?", (session,)).fetchone():
+                    c.execute("INSERT INTO runs(session, kind, started_at) VALUES (?,?,?)", (session, "other", now()))
+                c.execute(f"UPDATE runs SET {field}={field}+1 WHERE session=?", (session,))
+                return c.execute(f"SELECT {field} FROM runs WHERE session=?", (session,)).fetchone()[0]
+        finally:
+            c.close()
+
+    def run_end(self, session, reason="other", tokens_in=None, tokens_out=None, note=None) -> dict | None:
+        """Record that a session ended, why, and what it cost. Claims it still held are released (logged)."""
+        c = self._conn()
+        try:
+            with _Tx(c):
+                r = c.execute("SELECT * FROM runs WHERE session=?", (session,)).fetchone()
+                if not r:
+                    return None
+                ts = now()
+                c.execute("UPDATE runs SET ended_at=?, end_reason=?, tokens_in=COALESCE(?, tokens_in), "
+                          "tokens_out=COALESCE(?, tokens_out), note=CASE WHEN ? IS NULL THEN note ELSE ? END "
+                          "WHERE session=?", (ts, reason, tokens_in, tokens_out, note, note, session))
+                released = []
+                # claims this session made (its 'claimed' events carry the session id) or held under its actor name
+                held = c.execute(
+                    "SELECT t.id, t.key, t.claimed_by FROM tasks t WHERE t.claimed_by!='' AND (t.claimed_by=? OR "
+                    "(SELECT e.session FROM events e WHERE e.task_id=t.id AND e.kind='claimed' ORDER BY e.seq DESC "
+                    "LIMIT 1)=?)", (r["actor"] or "\x00", session)).fetchall()
+                for t in held:
+                    c.execute("UPDATE tasks SET claimed_by='', claim_until=NULL WHERE id=?", (t["id"],))
+                    _event(c, t["id"], t["claimed_by"], "released", {"was": t["claimed_by"],
+                                                                     "why": f"session ended ({reason})"})
+                    released.append(t["key"] or t["id"])
+                out = dict(c.execute("SELECT * FROM runs WHERE session=?", (session,)).fetchone())
+                out["released"] = released
+                return out
+        finally:
+            c.close()
+
+    def runs(self, since=None, open_only=False, limit=50) -> list:
+        """Recent runs, newest first, with the board tasks each touched and closed."""
+        c = self._conn()
+        try:
+            q = ("SELECT r.*, (SELECT COUNT(DISTINCT task_id) FROM events e WHERE e.session=r.session) AS tasks_touched, "
+                 "(SELECT COUNT(*) FROM events e WHERE e.session=r.session AND e.kind='done') AS tasks_done FROM runs r")
+            where, args = [], []
+            if since:
+                where.append("r.started_at>=?")
+                args.append(since)
+            if open_only:
+                where.append("r.ended_at IS NULL")
+            if where:
+                q += " WHERE " + " AND ".join(where)
+            q += " ORDER BY r.started_at DESC LIMIT ?"
+            args.append(int(limit))
+            return [dict(r) for r in c.execute(q, args)]
+        finally:
+            c.close()
+
+    def run_stats(self, since) -> dict:
+        """Per kind of run since `since`: runs, still open, median hours, past 2 compactions, rotated, pushes, tokens,
+        tasks touched/done, output tokens per task done. Human messages per task the runs touched, as a quality signal."""
+        rows = self.runs(since=since, limit=100000)
+        out = {}
+        for r in rows:
+            k = out.setdefault(r["kind"], {"runs": 0, "open": 0, "hours": [], "over_2_compactions": 0, "rotated": 0,
+                                           "pushes": 0, "tokens_out": 0, "tasks_touched": 0, "tasks_done": 0})
+            k["runs"] += 1
+            k["open"] += r["ended_at"] is None
+            end = _parse_at(r["ended_at"]) or datetime.now(timezone.utc)
+            start = _parse_at(r["started_at"])
+            if start:
+                k["hours"].append((end - start).total_seconds() / 3600)
+            k["over_2_compactions"] += (r["compactions"] or 0) >= 2
+            k["rotated"] += r["end_reason"] in ("clear", "rotated")
+            k["pushes"] += r["pushes"] or 0
+            k["tokens_out"] += r["tokens_out"] or 0
+            k["tasks_touched"] += r["tasks_touched"]
+            k["tasks_done"] += r["tasks_done"]
+        for k in out.values():
+            h = sorted(k.pop("hours"))
+            k["median_hours"] = round(h[len(h) // 2], 1) if h else None
+            k["tokens_out_per_task_done"] = round(k["tokens_out"] / k["tasks_done"]) if k["tasks_done"] else None
+        return out
+
+    def promote(self, ref, actor="cli", size="build", lane=None) -> dict:
+        """A chore that is really a project (or a watch, or a recurring check): change its size (and lane) so it leaves
+        the daily chore list and the defer cap. Builds go to lane 'builds' unless a lane is given."""
+        size = normalize_size(size) or "build"
+        lane = normalize_lane(lane) if lane else ("builds" if size == "build" else None)
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = self._agent_row(c, ref)
+                sets = {"size": size}
+                if lane:
+                    sets["lane"] = lane
+                # the claim was for the old size's run; release it so the lane that now owns the task can take it
+                sets["claimed_by"] = ""
+                sets["claim_until"] = None
+                cols = ", ".join(f"{k}=?" for k in sets)
+                c.execute(f"UPDATE tasks SET {cols}, updated_at=? WHERE id=?", (*sets.values(), now(), t["id"]))
+                _event(c, t["id"], actor, "updated", {"fields": ["size", "lane"] if lane else ["size"],
+                                                      "promoted": {"size": size, "lane": lane},
+                                                      "released": t["claimed_by"] or None})
+                return _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone())
+        finally:
+            c.close()
+
+    def calibration(self) -> dict:
+        c = self._conn()
+        try:
+            return _calibration(c)
+        finally:
+            c.close()
+
+    def agent_queue(self, lane=None) -> dict:
+        """Per lane: open (due now), claimed, parked (waiting), chronic (put off DEFER_CAP+ times), builds; plus rows."""
+        c = self._conn()
+        try:
+            ts = now()
+            rows = [dict(r) for r in c.execute("SELECT * FROM tasks WHERE status IN ('open','waiting')")]
+            out = {}
+            items = []
+            for r in rows:
+                if not is_agent_task(r):
+                    continue
+                ln = r["lane"] or "general"
+                if lane and ln != lane:
+                    continue
+                b = out.setdefault(ln, {"open": 0, "claimed": 0, "waiting": 0, "chronic": 0, "build": 0, "watch": 0})
+                claimed = bool(r["claimed_by"] and r["claim_until"] and r["claim_until"] > ts)
+                b["open" if r["status"] == "open" else "waiting"] += 1
+                b["claimed"] += claimed
+                b["chronic"] += (r["defers"] or 0) >= DEFER_CAP
+                b["build"] += (r["size"] == "build")
+                b["watch"] += (r["size"] == "watch")
+                items.append({"id": r["id"], "key": r["key"], "title": r["title"], "status": r["status"], "lane": ln,
+                              "size": r["size"] or "chore", "defers": r["defers"] or 0, "defer_reason": r["defer_reason"],
+                              "waiting_on": r["waiting_on"], "priority": r["priority"],
+                              "claimed_by": r["claimed_by"] if claimed else "", "claim_until": r["claim_until"] if claimed else None})
+            items.sort(key=lambda x: (x["status"] != "open", -x["defers"], x["priority"]))
+            return {"lanes": out, "tasks": items}
+        finally:
+            c.close()
+
+    def agent_stats(self, since=None) -> dict:
+        """What each agent actor did on agent tasks since `since`: done, cancelled, defers, claims, handled human
+        actions; and how the human treated agents' work (their cancels and reopens of tasks they made)."""
+        since = since or parse_since("7d")
+        c = self._conn()
+        try:
+            tasks = {r["id"]: dict(r) for r in c.execute("SELECT * FROM tasks")}
+            per = {}
+            def b(a):
+                return per.setdefault(a, {"done": 0, "cancelled": 0, "defers": 0, "claimed": 0, "handled": 0,
+                                          "created": 0, "founder_cancelled": 0, "founder_reopened": 0})
+            for e in c.execute("SELECT * FROM events WHERE at>=? ORDER BY seq", (since,)):
+                t = tasks.get(e["task_id"])
+                if not t:
+                    continue
+                a, k = e["actor"], e["kind"]
+                if a == "founder":
+                    if is_agent_task(t):
+                        continue
+                    maker = t["created_by"] or "cli"
+                    if k == "cancelled":
+                        b(maker)["founder_cancelled"] += 1
+                    elif k == "reopened":
+                        b(maker)["founder_reopened"] += 1
+                    continue
+                if k == "handled":
+                    b(a)["handled"] += 1
+                elif k == "created":
+                    b(a)["created"] += 1
+                elif k == "claimed":
+                    b(a)["claimed"] += 1
+                elif is_agent_task(t) and k in ("done", "cancelled"):
+                    b(a)[k] += 1
+                elif is_agent_task(t) and k == "waiting":
+                    try:
+                        if json.loads(e["detail"] or "{}").get("defer"):
+                            b(a)["defers"] += 1
+                    except ValueError:
+                        pass
+            return {"since": since, "actors": per}
+        finally:
+            c.close()
+
+    def set_note(self, ref, note, actor="cli", added=None, base=None, sent=()) -> dict:
+        """`added`: the part of `note` that is new (streaming mode appends to a note the page cannot see); only that is checked.
+        `base`: the note as the page last showed or saved it ; `sent`: see merge_note."""
         note = _str("note", note, LIMITS["note"], multiline=True)
         c = self._conn()
         try:
             with _Tx(c):
                 t = resolve(c, ref)
+                merged = _str("note", merge_note(base, t["note"] or "", note, sent), LIMITS["note"], multiline=True)
+                if merged != note:
+                    note, added = merged, note if added is None else added
                 if t["note"] == note:
                     return {"task": _task(c, t), "changed": False}
+                _refuse_credential(note if added is None else added, actor)
+                if _actor(actor) != "founder" and t["note"] and self.human_note(c, t["id"]):
+                    raise ValidationError("the note on this task is the human's own words and stays as it is: "
+                                          "write to them with `ftask reply`, or say what you did with `ftask handled`")
                 ts = now()
                 c.execute("UPDATE tasks SET note=?, note_at=?, updated_at=? WHERE id=?", (note, ts, ts, t["id"]))
                 _event(c, t["id"], actor, "note", {"note": note, "previous": t["note"]}, ts)
@@ -1001,7 +2440,439 @@ class Store:
         finally:
             c.close()
 
-    def set_step(self, ref, index, done, actor="cli") -> dict:
+    @staticmethod
+    def _withdraw_approvals(c, t, ts) -> dict:
+        """The columns that change when a task is cancelled: its approvals become stale, except a text already used."""
+        used = Store._used_events(c)
+        gone = {i for i, a in t["answers"].items() if is_approval(a) and a.get("decision") != "stale"
+                and not (used.get((t["id"], i)) and used[(t["id"], i)]["seq"] > (a.get("seq") or 0))}
+        if not gone:
+            return {}
+        answers = {i: {"decision": "stale", "was": a.get("decision"), "at": ts, "why": "cancelled"} if i in gone else a
+                   for i, a in t["answers"].items()}
+        return {"answers": json.dumps({str(i): a for i, a in answers.items()}, ensure_ascii=False),
+                "steps_done": json.dumps([i for i in t["steps_done"] if i not in gone])}
+
+    @staticmethod
+    def human_note(c, task_id) -> str:
+        """What the human last wrote in the task's note ('' when they never did, or cleared it)."""
+        r = c.execute("SELECT detail FROM events WHERE task_id=? AND kind='note' AND actor='founder' ORDER BY seq DESC LIMIT 1",
+                      (task_id,)).fetchone()
+        return (json.loads(r["detail"]).get("note") or "") if r else ""
+
+    @staticmethod
+    def _note_by(c, task_id) -> str:
+        """Who last wrote the task's note ('' when nobody has)."""
+        r = c.execute("SELECT actor FROM events WHERE task_id=? AND kind='note' ORDER BY seq DESC LIMIT 1", (task_id,)).fetchone()
+        return r["actor"] if r else ""
+
+    def add_to_note(self, ref, line, actor="cli") -> dict:
+        """An agent's own record on a task (evidence, why it was dropped): a line added to the note, or, when the note is the
+        human's, a line in the thread, so their words stay as they wrote them."""
+        c = self._conn()
+        try:
+            t = resolve(c, ref)
+            theirs, old = self.human_note(c, t["id"]), (t["note"] or "").rstrip()
+        finally:
+            c.close()
+        if theirs and old:
+            return self.add_reply(ref, line, actor=actor)
+        return self.set_note(ref, (old + "\n" + line) if old else line, actor=actor, added=line)
+
+    def _chat_event(self, ref, kind, text, actor, limit, extra=None):
+        text = _str(kind, text, limit, required=True, multiline=True)
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                seq = _event(c, t["id"], actor, kind, {**(extra or {}), "text": text})
+                return {"task": _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()),
+                        "seq": seq}
+        finally:
+            c.close()
+
+    def add_message(self, ref, text, actor="founder", extra=None) -> dict:
+        """The human's chat message to the agent that owns the task. Recorded only as the actor `founder` (the
+        signed-in web board). Does not touch the task: status, note and ticks stay as they are."""
+        if actor != "founder":
+            raise ValidationError("a message is written by the human on the web board; agents answer with `ftask reply`")
+        _refuse_credential(text)
+        return self._chat_event(ref, "message", text, actor, LIMITS["message"], extra)
+
+    def record_delivery(self, ref, how, upto=None, actor="board/push") -> dict:
+        """The push hook says where the human's messages up to event `upto` went (how: pushed, opened, held, opening, busy,
+        responder, queued). Shown as the Delivered mark under their messages. Changes nothing on the task."""
+        if how not in DELIVERED_HOWS:
+            raise ValidationError("how must be one of: " + ", ".join(DELIVERED_HOWS))
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                upto = upto or c.execute("SELECT MAX(seq) FROM events WHERE task_id=? AND actor='founder' AND kind='message'",
+                                         (t["id"],)).fetchone()[0]
+                if not upto:
+                    return {"seq": None, "id": t["id"]}
+                return {"seq": _event(c, t["id"], actor, "delivered", {"how": how, "upto": int(upto)}), "id": t["id"]}
+        finally:
+            c.close()
+
+    def mark_seen(self, ref, actor) -> bool:
+        """An agent read this task (`ftask show`): a `seen` event when a human message is newer than anything an agent has
+        read, replied or confirmed since, so the board can show Seen under it. One event per new message, never by the
+        human or the board itself. Returns whether one was written."""
+        who = _actor(actor)
+        if who == "founder" or str(who).startswith(("board/", "tracker/", "watch/")):   # the board and scripts that only read
+            return False
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                last = c.execute("SELECT MAX(seq) FROM events WHERE task_id=? AND actor='founder' AND kind='message'",
+                                 (t["id"],)).fetchone()[0]
+                if not last or c.execute("SELECT 1 FROM events WHERE task_id=? AND seq>? AND actor!='founder' AND kind IN "
+                                         "('seen','reply','handled') LIMIT 1", (t["id"], last)).fetchone():
+                    return False
+                _event(c, t["id"], who, "seen", {"upto": last})
+                return True
+        finally:
+            c.close()
+
+    # ---- the Ask page (ftask/ask.py) ---------------
+
+    def ask_set_line(self, ref, line, project, actor, how, only_if_empty=False) -> dict:
+        """Put an ask under a product line (and its project), recording who chose it: an `asked-of` event {"line", "name",
+        "how"}. With only_if_empty (the model's pick) a line the human set in the meantime is never overwritten.
+        Returns {"task", "changed", "from": the line it had}."""
+        line, project = normalize_line(line), _str("project", project, LIMITS["project"], required=True)
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                if t["line"] == line or (only_if_empty and t["line"]):
+                    return {"task": _task(c, t), "changed": False, "from": t["line"]}
+                ts = now()
+                # moved to another product: whoever held it no longer does
+                c.execute("UPDATE tasks SET line=?, project=?, updated_at=?, claimed_by='', claim_until=NULL WHERE id=?",
+                          (line, project, ts, t["id"]))
+                c.execute("DELETE FROM owners WHERE task_id=?", (t["id"],))
+                _event(c, t["id"], actor, "asked-of", {"line": line, "name": project, "how": how, "from": t["line"]}, ts)
+                return {"task": _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()),
+                        "changed": True, "from": t["line"]}
+        finally:
+            c.close()
+
+    def ask_route(self, ref, how, actor, seat="", session="", pane="") -> dict:
+        """Where the push hook sent an ask: a `routed` event (how: pushed, held, opening, opened, busy, responder). The agent
+        window that has it becomes the task's owner, so the follow-up loop can remind it before it has answered anything."""
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                ts = now()
+                seq = _event(c, t["id"], actor, "routed", {"how": how, "seat": seat, "session": session, "pane": pane}, ts)
+                c.execute("DELETE FROM owners WHERE task_id=?", (t["id"],))
+                if session and pane:
+                    c.execute("INSERT INTO owners(task_id, context, at) VALUES(?,?,?)",
+                              (t["id"], json.dumps({"session": session, "pane": pane}), ts))
+                return {"seq": seq, "id": t["id"]}
+        finally:
+            c.close()
+
+    def asks(self, prefix, limit=30) -> list:
+        """The newest `limit` asks by last message or reply, newest first: task dicts plus `ask_events` (the asked-of, routed
+        and handled events, oldest first)."""
+        c = self._conn()
+        try:
+            rows = c.execute(
+                "SELECT t.*, (SELECT MAX(seq) FROM events e WHERE e.task_id=t.id AND e.kind IN ('created','message','reply')) AS last "
+                "FROM tasks t WHERE t.key >= ? AND t.key < ? AND t.status != 'cancelled' ORDER BY last DESC LIMIT ?",
+                (prefix, prefix + "\U0010ffff", limit)).fetchall()
+            out = []
+            for r in rows:
+                t = _task(c, r)
+                t["ask_events"] = self._ask_events(c, t["id"])
+                out.append(t)
+            return out
+        finally:
+            c.close()
+
+    @staticmethod
+    def _ask_events(c, task_id) -> list:
+        return [row_to_event(e) for e in c.execute(
+            "SELECT * FROM events WHERE task_id=? AND kind IN ('asked-of','routed','handled') ORDER BY seq", (task_id,))]
+
+    def ask(self, ref) -> dict:
+        c = self._conn()
+        try:
+            t = _task(c, resolve(c, ref))
+            t["ask_events"] = self._ask_events(c, t["id"])
+            return t
+        finally:
+            c.close()
+
+    def asks_unread(self, prefix) -> int:
+        """How many asks have an agent's reply they have not seen (the number on the Ask tab)."""
+        c = self._conn()
+        try:
+            ids = [r[0] for r in c.execute("SELECT id FROM tasks WHERE key >= ? AND key < ? AND status != 'cancelled'",
+                                           (prefix, prefix + "\U0010ffff"))]
+            return sum(1 for i in ids if _threads(c, [i]).get(i, _NO_THREAD)["unread_replies"])
+        finally:
+            c.close()
+
+    def line_samples(self, since, per_line=6) -> dict:
+        """{line: {"project": its most used project name, "titles": [newest task titles]}} over tasks touched since
+        `since`: what the product picker knows about each line. The agents' own tasks name no project."""
+        c = self._conn()
+        try:
+            out = {}
+            for r in c.execute("SELECT line, project, title, key FROM tasks WHERE line IS NOT NULL AND line != '' AND updated_at >= ? "
+                               "ORDER BY updated_at DESC", (since,)):
+                d = out.setdefault(r["line"], {"projects": {}, "titles": []})
+                if not is_agent_task({"project": r["project"], "key": r["key"]}):
+                    d["projects"][r["project"]] = d["projects"].get(r["project"], 0) + 1
+                if len(d["titles"]) < per_line:
+                    d["titles"].append(r["title"])
+            return {k: {"project": max(v["projects"], key=v["projects"].get) if v["projects"] else "", "titles": v["titles"]}
+                    for k, v in out.items()}
+        finally:
+            c.close()
+
+    def add_reply(self, ref, text, actor="cli") -> dict:
+        """An agent's reply in the task's chat. Never changes the task's status."""
+        if _actor(actor) == "founder":
+            raise ValidationError("the actor 'founder' (the human) is reserved for the web board; a reply is written by an agent")
+        return self._chat_event(ref, "reply", text, actor, LIMITS["reply"])
+
+    def add_handled(self, ref, text, actor="cli") -> dict:
+        """An agent confirms it acted on the human's latest close (done/cancelled) or message on this task, saying
+        what it did. Never changes the task.
+        Until this exists after their close, the task is listed by `ftask unhandled` and chased by the follow-up loop."""
+        if _actor(actor) == "founder":
+            raise ValidationError("the actor 'founder' (the human) is reserved for the web board; `handled` is written by an agent")
+        text = _str("handled", text, LIMITS["reply"], required=True, multiline=True)
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                last = c.execute("SELECT MAX(seq) FROM events WHERE task_id=? AND actor='founder' AND kind IN "
+                                 "('done','cancelled','message')", (t["id"],)).fetchone()[0]
+                seq = _event(c, t["id"], actor, "handled", {"text": text, "founder_seq": last})
+                return {"task": _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()),
+                        "seq": seq}
+        finally:
+            c.close()
+
+    def unhandled(self, since=None, older_than_s=0) -> list:
+        """Human actions no agent has confirmed acting on: per task, their latest close (done/cancelled, while the task
+        is still closed) or chat message, with no agent `handled` event after it (for a message, an agent `reply`
+        also counts). An ask (key under the Ask prefix) needs a reply AND an end: while it is open, a reply only counts for
+        ASK_QUIET_S after the last thing an agent did on it, so "I am on it" from an agent that then died is chased too.
+        `since`: only human actions after this ISO time. `older_than_s`: only those at least this old."""
+        c = self._conn()
+        try:
+            q = ("SELECT e.task_id AS f_task, e.seq AS f_seq, e.kind AS f_kind, e.at AS f_at, t.*, "
+                 "o.context AS f_owner, EXISTS(SELECT 1 FROM events a WHERE a.task_id=e.task_id AND a.seq>e.seq "
+                 "AND a.actor!='founder' AND ((e.kind='message' AND a.kind IN ('handled','reply')) OR "
+                 "(e.kind!='message' AND a.kind='handled'))) AS has_ack "
+                 "FROM events e JOIN (SELECT task_id, MAX(seq) AS seq FROM events "
+                 "WHERE actor='founder' AND kind IN ('done','cancelled','message') GROUP BY task_id) m "
+                 "ON m.task_id=e.task_id AND m.seq=e.seq "
+                 "JOIN tasks t ON t.id=e.task_id LEFT JOIN owners o ON o.task_id=e.task_id")
+            args = []
+            if since:
+                q += " WHERE e.at > ?"
+                args.append(since)
+            cutoff = (datetime.now(timezone.utc) - timedelta(seconds=older_than_s)).isoformat(
+                timespec="milliseconds").replace("+00:00", "Z")
+            out = []
+            for r in c.execute(q + " ORDER BY e.seq", args).fetchall():
+                if r["f_at"] > cutoff:
+                    continue
+                if r["f_kind"] in CLOSED and r["status"] not in CLOSED:
+                    continue  # reopened since: it is an open task again, not a missed close
+                if r["has_ack"]:
+                    if not self._ask_gone_quiet(c, r, {"kind": r["f_kind"], "seq": r["f_seq"]}):
+                        continue
+                task = row_to_task(r)
+                out.append({"id": task["id"], "key": task["key"], "project": task["project"], "title": task["title"],
+                            "status": task["status"], "created_by": task["created_by"],
+                            "founder_seq": r["f_seq"], "founder_kind": r["f_kind"], "founder_at": r["f_at"],
+                            "owner": json.loads(r["f_owner"]) if r["f_owner"] else {}})
+            return out
+        finally:
+            c.close()
+
+    @staticmethod
+    def _ask_gone_quiet(c, t, act) -> bool:
+        """Is this an open ask whose agent answered something and then went silent without closing or confirming it?"""
+        if act["kind"] != "message" or t["status"] in CLOSED or not (t["key"] or "").startswith(settings.ask_prefix()):
+            return False
+        evs = c.execute("SELECT kind, at FROM events WHERE task_id=? AND seq>? AND actor!='founder' AND kind NOT IN ('routed','asked-of','seen','delivered') "
+                        "ORDER BY seq", (t["id"], act["seq"])).fetchall()
+        if not evs or any(e["kind"] == "handled" for e in evs):
+            return False
+        last = _parse_at(evs[-1]["at"])
+        return last is not None and (datetime.now(timezone.utc) - last).total_seconds() >= ASK_QUIET_S
+
+    def mark_read(self, ref, actor="founder", upto=None) -> dict:
+        """The human has seen the replies on this task (clears the unread badge). No-op when nothing is unread. `upto`: only
+        the replies up to this event number were on their screen; a later one stays unread."""
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                if not _threads(c, [t["id"]]).get(t["id"], _NO_THREAD)["unread_replies"]:
+                    return {"task": _task(c, t), "changed": False}
+                _event(c, t["id"], actor, "read", {"upto": upto} if upto else {})
+                return {"task": _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()),
+                        "changed": True}
+        finally:
+            c.close()
+
+    def record_open(self, ref, actor="founder") -> dict:
+        """The human opened this task's page: a `read` event with detail {"opened": true}, at most one per task per
+        OPEN_MIN_GAP_S seconds. It exists so `time_spent` can see them looking at a task before they act on it. It does not
+        mark replies as seen (see `_threads`), changes nothing on the task and wakes no hook."""
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                last = c.execute("SELECT at FROM events WHERE task_id=? AND actor=? AND kind='read' "
+                                 "AND detail LIKE '%\"opened\"%' ORDER BY seq DESC LIMIT 1", (t["id"], _actor(actor))).fetchone()
+                if last is not None:
+                    prev = _parse_at(last["at"])
+                    if prev is not None and (datetime.now(timezone.utc) - prev).total_seconds() < OPEN_MIN_GAP_S:
+                        return {"task": _task(c, t), "changed": False}
+                _event(c, t["id"], actor, "read", {"opened": True})
+                return {"task": _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()),
+                        "changed": True}
+        finally:
+            c.close()
+
+    def measured_seconds(self, ref) -> int:
+        """Estimated active seconds the human spent on one task (see `time_spent`)."""
+        c = self._conn()
+        try:
+            t = resolve(c, ref)
+            return time_spent(_founder_events(c, [t["id"]]).get(t["id"], []))
+        finally:
+            c.close()
+
+    def budget_week(self, now=None):
+        """This ISO week (Monday 00:00 to Sunday 24:00, in the board's zone) against the weekly hours budget, or None when no
+        valid budget file is in use. Per bucket and in total: `budget_minutes`, `measured_minutes` (the human's own
+        events inside the week, `time_spent`, grouped by the role of the task's line; an event belongs to the week it
+        happened in, whenever the task was created), `open_tasks` and `asked_minutes` (tasks now open, not the agents'
+        own), `left_minutes` (budget minus measured, never below 0; None for "other", which has no budget).
+        `now` (a datetime or ISO string) picks the week; default now."""
+        cfg = bg.load(self.path)
+        if cfg is None:
+            return None
+        c = self._conn()
+        try:
+            return _budget_week(c, cfg, now)
+        finally:
+            c.close()
+
+    def stats(self, since=None, by="line") -> dict:
+        """Estimated versus measured minutes for the tasks the human closed (done or cancelled) since `since` (ISO,
+        default: the last 7 days), grouped by `by` (line, kind, project or role). Tasks that are agents' own ("Claude does
+        this", see `is_agent_task`) and tasks an agent closed from the CLI are left out. With `by="role"` and no lines
+        file every task is "unassigned". Estimated = the sum of the tasks' `minutes`; measured = `time_spent`
+        over the human's events on each task; ratio = measured / estimated (None when nothing was estimated)."""
+        if by not in STATS_BY:
+            raise ValidationError(f"--by must be one of {', '.join(STATS_BY)}")
+        since = since or parse_since("7d")
+        c = self._conn()
+        try:
+            rows = c.execute("SELECT * FROM tasks WHERE status IN ('done','cancelled') AND done_at >= ? "
+                             "ORDER BY done_at", (since,)).fetchall()
+            closer = {}  # who made the latest close of each task: only closes by the human count
+            for r in c.execute("SELECT task_id, actor FROM events WHERE kind IN ('done','cancelled') ORDER BY seq"):
+                closer[r["task_id"]] = r["actor"]
+            tasks = [row_to_task(r) for r in rows]
+            tasks = [t for t in tasks if closer.get(t["id"]) == "founder" and not is_agent_task(t)]
+            spent = attribute_time(_founder_timeline(c))  # one timeline across all tasks (see attribute_time)
+            lf = ln.load(c.db_path)
+        finally:
+            c.close()
+        groups = {}
+        for t in tasks:
+            if by == "role":
+                meta = (lf["lines"].get(t["line"] or "") if lf else None) or {}
+                label = meta.get("role") or "unassigned"
+            else:
+                label = t.get({"line": "line", "kind": "kind", "project": "project"}[by]) or "unassigned"
+            g = groups.setdefault(label, {"group": label, "tasks": 0, "estimated_minutes": 0, "measured_seconds": 0})
+            g["tasks"] += 1
+            g["estimated_minutes"] += t["minutes"] or 0
+            g["measured_seconds"] += spent.get(t["id"], 0)
+        out = sorted(groups.values(), key=lambda g: (-g["measured_seconds"], g["group"]))
+        total = {"group": "total", "tasks": sum(g["tasks"] for g in out),
+                 "estimated_minutes": sum(g["estimated_minutes"] for g in out),
+                 "measured_seconds": sum(g["measured_seconds"] for g in out)}
+        for g in out + [total]:
+            g["measured_minutes"] = round(g["measured_seconds"] / 60.0, 1)
+            g["ratio"] = round(g["measured_seconds"] / 60.0 / g["estimated_minutes"], 2) if g["estimated_minutes"] else None
+        return {"since": since, "by": by, "lines_file": lf["path"] if lf else None, "groups": out, "total": total}
+
+    def backfill_lines(self, mapping, dry_run=False, actor="backfill") -> dict:
+        """Set `line` on tasks that have none. `mapping` = {"by_key_prefix": {prefix: line}, "by_project": {project: line}}.
+        A task's key prefix is tried first (the longest matching prefix wins), then its project, spelled exactly.
+        One `updated` event per changed task (actor `backfill`). Tasks that already have a line are never touched. With
+        dry_run nothing is written. Returns counts and the unknown line ids (when a lines file is in use)."""
+        if not isinstance(mapping, dict) or set(mapping) - {"by_key_prefix", "by_project"}:
+            raise ValidationError('the map must be a JSON object with "by_key_prefix" and/or "by_project"')
+        maps = {}
+        for name in ("by_key_prefix", "by_project"):
+            m = mapping.get(name)
+            m = {} if m is None else m
+            if not isinstance(m, dict):
+                raise ValidationError(f"{name} must be an object of {{text: line id}}")
+            maps[name] = {}
+            for k, v in m.items():
+                if not isinstance(k, str) or not k:
+                    raise ValidationError(f"{name}: keys must be non-empty strings")
+                v = normalize_line(v)
+                if not v:
+                    raise ValidationError(f"{name}[{k!r}]: a line id is required")
+                maps[name][k] = v
+        prefixes = sorted(maps["by_key_prefix"].items(), key=lambda kv: -len(kv[0]))
+        c = self._conn()
+        try:
+            with _Tx(c):
+                rows = c.execute("SELECT id, key, project FROM tasks WHERE line IS NULL OR line=''").fetchall()
+                total = c.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+                by_key = by_project = 0
+                used = set()
+                for r in rows:
+                    line = how = None
+                    for pre, lid in prefixes:
+                        if r["key"] and r["key"].startswith(pre):
+                            line, how = lid, "key_prefix"
+                            break
+                    if line is None and r["project"] in maps["by_project"]:
+                        line, how = maps["by_project"][r["project"]], "project"
+                    if line is None:
+                        continue
+                    by_key += how == "key_prefix"
+                    by_project += how == "project"
+                    used.add(line)
+                    if not dry_run:
+                        c.execute("UPDATE tasks SET line=? WHERE id=?", (line, r["id"]))
+                        _event(c, r["id"], actor, "updated", {"fields": ["line"], "steps_reset": False,
+                                                              "line": line, "matched_by": how})
+                lf = ln.load(c.db_path)
+                unknown = sorted(x for x in used if lf is not None and x not in lf["lines"])
+        finally:
+            c.close()
+        return {"dry_run": bool(dry_run), "tasks": total, "already_had_line": total - len(rows),
+                "set_by_key_prefix": by_key, "set_by_project": by_project, "changed": by_key + by_project,
+                "left_without_line": len(rows) - by_key - by_project, "unknown_lines": unknown}
+
+    def set_step(self, ref, index, done, actor="cli", seen=None) -> dict:
+        """Tick or untick a step. `seen`: the step as the page showed it (_check_seen)."""
         if isinstance(index, bool) or not isinstance(index, int):
             raise ValidationError("step index must be an integer")
         if not isinstance(done, bool):
@@ -1011,8 +2882,11 @@ class Store:
             with _Tx(c):
                 t = resolve(c, ref)
                 steps = json.loads(t["steps"])
+                if seen is not None and not 0 <= index < len(steps):
+                    raise StepChanged(f"the agent removed step {index + 1} after you opened it, so nothing was saved")
                 if not 0 <= index < len(steps):
                     raise ValidationError(f"step index {index} out of range (task has {len(steps)} steps)")
+                _check_seen(steps[index], seen, index)
                 cur = json.loads(t["steps_done"])
                 new = sorted(set(cur) | {index}) if done else [i for i in cur if i != index]
                 if new == cur:
@@ -1026,7 +2900,195 @@ class Store:
         finally:
             c.close()
 
-    # ---- files ---------------------------------------------------------
+    def set_answer(self, ref, index, chosen, other="", actor="cli", seen=None) -> dict:
+        """Answer a question step: `chosen` is a list of its choices and `other` the human's own answer typed
+        under it. One in total unless the step is multi. Stored as the chosen choices (in the step's order) followed
+        by `other`, so an entry that is not one of the step's choices is the human's own answer.
+        Nothing chosen and no `other` clears the answer. Answering ticks the step, clearing unticks it."""
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise ValidationError("step index must be an integer")
+        if isinstance(chosen, str):
+            chosen = [chosen]
+        if chosen is None:
+            chosen = []
+        if not isinstance(chosen, list) or not all(isinstance(x, str) for x in chosen):
+            raise ValidationError("chosen must be a list of strings")
+        other = _str("other", other, LIMITS["other"], multiline=True).strip() if other else ""
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                steps = json.loads(t["steps"])
+                step = shown_step(steps, index, seen, "choices")
+                options = step.get("choices") or []
+                if not options:
+                    raise ValidationError(f"step {index + 1} is not a question (it has no choices)")
+                if other in options:  # typed one of the choices: count it as that choice
+                    chosen, other = chosen + [other], ""
+                bad = [x for x in chosen if x not in options]
+                if bad:
+                    raise ValidationError(f"not a choice of step {index + 1}: {', '.join(map(repr, bad))}")
+                chosen = [o for o in options if o in chosen]  # the step's order, no duplicates
+                if len(chosen) + bool(other) > 1 and not step.get("multi"):
+                    raise ValidationError(f"step {index + 1} takes one answer (a choice or your own)")
+                picked = chosen + ([other] if other else [])
+                answers = json.loads(t["answers"])
+                if answers.get(str(index), []) == picked:
+                    return {"task": _task(c, t), "changed": False}
+                _refuse_credential(other)
+                if picked:
+                    answers[str(index)] = picked
+                else:
+                    answers.pop(str(index), None)
+                done = json.loads(t["steps_done"])
+                done = sorted(set(done) | {index}) if picked else [i for i in done if i != index]
+                ts = now()
+                c.execute("UPDATE tasks SET answers=?, steps_done=?, updated_at=? WHERE id=?",
+                          (json.dumps(answers, ensure_ascii=False), json.dumps(done), ts, t["id"]))
+                _event(c, t["id"], actor, "answer",
+                       {"index": index, "step": index + 1, "question": step["text"], "chosen": picked,
+                        "other": other}, ts)
+                return {"task": _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()),
+                        "changed": True}
+        finally:
+            c.close()
+
+    def set_approval(self, ref, index, decision, text=None, actor="founder", seen=None) -> dict:
+        """The human's decision on an approve step: `decision` is as_written (the agent's text, as it is), changed (their
+        own edited `text`) or refused (do not send), or "clear" (undo: the step is open again). Stored with the answer:
+        the decision, the approved text (the original or their edit, never overwriting the step's `value`), its SHA-256, the
+        time and the seq of the `answer` event it wrote. Only the human decides: the board is the one caller (the CLI has
+        no way to approve). Behaves like an answer to a question step: ticks the step, writes an `answer` event, runs the
+        on-answer / on-any hooks and satisfies `ftask wait --for answer|any`."""
+        if _actor(actor) != "founder":
+            raise ValidationError("an approval is the human's decision, made on the web board; agents read it with `ftask approved`")
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise ValidationError("step index must be an integer")
+        if decision not in DECISIONS + ("clear",):
+            raise ValidationError(f"decision must be one of {', '.join(DECISIONS)}, clear")
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                if t["status"] in CLOSED:
+                    raise ValidationError(f"the task is {t['status']}: reopen it before deciding on a step")
+                steps = json.loads(t["steps"])
+                step = shown_step(steps, index, seen if decision != "clear" else None, "approve")
+                if not step.get("approve"):
+                    raise ValidationError(f"step {index + 1} is not an approve step")
+                answers = json.loads(t["answers"])
+                done = json.loads(t["steps_done"])
+                cur = answers.get(str(index))
+                ts = now()
+                if decision == "clear":
+                    if cur is None:
+                        return {"task": _task(c, t), "changed": False}
+                    answers.pop(str(index))
+                    done = [i for i in done if i != index]
+                    record, label = None, None
+                else:
+                    original = step["value"]
+                    if decision == "changed":
+                        if not isinstance(text, str):
+                            raise ValidationError("the changed text is required")
+                        text = text.replace("\r\n", "\n")
+                        if _CTRL.search(text):
+                            raise ValidationError("the text contains control characters")
+                        if len(text) > LIMITS["step_value"]:
+                            raise ValidationError("the text is too long")
+                        if not text.strip():
+                            raise ValidationError("the changed text is empty: use \"do not send\" to refuse it")
+                        if text == original:
+                            decision = "as_written"   # they changed nothing
+                        elif not redact.looks_like_credential(original):
+                            _refuse_credential(text)   # their own words are read by agents like a note; the agent's own text is not checked
+                    if decision == "as_written":
+                        text = original
+                    if decision == "refused":
+                        text = None
+                    record = {"decision": decision, "text": text, "sha256": text_sha256(text) if text is not None else None, "at": ts}
+                    if is_approval(cur) and all(cur.get(k) == record[k] for k in ("decision", "text", "sha256")):
+                        return {"task": _task(c, t), "changed": False}
+                    done = sorted(set(done) | {index})
+                    label = _approval_label(record, t["key"] or t["id"], index + 1)
+                question = step["text"]
+                detail = {"index": index, "step": index + 1, "question": question, "chosen": [label] if label else [],
+                          "other": ""}
+                if record:
+                    detail["approval"] = {"decision": record["decision"], "sha256": record["sha256"]}
+                seq = _event(c, t["id"], actor, "answer", detail, ts)
+                if record:
+                    record["seq"] = seq
+                    answers[str(index)] = record
+                c.execute("UPDATE tasks SET answers=?, steps_done=?, updated_at=? WHERE id=?",
+                          (json.dumps(answers, ensure_ascii=False), json.dumps(done), ts, t["id"]))
+                return {"task": _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()), "changed": True}
+        finally:
+            c.close()
+
+    @staticmethod
+    def _used_events(c) -> dict:
+        used = {}
+        for r in c.execute("SELECT seq, task_id, at, actor, detail FROM events WHERE kind='used' ORDER BY seq"):
+            d = json.loads(r["detail"])
+            used[(r["task_id"], d.get("index"))] = {"seq": r["seq"], "at": r["at"], "actor": r["actor"], "note": d.get("note", "")}
+        return used
+
+    def approvals(self, ref=None, step=None, now=None) -> list:
+        """The approve steps of one task (`ref`; `step` = a 0-based index to take only that one) or of every task, each
+        with the human's decision (pending, as_written, changed, refused, or stale when the agent changed the text after
+        they decided), the approved text and its sha256, not_before, whether it is `ready` (approved, not_before absent or
+        passed, not yet marked used, text intact) and whether and by whom it was marked used."""
+        now_dt = _as_utc(now)
+        c = self._conn()
+        try:
+            if ref:
+                rows = [resolve(c, ref)]
+            else:
+                rows = c.execute("SELECT * FROM tasks WHERE steps LIKE '%\"approve\"%' ORDER BY created_at, id").fetchall()
+            used = self._used_events(c)
+            out = []
+            for r in rows:
+                t = row_to_task(r)
+                for i, s_ in enumerate(t["steps"]):
+                    if s_.get("approve") and (step is None or step == i):
+                        out.append(_approval_info(t, i, now_dt, used.get((t["id"], i))))
+            if ref and step is not None and not out:
+                raise ValidationError(f"step {step + 1} is not an approve step")
+            return out
+        finally:
+            c.close()
+
+    def mark_used(self, ref, index, note="", actor="cli") -> dict:
+        """An agent records that it used the human's approved text (sent the email): an event of kind `used` by that agent
+        (never the human, never a hook trigger), after which `ftask ready` stops listing the step. Refused when the step is
+        not approved, or its not_before has not passed. Marking it again is a no-op. ftask sends nothing itself."""
+        if _actor(actor) == "founder":
+            raise ValidationError("the actor 'founder' (the human) is reserved for the web board; `used` is written by an agent")
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise ValidationError("step index must be an integer")
+        note = _str("note", note, LIMITS["other"], multiline=True)
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                task = row_to_task(t)
+                if not 0 <= index < len(task["steps"]) or not task["steps"][index].get("approve"):
+                    raise ValidationError(f"step {index + 1} is not an approve step")
+                info = _approval_info(task, index, _as_utc(None), self._used_events(c).get((task["id"], index)))
+                if not info["approved"] or not info["intact"]:
+                    raise ValidationError(f"step {index + 1} is not approved ({info['decision']}): nothing to mark as used")
+                if task["status"] == "cancelled":
+                    raise ValidationError("the task was cancelled: its approved text must not be used")
+                if not info["not_before_passed"]:
+                    raise ValidationError(f"step {index + 1} must not be used before {info['not_before']}")
+                if info["used"]:
+                    return {"approval": info, "changed": False}
+                _event(c, task["id"], actor, "used", {"index": index, "step": index + 1, "sha256": info["sha256"], "note": note})
+                info = _approval_info(task, index, _as_utc(None), self._used_events(c).get((task["id"], index)))
+                return {"approval": info, "changed": True}
+        finally:
+            c.close()
 
     def files_root(self) -> Path:
         return fs.files_root(self.path)
@@ -1239,7 +3301,7 @@ class Store:
                 if r is None:
                     raise NotFound(f"no file with id {file_id}" + (f" on task {ref!r}" if ref else ""))
                 if only_direction and r["direction"] != only_direction:
-                    raise ValidationError("this file cannot be removed here")
+                    raise ValidationError("this file was added by the other side, so it cannot be removed here")
                 t = c.execute("SELECT key FROM tasks WHERE id=?", (r["task_id"],)).fetchone()
                 d = file_to_dict(r, _root(c), t["key"] if t else None)
                 c.execute("DELETE FROM files WHERE id=?", (file_id,))
@@ -1301,6 +3363,9 @@ class Store:
             notify = bool(t["notify_cmd"])
         finally:
             c.close()
+        if hooks.notify_mode(self.path) == "close" and kind not in ("done", "cancelled", "message"):
+            # agents only hear about the task once it is closed; per-task notify_cmd still runs
+            waiters, hook_names = 0, []
         return {"waiters": waiters, "hooks": hook_names, "notify_cmd": notify,
                 "any": bool(waiters or hook_names or notify)}
 
@@ -1326,18 +3391,88 @@ class Store:
         args.append(limit)
         return [row_to_event(r) for r in c.execute(q, args)]
 
+    def backup_rotate(self, directory, keep=14) -> dict:
+        """The nightly backup: a consistent copy as DIR/tasks-<UTC time>.db, checked with
+        PRAGMA integrity_check (a bad copy is deleted and raises), then only the newest `keep` tasks-*.db files in DIR are
+        kept. Only files this method names are ever deleted. Returns {"path", "removed"}."""
+        if int(keep) < 1:
+            raise ValidationError("--keep must be at least 1")
+        d = Path(directory).expanduser()
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        dest = d / f"tasks-{stamp}.db"
+        self.backup(dest)
+        os.chmod(dest, 0o600)
+        bad = _damage(dest)
+        if bad:
+            dest.unlink()
+            raise FtaskError(f"the backup copy failed its integrity check ({bad}); nothing kept")
+        copies = sorted(p for p in d.glob("tasks-*.db") if re.fullmatch(r"tasks-\d{8}T\d{6}Z\.db", p.name))
+        removed = []
+        for old in copies[:-int(keep)]:
+            old.unlink()
+            removed.append(str(old))
+        return {"path": str(dest), "removed": removed}
+
+    def _stage_parent(self):
+        """Where a backup is put together: beside the database, or in the system's temporary folder (None) when others can
+        write beside the database, since they could swap the private folder itself. Also clears what a killed backup left."""
+        parent = self.path.parent
+        st_ = parent.stat()
+        if st_.st_uid != os.getuid() or st_.st_mode & 0o022:
+            return None
+        for old in parent.glob(STAGE_PREFIX + "*"):
+            try:
+                if old.lstat().st_mtime < time.time() - 86400:
+                    shutil.rmtree(old, ignore_errors=True)
+            except OSError:
+                pass
+        return parent
+
     def backup(self, dest) -> str:
+        """A consistent copy of the database as `dest`, a new file only this user can read. SQLite writes it in a private
+        folder of its own (never by name in the destination's folder, where somebody else may be able to swap the
+        file), and the finished copy goes through the one open file made here."""
         dest = Path(dest)
         if dest.exists():
             raise ValidationError(f"{dest} already exists")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        src = self._conn()
-        try:
-            out = sqlite3.connect(str(dest))
+        with tempfile.TemporaryDirectory(prefix=STAGE_PREFIX, dir=self._stage_parent()) as stage:
+            copy = Path(stage) / "copy.db"
+            src = self._conn()
             try:
-                src.backup(out)
+                out = sqlite3.connect(str(copy))
+                try:
+                    src.backup(out)
+                finally:
+                    out.close()
             finally:
-                out.close()
-        finally:
-            src.close()
+                src.close()
+            bad = _damage(copy)        # before anything is made at `dest`: a copy of a damaged database is not a backup
+            if bad:
+                raise FtaskError(f"the database is damaged: its copy failed the integrity check ({bad}); nothing kept")
+            try:       # private from the first byte, whatever the umask and folder; O_EXCL also refuses a link somebody put there
+                fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            except FileExistsError:
+                raise ValidationError(f"{dest} already exists") from None
+            with open(fd, "wb") as f:
+                made = os.fstat(fd)
+
+                def still_ours():
+                    try:
+                        return os.path.samestat(os.lstat(dest), made)
+                    except OSError:
+                        return False
+                try:
+                    with open(copy, "rb") as whole:
+                        shutil.copyfileobj(whole, f, 1 << 20)
+                    f.flush()
+                    os.fsync(fd)
+                except BaseException:
+                    if still_ours():
+                        dest.unlink()             # not a whole copy
+                    raise
+                if not still_ours():
+                    raise FtaskError(f"{dest} was replaced while the backup was written: use a folder only you can write to")
         return str(dest)

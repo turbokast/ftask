@@ -1,0 +1,155 @@
+"""Status marks on the human's chat messages: Sent, Delivered (the push hook), Seen (an agent ran `ftask show`), Answered (a reply or
+handled)."""
+import contextlib
+import io
+import json
+import os
+import sqlite3
+
+from helpers import ROOT, TempDbCase
+from ftask import ask, cli
+from ftask import store as st
+import test_chat
+
+KEY = "acme/chat/marks"
+CHAT_KEY = test_chat.KEY
+
+
+class StatusStoreTests(TempDbCase):
+    def setUp(self):
+        super().setUp()
+        self.s = st.Store(self.db)
+        self.s.upsert({"project": "Chat", "title": "Marks", "key": KEY}, actor="chat/claude")
+
+    def status(self, i=-1):
+        return [m for m in self.s.get(KEY)["thread"] if m["kind"] == "message"][i]["status"]
+
+    def test_a_new_message_is_only_sent(self):
+        self.s.add_message(KEY, "hello", actor="founder")
+        self.assertEqual(self.status(), {"delivered": None, "seen": None, "answered": None})
+
+    def test_delivery_held_then_pushed_and_never_downgraded(self):
+        seq = self.s.add_message(KEY, "hello", actor="founder")["seq"]
+        self.s.record_delivery(KEY, "held", seq)
+        self.assertEqual(self.status()["delivered"]["how"], "held")
+        self.s.record_delivery(KEY, "pushed", seq)
+        self.assertEqual(self.status()["delivered"]["how"], "pushed")
+        self.s.record_delivery(KEY, "held", seq)
+        self.assertEqual(self.status()["delivered"]["how"], "pushed")
+
+    def test_delivery_covers_only_messages_up_to_upto(self):
+        first = self.s.add_message(KEY, "one", actor="founder")["seq"]
+        self.s.add_message(KEY, "two", actor="founder")
+        self.s.record_delivery(KEY, "pushed", first)
+        self.assertEqual(self.status(0)["delivered"]["how"], "pushed")
+        self.assertIsNone(self.status(1)["delivered"])
+
+    def test_delivery_refuses_an_unknown_how(self):
+        self.s.add_message(KEY, "hello", actor="founder")
+        with self.assertRaises(st.ValidationError):
+            self.s.record_delivery(KEY, "teleported")
+
+    def test_seen_once_per_new_message_and_never_by_the_founder_or_board(self):
+        self.assertFalse(self.s.mark_seen(KEY, "ops/claude"))          # no message yet
+        self.s.add_message(KEY, "hello", actor="founder")
+        self.assertFalse(self.s.mark_seen(KEY, "founder"))
+        self.assertFalse(self.s.mark_seen(KEY, "board/ask"))
+        self.assertFalse(self.s.mark_seen(KEY, "tracker/script"))
+        self.assertTrue(self.s.mark_seen(KEY, "ops/claude"))
+        self.assertFalse(self.s.mark_seen(KEY, "ops/claude"))          # already seen
+        self.assertTrue(self.status()["seen"])
+        self.s.add_message(KEY, "and another", actor="founder")
+        self.assertIsNone(self.status()["seen"])
+        self.assertTrue(self.s.mark_seen(KEY, "ops/claude"))
+        self.assertTrue(self.status(0)["seen"] and self.status(1)["seen"])
+
+    def test_reply_and_handled_answer(self):
+        self.s.add_message(KEY, "one", actor="founder")
+        self.s.add_reply(KEY, "on it", actor="ops/claude")
+        self.s.add_message(KEY, "two", actor="founder")
+        self.assertTrue(self.status(0)["answered"])
+        self.assertIsNone(self.status(1)["answered"])
+        self.s.add_handled(KEY, "done that", actor="ops/claude")
+        self.assertTrue(self.status(1)["answered"])
+        self.assertFalse(self.s.mark_seen(KEY, "ops/claude"))          # a reply after it already says the agent read it
+
+    def test_status_events_stay_out_of_the_thread_and_unread_count(self):
+        seq = self.s.add_message(KEY, "hello", actor="founder")["seq"]
+        self.s.record_delivery(KEY, "pushed", seq)
+        self.s.mark_seen(KEY, "ops/claude")
+        t = self.s.get(KEY)
+        self.assertEqual([m["kind"] for m in t["thread"]], ["message"])
+        self.assertEqual(t["unread_replies"], 0)
+
+    def test_seen_does_not_keep_a_claim_alive(self):
+        tid = self.s.get(KEY)["id"]
+        self.s.add_message(KEY, "hello", actor="founder")
+        c = sqlite3.connect(self.db)
+        c.execute("UPDATE tasks SET claimed_by='ops/claude', claim_until='2000-01-01T00:00:00.000Z' WHERE id=?", (tid,))
+        c.commit()
+        self.s.mark_seen(KEY, "ops/claude")
+        self.assertEqual(c.execute("SELECT claim_until FROM tasks WHERE id=?", (tid,)).fetchone()[0], "2000-01-01T00:00:00.000Z")
+        c.close()
+
+    def test_an_ask_route_counts_as_delivered(self):
+        self.s.add_message(KEY, "hello", actor="founder")
+        self.s.ask_route(KEY, "opened", "board/ask", seat="ops", session="s", pane="p")
+        self.assertEqual(self.status()["delivered"]["how"], "opened")
+
+
+class ShowMarksSeenTests(TempDbCase):
+    def setUp(self):
+        super().setUp()
+        self.s = st.Store(self.db)
+        self.s.upsert({"project": "Chat", "title": "Marks", "key": KEY}, actor="chat/claude")
+        self.s.add_message(KEY, "hello", actor="founder")
+
+    def show(self, by=None):
+        if by:
+            os.environ["FTASK_BY"] = by
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["--db", self.db, "show", KEY]), 0)
+        finally:
+            os.environ.pop("FTASK_BY", None)
+
+    def test_an_agent_reading_the_task_marks_it_seen(self):
+        self.show("ops/claude")
+        self.assertTrue(self.s.get(KEY)["thread"][0]["status"]["seen"])
+
+    def test_a_person_at_a_terminal_does_not(self):
+        self.show()
+        self.assertIsNone(self.s.get(KEY)["thread"][0]["status"]["seen"])
+
+
+class PageMarksTests(TempDbCase):
+    def test_ask_page_marks(self):
+        m = {"at": "2026-12-15T10:00:00.000Z", "status": {"delivered": None, "seen": None, "answered": None}}
+        html = ask.marks(m)
+        self.assertIn('aria-label="Your message: Sent"', html)
+        self.assertEqual(html.count('class="mk on"'), 1)
+        m["status"]["delivered"] = {"at": m["at"], "how": "held"}
+        self.assertIn("Queued", ask.marks(m))
+        self.assertIn('class="mk wait"', ask.marks(m))
+        m["status"]["answered"] = m["at"]
+        html = ask.marks(m)
+        self.assertEqual(html.count('class="mk on"'), 4)   # answered implies delivered and seen
+        self.assertIn("Sent, Delivered, Seen, Answered", html)
+
+    def test_board_page_draws_the_marks_under_his_messages(self):
+        ui = (ROOT / "ftask" / "ui.html").read_text()
+        self.assertIn("function msgMarks(m)", ui)
+        self.assertIn("you ? msgMarks(m) : null", ui)
+        self.assertIn("marksSig(m)", ui)          # a new mark redraws the thread
+        self.assertNotIn("\x15", ask.CSS)         # CSS escapes inside a Python string would break the symbols
+
+
+class HideDoneForYouTests(TempDbCase):
+    """Hide the 'Done for you' cards from To do; remembered on each device."""
+
+    def test_to_do_has_a_hide_switch_for_done_for_you_cards(self):
+        ui = (ROOT / "ftask" / "ui.html").read_text()
+        self.assertIn('id="notice-hidden-btn"', ui)
+        self.assertIn("localStorage.getItem('ftask_hide_notices') === '1'", ui)
+        self.assertIn("function freshNotice(t) { return !hideNotices && freshNoticeAny(t); }", ui)
+        self.assertIn("hidden (still in Done)", ui)

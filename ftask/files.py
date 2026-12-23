@@ -159,7 +159,19 @@ def delete_stored(root: Path, rel: str) -> bool:
     return True
 
 
-def content_disposition(name: str) -> str:
+def content_disposition(name: str, inline: bool = False) -> str:
     ascii_name = re.sub(r'[^\x20-\x7e]|["\\%]', "_", name) or "file"
     from urllib.parse import quote
-    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
+    kind = "inline" if inline else "attachment"
+    return f"{kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+# Types the board may show inline (audio/video players, image previews). SVG and HTML are excluded:
+# they can carry script.
+INLINE_PREFIXES = ("audio/", "video/")
+INLINE_IMAGES = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"}
+
+
+def inline_ok(mime: str) -> bool:
+    m = (mime or "").split(";")[0].strip().lower()
+    return m.startswith(INLINE_PREFIXES) or m in INLINE_IMAGES

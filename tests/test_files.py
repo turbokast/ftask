@@ -92,7 +92,7 @@ class StoreFileTests(TempDbCase):
         self.assertEqual((b["action"], b["file"]["id"]), ("unchanged", a["file"]["id"]))
         c = self.s.attach_path("p/t", self.src("x.txt", b"two"))
         self.assertEqual(c["action"], "replaced")
-        self.assertEqual(c["file"]["path"], a["file"]["path"])  # same path: the name the founder picks never changes
+        self.assertEqual(c["file"]["path"], a["file"]["path"])  # same path: the name the human picks never changes
         self.assertEqual(Path(c["file"]["path"]).read_bytes(), b"two")
         self.assertEqual(len(self.s.list_files("p/t")), 1)
         # same name on another step is a different file
@@ -273,6 +273,7 @@ class HttpUploadTests(TempDbCase):
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self._stop)
         self.store = self.srv.app.store
+        self.sign_in()
         self.t = self.store.upsert({"project": "P", "title": "T", "key": "k", "steps": [
             {"text": "a"}, {"text": "up", "upload": True}]}, actor="agent")["task"]
 
@@ -336,6 +337,31 @@ class HttpUploadTests(TempDbCase):
         self.assertTrue(r.getheader("Content-Disposition").startswith("attachment;"))
         self.assertIn("sandbox", r.getheader("Content-Security-Policy"))
 
+    def test_view_plays_media_inline_with_ranges(self):
+        data = os.urandom(50_000)
+        f = self.up(data, name="voice.mp3", step=1)[1]["file"]
+        s, r, body = self.get(f"/api/files/{f['id']}/view")
+        self.assertEqual((s, body), (200, data))
+        self.assertTrue(r.getheader("Content-Disposition").startswith("inline;"))
+        self.assertEqual(r.getheader("Accept-Ranges"), "bytes")
+        self.assertIn("sandbox", r.getheader("Content-Security-Policy"))
+        s, r, body = self.get(f"/api/files/{f['id']}/view", headers={"Range": "bytes=100-199"})
+        self.assertEqual((s, body, r.getheader("Content-Range")), (206, data[100:200], f"bytes 100-199/{len(data)}"))
+        s, r, body = self.get(f"/api/files/{f['id']}/view", headers={"Range": "bytes=-10"})
+        self.assertEqual((s, body), (206, data[-10:]))
+        s, r, body = self.get(f"/api/files/{f['id']}/view", headers={"Range": f"bytes={len(data)}-"})
+        self.assertEqual(s, 416)
+
+    def test_view_never_inlines_script_capable_types(self):
+        for name, body in (("doc.html", "<script>alert(1)</script>"), ("pic.svg", "<svg onload='alert(1)'/>")):
+            p = self.tmp / name
+            p.write_text(body)
+            f = self.store.attach_path("k", str(p))["file"]
+            s, r, _ = self.get(f"/api/files/{f['id']}/view", headers={"Range": "bytes=0-3"})
+            self.assertEqual(s, 200)  # no ranges, no inline
+            self.assertTrue(r.getheader("Content-Disposition").startswith("attachment;"))
+            self.assertIn("sandbox", r.getheader("Content-Security-Policy"))
+
     def test_csrf_origin_host_content_type_enforced(self):
         n0 = len(self.store.list_files("k"))
         self.assertEqual(self.up(b"x", token=False)[0], 403)
@@ -378,7 +404,7 @@ class HttpUploadTests(TempDbCase):
         sock = socket.create_connection(("127.0.0.1", self.port))                  # chunked: refused
         sock.sendall((f"POST /api/tasks/{self.t['id']}/upload?name=a HTTP/1.1\r\nHost: localhost:{self.port}\r\n"
                       f"Content-Type: application/octet-stream\r\nX-CSRF-Token: {self.srv.app.token}\r\n"
-                      f"Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n").encode())
+                      f"X-Ftask-Session: {self.session_token}\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n").encode())
         self.assertIn(b" 400 ", sock.recv(200).split(b"\r\n")[0])
         sock.close()
         self.assertEqual(self.up(b"", name="empty.txt")[0], 200)            # empty files are fine

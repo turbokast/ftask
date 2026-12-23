@@ -1,39 +1,131 @@
 """Web UI + JSON API (http.server, standard library only).
 
-Security model (it listens on localhost, there is no login):
+Security model (it listens on localhost):
   * binds 127.0.0.1 by default
-  * Host header must be a loopback name (or the bind host / --allow-host): blocks DNS rebinding
+  * Host header must be a loopback name (or the bind host / --allow-host): blocks DNS rebinding. On a wildcard bind
+    (--host 0.0.0.0) an IP address or this machine's own name is accepted too, never any other name
   * every POST needs: JSON content-type, a CSRF token header, and a same-origin Origin
     (when the browser sends one) / Sec-Fetch-Site
+  * every POST except /api/login also needs a human session (header X-Ftask-Session): the human signs in with the passphrase they set with
+    `ftask passphrase` (ftask/auth.py), and only a signed-in request is recorded as the actor `founder` (the stored name for the human)
+  * the session cookie holds a different token from the session header (auth.py): it is accepted for reads only, so another
+    local server that receives it (browsers send localhost cookies to every port) can never change the board. It opens only
+    what a browser opens as a link: files, /x/ pages, a step's link. The task list, tasks and events need the session header
+  * at most MAX_CONNECTIONS at once, and a client that is not signed in has REQUEST_WAIT seconds for a whole request
+  * plugin form posts (/x/<mount>/...): Host, a positive same-origin Origin/Referer, the session COOKIE, a per-session form token,
+    form content type and a body limit (plugins.MAX_FORM_BYTES). The form token is an HMAC with a server secret that is
+    never served; pages carry an empty field and the board's one small script (FORM_JS) fills it from /api/form-token,
+    which answers only to the session HEADER (from the tab's sessionStorage), never to the cookie
+  * the Ask page (/x/ask, ftask/ask.py): the same gates as a plugin form post; its own script and FORM_JS are allowed by one nonce
   * strict CSP, no CORS headers, no external resources
+  * chat messages, task notes and own answers are refused when they look like a credential (store.py, redact.looks_like_credential)
   * file uploads are POSTs too: same Host / Origin / CSRF-token checks, body must be application/octet-stream
     (a custom header + non-simple content type can never be sent cross-origin without a CORS preflight, which
     this server never approves); the body is streamed to disk, never held in memory
 """
 from __future__ import annotations
 
+import collections
+import errno
+import gzip
 import hmac
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import sys
+import threading
+import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from . import ask
+from . import auth
 from . import files as fs
+from . import frame as frame_mod
+from . import multipart as mp
+from . import plugins as pl
+from . import redact
+from . import settings
 from . import store as st
-from .hooks import HUMAN
 
 UI_PATH = Path(__file__).with_name("ui.html")
+THEME_PATH = Path(__file__).with_name("theme.css")   # fonts and design tokens: the board page and every framed plugin page
+
+
+def load_ui() -> str:
+    return UI_PATH.read_text(encoding="utf-8").replace("/*__THEME__*/", THEME_PATH.read_text(encoding="utf-8"), 1)
+# The board's own typefaces (SIL Open Font License, licences beside them): served to anyone, they carry no task text.
+FONTS_DIR = Path(__file__).with_name("fonts")
+FONT_RE = re.compile(r"/fonts/([a-z0-9-]{1,40}\.woff2)")
 MAX_BODY = 1_000_000
+# An answer or a decision carries the step as the page showed it, and "Approve my changes" the edited text as well: two texts of
+# the longest allowed size, at most 6 bytes a character in JSON, and room for the step's short fields.
+MAX_DECISION_BODY = 2 * 6 * st.LIMITS["step_value"] + 200_000
 DEFAULT_MAX_UPLOAD = 10 * 1024 ** 3  # 10 GiB; override with FTASK_MAX_UPLOAD_BYTES or `ftask serve --max-upload`
-DRAIN_LIMIT = 64 * 1024 * 1024
+DRAIN_LIMIT = 64 * 1024 * 1024      # of a refused request, read and dropped so the browser still sees the reason: signed in ...
+DRAIN_STRANGER = 1024 * 1024        # ... and not signed in
+MAX_CONNECTIONS = 128               # at once; each one is a thread
+REQUEST_WAIT = 60.0                 # seconds from the last reply (or the start) until the next request has fully arrived, and for the
+                                    # whole of a request that is not signed in; the page asks every 5 s, so a live tab never gets there
 LOOPBACK = {"localhost", "127.0.0.1", "::1", "[::1]"}
-ACTOR = HUMAN
+ACTOR = auth.FOUNDER
+PLUGIN_ROUTE = re.compile(r"/x/([a-z][a-z0-9-]{0,30})(/[A-Za-z0-9/_.-]*)?")
+PLUGIN_HEADERS = {"Content-Security-Policy": pl.CSP, "Referrer-Policy": "same-origin"}  # same-origin: a form POST still names its Origin
+SESSION_HEADER = "X-Ftask-Session"
+SESSION_COOKIE = "ftask_session"  # the session's separate READ-ONLY token, for reads a page cannot add a header to (downloads, /x/ pages)
+# Reads anyone may make.
+# The page shell carries no task text; version is a number; session, csrf and config hold nothing about the work.
+OPEN_READS = frozenset({"/", "/index.html", "/api/version", "/api/session", "/api/csrf", "/favicon.ico"})
+SIGN_IN_PAGE = pl.error_page("Sign in first", "Sign in on the board first (the link at the top), then open this link again.").encode("utf-8")
+FORM_REFUSED = ("The form was too old or not from this board. Open the board in this tab (sign in if it asks), "
+                "then open this page again and retry.")
+# The one script on plugin and Ask pages: puts this session's form token in every form. The token comes from /api/form-token,
+# which answers only to the session token this tab keeps in sessionStorage (ui.html, SESSION_KEY), never to the cookie.
+FORM_JS = r"""(() => {
+  let tok = '';
+  const note = f => { if (f.querySelector('.pf-form-err')) return; const p = document.createElement('p');
+    p.className = 'err pf-form-err'; p.setAttribute('role', 'alert');
+    p.textContent = 'This tab is not signed in, so it cannot send. Open the board in this tab, sign in, then come back.'; f.prepend(p); };
+  const fill = () => { document.documentElement.dataset.ftoken = tok; for (const i of document.querySelectorAll('input[name=_ftoken]')) i.value = tok;
+    if (tok) document.dispatchEvent(new Event('ftokenready')); };
+  const ready = (async () => {
+    let s = ''; try { s = sessionStorage.getItem('ftask_session') || ''; } catch (e) {}
+    if (s) try { const r = await fetch('/api/form-token', { cache: 'no-store', credentials: 'same-origin', headers: { 'X-Ftask-Session': s } });
+      if (r.ok) tok = (await r.json()).token || ''; } catch (e) {}
+    fill(); return tok;
+  })();
+  document.addEventListener('submit', e => {
+    const f = e.target, i = f.querySelector && f.querySelector('input[name=_ftoken]');
+    if (!i) return;
+    if (tok) { i.value = tok; return; }
+    e.preventDefault(); e.stopPropagation();
+    ready.then(t => { if (t) { i.value = t; f.requestSubmit ? f.requestSubmit() : f.submit(); } else note(f); });
+  }, true);
+})();"""
+
+
+_FTOKEN_FIELD = re.compile(r"""name\s*=\s*["']?_ftoken\b""", re.I)
+
+
+def _with_form_js(body: str, nonce: str, own_script: bool = False):
+    """A plugin or Ask page with a form token field gets FORM_JS (allowed by the nonce); returns the page and its CSP.
+    own_script: the page has its own script with this nonce (the Ask page), so the CSP allows the nonce either way."""
+    has_form = bool(_FTOKEN_FIELD.search(body))
+    if has_form:
+        tag = '<script nonce="%s">%s</script>' % (nonce, FORM_JS)
+        i = body.lower().rfind("</body>")
+        body = body[:i] + tag + body[i:] if i >= 0 else body + tag
+    return body, pl.CSP + (f"; script-src 'nonce-{nonce}'; connect-src 'self'" if has_form or own_script else "")
+
+
+class _SessionEnded(Exception):
+    """The human's session ended before the body of their change had arrived."""
 
 
 class App:
@@ -45,12 +137,30 @@ class App:
             except ValueError:
                 max_upload = DEFAULT_MAX_UPLOAD
         self.max_upload = max_upload
-        self.token = secrets.token_urlsafe(32)
-        self.ui = UI_PATH.read_text(encoding="utf-8")
+        self.token = secrets.token_urlsafe(32)          # the CSRF token: public (/api/csrf), so it proves nothing alone
+        self.form_secret = secrets.token_bytes(32)      # keys the form tokens; never served
+        self.sessions = auth.Sessions(generation=auth.generation)
+        self.note_lock = threading.Lock()
+        self.notes_added = collections.deque(maxlen=500)      # marks of the streaming-mode notes already stored (see the note route)
+        self.ui = load_ui()
+        self.plugins = pl.Plugins()  # optional read-only pages from other local tools (ftask/plugins.py)
+        for err in self.plugins.errors:
+            print(f"plugins: {err}", file=sys.stderr, flush=True)
         self.wildcard = host in ("0.0.0.0", "::", "")
         self.allowed = {h.lower() for h in LOOPBACK} | {h.lower() for h in allow_hosts}
         if host and not self.wildcard:
             self.allowed.add(host.lower().strip("[]"))
+        if self.wildcard:   # reached on any address: its IP addresses (checked per request) and this machine's own names
+            self.allowed |= {n.lower().rstrip(".") for n in (socket.gethostname(), socket.getfqdn()) if n and "." != n}
+
+
+def _ip_literal(name: str) -> bool:
+    """An IP address written out: DNS rebinding needs a name the attacker controls, so an address is safe to accept."""
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
 
 
 def _host_name(hostport: str) -> str:
@@ -69,6 +179,8 @@ class _CountedReader:
     def read(self, n):
         data = self.h.rfile.read(n)
         self.h._unread = max(0, self.h._unread - len(data))
+        if self.h._signed and not self.h.app.sessions.known(self.h._session_token()):
+            raise _SessionEnded()               # it ended while the file was on its way: ingest drops what it has
         return data
 
 
@@ -76,8 +188,10 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "ftask"
     sys_version = ""
     protocol_version = "HTTP/1.1"
+    _signed = False  # true for a change whose session header was live when it began
     timeout = 120  # seconds of silence on the socket before a stalled client is dropped
     _unread = 0
+    stream = True  # fail safe: until a request has been looked at, treat it as on air
 
     # ---- plumbing ------------------------------------------------------
 
@@ -92,25 +206,41 @@ class Handler(BaseHTTPRequestHandler):
             return  # the 5s poll would drown the journal
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
-    def _send(self, status, body: bytes, ctype, extra=None):
+    def _send(self, status, body: bytes, ctype, extra=None, cache="no-store"):
+        # gzip big pages and JSON (the 2 MB task list is ~0.5 MB gzipped): the phone reaches the board over Tailscale
+        gz = (len(body) > 2048 and ctype.startswith(("application/json", "text/html"))
+              and "gzip" in (self.headers.get("Accept-Encoding") or "").lower())
+        if gz:
+            body = gzip.compress(body, 5)
         self.send_response(status)
         self.send_header("Content-Type", ctype)
+        if gz:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "no-referrer")
+        if "Referrer-Policy" not in (extra or {}):
+            self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
+        if getattr(self, "_cookie_out", None):
+            self.send_header("Set-Cookie", self._cookie_out)
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _json(self, status, obj):
-        self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+    def _json(self, status, obj, mask=True, extra_headers=None):
+        """Every JSON reply goes through here, so streaming mode has one choke point: while `self.stream` is set
+        nothing leaves the server unredacted (CSRF tokens and config numbers opt out with mask=False)."""
+        if mask and self.stream:
+            obj = redact.mask_payload(obj)
+        self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8",
+                   extra_headers)
 
     def _error(self, status, msg, code=None):
         if self.command == "POST":
@@ -124,7 +254,7 @@ class Handler(BaseHTTPRequestHandler):
     def _drain(self):
         """Swallow a modest unread request body so the browser can still read our error reply."""
         n = self._unread
-        if 0 < n <= DRAIN_LIMIT:
+        if 0 < n <= (DRAIN_LIMIT if self._known() else DRAIN_STRANGER):
             try:
                 while n > 0:
                     chunk = self.rfile.read(min(n, fs.CHUNK))
@@ -136,10 +266,11 @@ class Handler(BaseHTTPRequestHandler):
         self._unread = 0
 
     def _host_ok(self) -> bool:
-        if self.app.wildcard:
-            return True
         host = self.headers.get("Host", "")
-        return bool(host) and _host_name(host) in self.app.allowed
+        if not host:
+            return False
+        name = _host_name(host)
+        return name in self.app.allowed or (self.app.wildcard and _ip_literal(name))
 
     def _origin_ok(self) -> bool:
         origin = self.headers.get("Origin")
@@ -154,6 +285,51 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _origin_strict(self) -> bool:
+        """For routes that handle secrets: the request must POSITIVELY say it comes from this page. Origin (or, failing
+        that, Referer) has to be present and name this very host, and Sec-Fetch-Site, when sent, has to be same-origin."""
+        host = self.headers.get("Host", "").lower()
+        ref = self.headers.get("Origin") or self.headers.get("Referer")
+        if not ref or not host:
+            return False
+        try:
+            parsed = urlsplit(ref)
+        except ValueError:
+            return False
+        if parsed.scheme not in ("http", "https") or parsed.netloc.lower() != host:
+            return False
+        return self.headers.get("Sec-Fetch-Site") in (None, "same-origin")
+
+    def _stream_requested(self, query, path) -> bool:
+        """Streaming mode for this request: the page sends X-Ftask-Stream: 1 (or 0 for an explicit off), a
+        ?stream=1 query or the ftask_stream=1 cookie also switch it on. 0 only counts when it is explicit."""
+        header = (self.headers.get("X-Ftask-Stream") or "").strip()
+        param = (query.get("stream", [""])[0] or "").strip()
+        if header == "1" or param == "1":
+            return True
+        if header == "0" or param == "0":
+            return False
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "ftask_stream" and v.strip() == "1":
+                return True
+        return False
+
+    # ---- slow clients (Server._reap closes a connection whose deadline has passed) ---------------
+
+    def _track(self, **what):
+        c = self.server.live.get(self.connection)
+        if c is not None:
+            c.update(what)
+
+    def _known(self) -> bool:
+        """Signed in, by the page's own header or by the cookie (a link, a form)."""
+        return self.app.sessions.known(self._session_token(), self._cookie_token())
+
+    def handle_one_request(self):
+        self._track(until=time.monotonic() + REQUEST_WAIT, waiting=True)
+        super().handle_one_request()
+
     # ---- routing -------------------------------------------------------
 
     def do_GET(self):
@@ -166,12 +342,19 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch("POST")
 
     def _dispatch(self, method):
+        # a signed-in browser may take its time (a big file, a slow line); a stranger has REQUEST_WAIT in all. With the cookie alone,
+        # which another local server may hold, there is no deadline but it gives way when the board is full.
+        self._track(waiting=False, known=self.app.sessions.known(self._session_token()),
+                    until=None if self._known() else time.monotonic() + REQUEST_WAIT)
         try:
             if not self._host_ok():
                 return self._error(403, "bad Host header", "host")
             u = urlsplit(self.path)
             path = u.path
             query = parse_qs(u.query)
+            self.stream = True
+            self.stream = self._stream_requested(query, path)
+            self._cookie_out, self._signed = None, False
             if method == "POST":
                 try:
                     self._unread = max(0, int(self.headers.get("Content-Length", "0")))
@@ -179,6 +362,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._unread = 0
                 if not self._origin_ok():
                     return self._error(403, "cross-origin request refused", "origin")
+                plug = PLUGIN_ROUTE.fullmatch(path)
+                if plug:
+                    return self._plugin_post(plug.group(1), plug.group(2) or "")
                 upload = re.fullmatch(r"/api/tasks/([^/]+)/upload", path)
                 ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                 if ctype != ("application/octet-stream" if upload else "application/json"):
@@ -187,16 +373,34 @@ class Handler(BaseHTTPRequestHandler):
                 token = self.headers.get("X-CSRF-Token", "")
                 if not hmac.compare_digest(token.encode(), self.app.token.encode()):
                     return self._error(403, "missing or invalid CSRF token", "csrf")
-                if upload:
-                    return self._upload(upload.group(1), query)
-                return self._post(path)
+                if path == "/api/login":
+                    return self._login()
+                if path == "/api/logout":
+                    return self._logout()
+                if not self.app.sessions.valid(self._session_token()):
+                    return self._error(401, "sign in as the human first", "login")
+                self._signed = True
+                reset = st.VIA.set("ui-session")
+                try:
+                    if upload:
+                        return self._upload(upload.group(1), query)
+                    return self._post(path)
+                finally:
+                    st.VIA.reset(reset)
             return self._get(path, query)
+        except _SessionEnded:
+            self._error(401, "sign in as the human first", "login")
         except st.FtaskError as e:
-            status = {st.ValidationError: 400, st.NotFound: 404, st.Ambiguous: 409, st.DatabaseBusy: 503,
+            status = {st.ValidationError: 400, st.NotFound: 404, st.Ambiguous: 409, st.StepChanged: 409, st.DatabaseBusy: 503,
                       st.StorageError: 507, st.TooLarge: 413}.get(type(e), 400)
             self._error(status, str(e), type(e).__name__)
         except sqlite3.OperationalError as e:
             self._error(503, f"database error: {e}", "db")
+        except sqlite3.DatabaseError as e:
+            if type(e) is sqlite3.DatabaseError:        # e.g. "database disk image is malformed"
+                return self._error(500, f"the database is damaged: {e}", "damaged")
+            traceback.print_exc()                       # a broken rule is a fault of ours, not damage
+            self._error(500, "internal error", "internal")
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
         except Exception:
@@ -208,54 +412,350 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get(self, path, query):
         s = self.app.store
+        fm = FONT_RE.fullmatch(path)
+        if fm:  # before the read gate: the sign-in dialog itself is drawn in these fonts
+            f = FONTS_DIR / fm.group(1)
+            if not f.is_file():
+                return self._error(404, "not found", "NotFound")
+            return self._send(200, f.read_bytes(), "font/woff2", cache="public, max-age=31536000, immutable")
+        if path == "/api/form-token":
+            # only for the session HEADER: a cookie (which other local servers can receive) never gets a form token
+            cookie = self.app.sessions.cookie_for(self._session_token())
+            if not cookie:
+                return self._error(401, "sign in as the human first", "login")
+            if self._cookie_token() != cookie:
+                self._set_session_cookie(cookie)
+            return self._json(200, {"token": self._form_token(cookie)}, mask=False)
+        link = path.startswith(("/x/", "/api/files/")) or re.fullmatch(r"/api/tasks/[^/]+/go/\d+", path)
+        # the cookie opens links only; the lists, tasks and events the page fetches itself need its session header
+        if path not in OPEN_READS and not ((link or self.app.sessions.valid(self._session_token())) and self._read_ok()):
+            if link:
+                return self._send(401, SIGN_IN_PAGE, "text/html; charset=utf-8")   # a link opened in the browser
+            return self._error(401, "sign in as the human first", "login")
         if path in ("/", "/index.html"):
             nonce = secrets.token_urlsafe(16)
             html = self.app.ui.replace("__CSRF__", self.app.token).replace("__NONCE__", nonce)
+            html = html.replace("__CRED__", redact.CREDENTIAL_SHAPES_JSON.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))  # before any task text is in the page
+            # streaming mode known to the server (?stream=1 or the cookie): the page starts on air, and fetches its (masked) list
+            # itself. The list is never in the page: this address answers to the cookie, which other local servers receive.
+            html = html.replace("__SECURE__", "")
+            html = html.replace("__AGENTCFG__", json.dumps(settings.public()).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+            html = html.replace("__STREAM__", ' data-stream="1"' if self.stream else "")
+            html = html.replace("__PLUGINS__", self.app.plugins.nav_html())
             csp = (
                 "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; connect-src 'self'; "
-                "img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (nonce, nonce)
+                "img-src data: 'self'; media-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (nonce, nonce)
             )
             return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8", {"Content-Security-Policy": csp})
         if path == "/api/version":
             return self._json(200, {"version": s.version()})
+        if path == "/api/session":
+            return self._json(200, {"signed_in": self.app.sessions.valid(self._session_token()),
+                                    "passphrase_set": auth.configured()}, mask=False)
         if path == "/api/csrf":
-            return self._json(200, {"token": self.app.token})
+            return self._json(200, {"token": self.app.token}, mask=False)
         if path == "/api/tasks":
-            return self._json(200, s.snapshot())
+            since = query.get("since", [None])[0]
+            # streaming mode masks ids, so a delta could not be matched to the cards: on air it is always the whole list
+            return self._json(200, s.snapshot(since=None if self.stream else since))
         if path == "/api/events":
             since = query.get("since", [None])[0]
             after = query.get("after", [None])[0]
+            if after and not re.fullmatch(r"[0-9]{1,18}", after):
+                raise st.ValidationError("after must be a whole number")
             return self._json(200, {"events": s.events(
                 since=st.parse_since(since) if since else None,
                 after_seq=int(after) if after else None, limit=500)})
+        m = re.fullmatch(r"/api/tasks/([^/]+)/go/(\d+)", path)
+        if m:  # streaming mode: a link whose href is this path, so the real URL never appears in the page
+            t = s.get(m.group(1))
+            i = int(m.group(2))
+            link = t["steps"][i].get("link") if i < len(t["steps"]) else None
+            if not link:
+                return self._error(404, "not found", "NotFound")
+            return self._send(302, b"", "text/plain", {"Location": link})
         m = re.fullmatch(r"/api/tasks/([^/]+)", path)
         if m:
             t = s.get(m.group(1))
             t["events"] = s.task_events(t["id"])
             return self._json(200, t)
+        if path == "/api/budget":
+            # the weekly hours budget against measured time; {"active": false} without a budget file. Never sent while
+            # streaming mode is on (how they spend their week is not for the stream): the page then shows no strip.
+            if self.stream:
+                return self._json(200, {"active": False, "hidden": "stream"}, mask=False)
+            week = s.budget_week()
+            return self._json(200, week if week is not None else {"active": False})
         if path == "/api/config":
             try:
                 free = fs.free_space(fs.files_root(s.path))
             except OSError:
                 free = None
             return self._json(200, {"max_upload": self.app.max_upload, "free_bytes": free,
-                                    "reserve_bytes": fs.SPACE_RESERVE})
+                                    "reserve_bytes": fs.SPACE_RESERVE}, mask=False)
         m = re.fullmatch(r"/api/files/(\d+)/download", path)
         if m:
             return self._download(int(m.group(1)))
+        m = re.fullmatch(r"/api/files/(\d+)/view", path)
+        if m:
+            return self._download(int(m.group(1)), inline=True)
         if path == "/favicon.ico":
             return self._send(204, b"", "image/x-icon")
+        m = PLUGIN_ROUTE.fullmatch(path)
+        if m:  # a plugin page: plain HTML, no script of its own (only the board's FORM_JS); never shown in streaming mode (it lists other people)
+            if self.stream:
+                return self._send(403, pl.STREAM_PAGE.encode("utf-8"), "text/html; charset=utf-8", PLUGIN_HEADERS)
+            if m.group(1) == ask.MOUNT["mount"]:
+                return self._ask_get(m.group(2) or "", query)
+            got = self.app.plugins.file(m.group(1), m.group(2) or "", query)
+            if got is not None:
+                return self._plugin_file(*got, inline=(query.get("inline", [""])[0] == "1"))
+            status, body = self.app.plugins.page(m.group(1), m.group(2) or "", query)
+            return self._plugin_reply(status, body)
         return self._error(404, "not found", "NotFound")
 
-    def _body(self) -> dict:
+    def _form_token(self, cookie: str) -> str:
+        """The hidden-field token of a plugin or Ask form: bound to the session's cookie token and keyed with a secret of
+        this server run that is never served, so nothing can work it out. Handed out only by /api/form-token (session
+        header); pages carry an empty field that FORM_JS fills. Never stored."""
+        return hmac.new(self.app.form_secret, b"plugin-form:" + cookie.encode(), "sha256").hexdigest()
+
+    # ---- the Ask page (ftask/ask.py) ---------------------------
+
+    ASK_ROUTE = re.compile(r"/([A-Za-z0-9]{1,32})(?:/(send|move|read|live))?")
+
+    def _ask_get(self, sub, query):
+        """/x/ask, /x/ask/<task id>, and /live of each (JSON for the page's own refresh)."""
+        s, token = self.app.store, ""          # pages never carry the form token: FORM_JS fills it
+        sub = sub.rstrip("/")
+        if sub == "/live":
+            return self._json(200, ask.live(s, "", token))
+        if sub.endswith(("/send", "/move")):      # a reload of a page that came back from a refused form
+            return self._send(303, b"", "text/html; charset=utf-8", {**PLUGIN_HEADERS, "Location": "/x/ask" + sub.rsplit("/", 1)[0]})
+        m = self.ASK_ROUTE.fullmatch(sub)
+        if sub and (not m or m.group(2) not in (None, "live")):
+            return self._ask_page(404, pl.error_page("Not found", "No such page on this board."))
+        try:
+            if m and m.group(2):
+                return self._json(200, ask.live(s, m.group(1), token))
+            nonce = secrets.token_urlsafe(16)
+            return self._ask_page(200, ask.thread(s, m.group(1), token, nonce, sent=query.get("sent", [""])[0][:32]) if m
+                                  else ask.home(s, token, nonce), nonce)
+        except (st.NotFound, st.Ambiguous):
+            return self._ask_page(404, pl.error_page("Not found", "That ask is not on the board any more."))
+
+    def _ask_page(self, status, body, nonce=""):
+        mounts = [ask.MOUNT, *self.app.plugins.items.values()]
+        body = frame_mod.frame(body, "ask", mounts, self.path or "", {"ask": self.app.store.asks_unread(ask.key_prefix())})
+        body, csp = _with_form_js(body, nonce or secrets.token_urlsafe(16), own_script=bool(nonce))
+        return self._send(status, body.encode("utf-8"), "text/html; charset=utf-8", {**PLUGIN_HEADERS, "Content-Security-Policy": csp})
+
+    def _ask_post(self, sub, form, files):
+        """Send an ask, send another message on one, move one to another product, or note that they have read the replies. Every gate of a
+        plugin form has passed. A refusal shows the page again with their words still in the box."""
+        s, one = self.app.store, lambda k: (form.get(k) or [""])[0]
+        m = self.ASK_ROUTE.fullmatch(sub)
+        ref, action = ("", "new") if sub == "/send" else m.groups() if m else ("", None)
+        go = lambda where: self._send(303, b"", "text/html; charset=utf-8", {**PLUGIN_HEADERS, "Location": where})  # noqa: E731
+        nonce = secrets.token_urlsafe(16)
+        try:
+            if action == "new":
+                t = ask.create(s, one("text"), one("line"), files or (), one("nonce"))
+                return go(f"/x/ask/{t['id']}?sent=new")
+            if action in ("send", "move", "read"):
+                ask.get(s, ref)        # an ask, not any other task
+                if action == "read":
+                    s.mark_read(ref, actor=ACTOR, upto=int(one("upto")) if re.fullmatch(r"[0-9]{1,15}", one("upto")) else None)
+                    return self._json(200, {"ok": True})
+                if action == "move":
+                    ask.move(s, ref, one("line"))
+                    return go(f"/x/ask/{ref}")
+                ask.follow_up(s, ref, one("text"), files or ())
+                return go(f"/x/ask/{ref}?sent={ref}")
+        except (st.NotFound, st.Ambiguous):
+            return self._ask_page(404, pl.error_page("Not found", "That ask is not on the board any more."))
+        except st.FtaskError as e:
+            msg = str(e) + (" Add your files again before you send it." if files else "")
+            token = ""
+            page = (ask.home(s, token, nonce, one("text"), one("line"), msg, one("nonce")) if action == "new"
+                    else ask.thread(s, ref, token, nonce, one("text"), msg))
+            return self._ask_page(400, page, nonce)
+        return self._ask_page(404, pl.error_page("Not found", "No such page on this board."))
+
+    def _plugin_reply(self, status, body):
+        """Send a plugin's answer: swap the form-token placeholder for this session's token, or follow a 303 to a
+        page of the same plugin."""
+        if 300 <= status < 400:
+            target = str(body)
+            # a page of the same site only; it may name a place in that page (#preview), which never leaves the browser
+            if not re.fullmatch(r"/x/[a-z][a-z0-9-]{0,30}(/[A-Za-z0-9/_.?=&%-]*)?(#[A-Za-z][A-Za-z0-9_-]{0,40})?", target):
+                return self._send(502, pl.error_page("Plugin", "The plugin sent the browser somewhere it may not go.").encode("utf-8"),
+                                  "text/html; charset=utf-8", PLUGIN_HEADERS)
+            return self._send(status, b"", "text/html; charset=utf-8", {**PLUGIN_HEADERS, "Location": target})
+        body = str(body).replace(pl.FORM_TOKEN_PLACEHOLDER, "")      # FORM_JS fills it for the signed-in tab
+        m = re.match(r"/x/([a-z][a-z0-9-]{0,30})", self.path or "")
+        # the board's own shell around the plugin's page: same theme, same navigation
+        body = frame_mod.frame(body, m.group(1) if m else "", [ask.MOUNT, *self.app.plugins.items.values()], self.path or "",
+                               {"ask": self.app.store.asks_unread(ask.key_prefix())})
+        body, csp = _with_form_js(body, secrets.token_urlsafe(16))
+        return self._send(status, body.encode("utf-8"), "text/html; charset=utf-8", {**PLUGIN_HEADERS, "Content-Security-Policy": csp})
+
+    def _plugin_file(self, status, ctype, data, name, inline=False):
+        """A file from a plugin (board_file): only to the signed-in session (the read gate came first), never in streaming mode,
+        nosniff and no-store. Pictures download unless shown inside one of the plugin's own pages; a built HTML page is served
+        with a CSP that allows no script."""
+        if status == 502 and ctype == "text/html" and not name:        # the plugin failed: a plain error page
+            return self._send(status, data if isinstance(data, bytes) else str(data).encode("utf-8"), "text/html; charset=utf-8", PLUGIN_HEADERS)
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", name)[:80] or "file"
+        if ctype == "text/html":
+            return self._send(status, data, "text/html; charset=utf-8", {"Content-Security-Policy": pl.FILE_HTML_CSP, "Referrer-Policy": "same-origin",
+                                                                          "X-Robots-Tag": "noindex, nofollow"})
+        inline = inline or ctype in ("text/css", "font/woff2")
+        disp = ("inline" if inline else "attachment") + '; filename="%s"' % safe
+        return self._send(status, data, ctype, {"Content-Disposition": disp, "Content-Security-Policy": "default-src 'none'; sandbox",
+                                                "X-Robots-Tag": "noindex, nofollow"})
+
+    def _plugin_post(self, mount, sub):
+        """A plugin form POST. Same Host and Origin gates as every POST, but the browser form cannot carry the board's
+        JSON headers, so the gates here are: the signed-in session COOKIE (SameSite=Strict), a same-origin Origin or
+        Referer that is positively present, and a per-session token in the form. Body is size-limited and parsed by us."""
+        def refuse(status, msg):
+            self._drain()
+            self.close_connection = True
+            return self._send(status, pl.error_page("Not done", msg).encode("utf-8"), "text/html; charset=utf-8", PLUGIN_HEADERS)
+
+        if self.stream:
+            return refuse(403, "This page is hidden while streaming mode is on.")
+        if not self._origin_strict():
+            return refuse(403, "This request did not come from a page of this board, so it was refused.")
+        cookie = self._cookie_token()
+        if not cookie or not self.app.sessions.valid_cookie(cookie):
+            return refuse(401, "Sign in on the board first, then try again.")
+        ctype_full = self.headers.get("Content-Type") or ""
+        ctype = ctype_full.split(";")[0].strip().lower()
+        files = refused = None
+        is_ask = mount == ask.MOUNT["mount"]
+        lim = mp.Limits(ask.MAX_FILES, ask.MAX_FILE_BYTES, ask.MAX_TOTAL_BYTES, pictures_only=False, keep_name=True) if is_ask else mp.Limits()
+        if not is_ask:
+            lim.file_bytes, lim.total_bytes = self.app.plugins.file_limits(mount)
+        if ctype == "multipart/form-data" and (sub.endswith("/send") if is_ask else self.app.plugins.takes_files(mount, sub)):
+            boundary = mp.boundary_of(ctype_full)
+            if not boundary:
+                return refuse(400, "The form could not be read.")
+            try:
+                n = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                return refuse(411, "Content-Length is required.")
+            if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+                return refuse(411, "Content-Length is required.")
+            # a plugin that asks for it (FILE_REFUSALS) is told about a refused picture and still gets the text they typed
+            refused = [] if not is_ask and self.app.plugins.wants_refusals(mount) else None
+            if n < 0 or n > (mp.lenient_body(lim) if refused is not None else lim.body):
+                return refuse(413, "That is too large for one form (at most %d %ss, %d MB in all)." % (lim.files, lim.noun, lim.total_bytes // (1024 * 1024)))
+            expect = self._form_token(cookie).encode()
+            reader = _CountedReader(self)
+            try:
+                form, files, left = mp.parse(reader.read, n, boundary, lambda v: hmac.compare_digest(v.encode(), expect), lim, refused)
+            except mp.UploadRefused as e:
+                return refuse(e.status, e.message)
+            self._unread = left
+            self._drain()
+        else:
+            if ctype != "application/x-www-form-urlencoded":
+                return refuse(415, "Content-Type must be application/x-www-form-urlencoded.")
+            try:
+                n = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                return refuse(411, "Content-Length is required.")
+            if n < 0 or n > pl.MAX_FORM_BYTES:
+                return refuse(413, "That is too large for one form (the limit is %d KB)." % (pl.MAX_FORM_BYTES // 1024))
+            raw = self.rfile.read(n)
+            self._unread = 0
+            try:
+                form = parse_qs(raw.decode("utf-8"), keep_blank_values=True, max_num_fields=200)
+            except (ValueError, UnicodeDecodeError):
+                return refuse(400, "The form could not be read.")
+            sent = (form.pop("_ftoken", [""])[0] or "").encode()
+            if not hmac.compare_digest(sent, self._form_token(cookie).encode()):
+                return refuse(403, FORM_REFUSED)
+        if not self.app.sessions.valid_cookie(cookie):      # it ended while the form was on its way
+            return refuse(401, "Sign in on the board first, then try again.")
+        reset = st.VIA.set("ui-session")
+        try:
+            if is_ask:
+                return self._ask_post(sub, form, files)
+            status, body = self.app.plugins.post(mount, sub, form, files, refused)
+        finally:
+            st.VIA.reset(reset)
+        return self._plugin_reply(status, body)
+
+    def _session_token(self) -> str:
+        return (self.headers.get(SESSION_HEADER) or "").strip()
+
+    def _cookie_token(self) -> str:
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == SESSION_COOKIE:
+                return v.strip()
+        return ""
+
+    def _set_session_cookie(self, token: str) -> None:
+        """The session's COOKIE token (not the session token) as an HttpOnly, SameSite=Strict cookie, so links (downloads,
+        /x/ pages) are signed in for reading. Changes need the session header (or a form token, which only the header
+        gets). Secure when reached by name (Tailscale serves it over HTTPS)."""
+        host = (self.headers.get("Host") or "").split(":")[0].lower()
+        secure = "" if host in ("127.0.0.1", "localhost", "::1", "[::1]") else "; Secure"
+        self._cookie_out = (f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict{secure}" if token else
+                            f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
+
+    def _read_ok(self) -> bool:
+        """May this request read the board? A valid session in the header (the page) or the cookie (links). A valid
+        header session that the cookie does not carry yet is copied into the cookie, so a page signed in before this
+        change starts working for links on its next load without a new sign-in."""
+        head = self._session_token()
+        if head and self.app.sessions.valid(head):
+            cookie = self.app.sessions.cookie_for(head)
+            if cookie and self._cookie_token() != cookie:
+                self._set_session_cookie(cookie)
+            return True
+        cookie = self._cookie_token()
+        return bool(cookie) and self.app.sessions.valid_cookie(cookie)
+
+    def _login(self):
+        data = self._body()
+        passphrase = data.get("passphrase")
+        if not isinstance(passphrase, str) or not passphrase:
+            raise st.ValidationError("passphrase is required")
+        if not auth.configured():
+            return self._error(503, "no human passphrase is set: run `ftask passphrase` in your own terminal", "no-passphrase")
+        addr = str(self.client_address[0]) if self.client_address else ""
+        if not self.app.sessions.begin_attempt(addr):
+            return self._error(429, "too many passphrase attempts from here; try again later (each lock is longer, up to an hour)", "locked")
+        under = auth.generation()               # before the check: a passphrase changed meanwhile ends this session at once
+        if not auth.verify(passphrase):
+            return self._error(401, "wrong passphrase", "login")
+        token = self.app.sessions.create(addr, under)
+        self._set_session_cookie(self.app.sessions.cookie_for(token))
+        self._json(200, {"signed_in": True, "session": token}, mask=False)
+
+    def _logout(self):
+        self._body()
+        self.app.sessions.revoke(self._session_token())   # ends its cookie too; the cookie alone only clears itself
+                                                            # (another local server holding it must not sign the human out)
+        self._set_session_cookie("")
+        self._json(200, {"signed_in": False}, mask=False)
+
+    def _body(self, limit=MAX_BODY) -> dict:
         try:
             n = int(self.headers.get("Content-Length", ""))
         except ValueError:
-            raise st.ValidationError("Content-Length required")
-        if n > MAX_BODY:
+            raise st.ValidationError("Content-Length required") from None
+        if n < 0 or n > limit:
             raise st.ValidationError("request body too large")
         raw = self.rfile.read(n)
         self._unread = 0
+        if self._signed and not self.app.sessions.known(self._session_token()):
+            raise _SessionEnded()               # it ended while the body was on its way (a new passphrase, a sign-out)
         try:
             data = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
@@ -268,22 +768,93 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/files/(\d+)/remove", path)
         if m:
             self._body()
-            f = self.app.store.remove_file(int(m.group(1)), actor=ACTOR, only_direction=HUMAN)
+            f = self.app.store.remove_file(int(m.group(1)), actor=ACTOR, only_direction="founder")
             return self._json(200, {"removed": f, "version": self.app.store.version()})
-        m = re.fullmatch(r"/api/tasks/([^/]+)/(step|note|status)", path)
+        m = re.fullmatch(r"/api/tasks/([^/]+)/(step|answer|approve|note|status|copy|message|read)", path)
         if not m:
             self._body()  # drain
             return self._error(404, "not found", "NotFound")
         ref, action = m.groups()
-        data = self._body()
+        data = self._body(MAX_DECISION_BODY if action in ("answer", "approve") else MAX_BODY)
         s = self.app.store
+        if action == "copy":
+            return self._copy(ref, data)
         if action == "step":
-            r = s.set_step(ref, data.get("index"), data.get("done"), actor=ACTOR)
+            r = s.set_step(ref, data.get("index"), data.get("done"), actor=ACTOR, seen=data.get("seen"))
+        elif action == "answer":
+            if data.get("seen") is None:        # the question as the page showed it (on air: its rev)
+                raise st.ValidationError("this page is from before an update: reload the board, read the question again, then answer")
+            other = data.get("other") or ""
+            if not isinstance(other, str):
+                raise st.ValidationError("other must be a string")
+            chosen = data.get("chosen")
+            idx = data.get("index")
+            if "chosen_idx" in data or data.get("keep_other"):
+                # streaming mode: the page only ever sees masked choice text, so it answers by position and can ask
+                # to keep the human's own answer exactly as stored
+                t = s.get(ref)
+                steps = t["steps"]
+                if isinstance(idx, bool) or not isinstance(idx, int):
+                    raise st.ValidationError("step index out of range")
+                st.shown_step(steps, idx, data["seen"], "choices")     # before positions are read as choices of another step
+                options = steps[idx].get("choices") or []
+                if "chosen_idx" in data:
+                    pos = data["chosen_idx"]
+                    if not isinstance(pos, list) or not all(isinstance(x, int) and not isinstance(x, bool)
+                                                           and 0 <= x < len(options) for x in pos):
+                        raise st.ValidationError("chosen_idx must be a list of choice positions")
+                    chosen = [options[x] for x in pos]
+                if data.get("keep_other"):
+                    other = " ".join(x for x in t["answers"].get(idx, []) if x not in options)
+            r = s.set_answer(ref, idx, chosen, other, actor=ACTOR, seen=data["seen"])
+        elif action == "approve":
+            # the human's decision on an exact text: as_written | changed (with their text) | refused | clear (undo). Never on air:
+            # the page only holds a masked copy of the text then, so they could not be seen to approve what they read.
+            if self.stream:
+                return self._error(403, "hidden on stream: switch streaming mode off to read and approve a text", "streaming")
+            text = data.get("text")
+            if text is not None and not isinstance(text, str):
+                raise st.ValidationError("text must be a string")
+            seen = data.get("seen")
+            if seen is None and data.get("decision") != "clear":
+                raise st.ValidationError("this page is from before an update: reload the board, read the text again, then decide")
+            r = s.set_approval(ref, data.get("index"), data.get("decision"), text, actor=ACTOR, seen=seen)
+        elif action == "message":
+            text = data.get("text")
+            if not isinstance(text, str):
+                raise st.ValidationError("text must be a string")
+            r = s.add_message(ref, text, actor=ACTOR)
+            heard = s.listeners(ref, "message")  # a message is always pushed, whatever notify-on says
+            r["notified"] = heard["any"]
+            r["listeners"] = heard
+        elif action == "read":
+            # {"opened": true}: they opened the task's page (one event per task per minute, for the time measure);
+            # otherwise: they have seen the agent's replies
+            r = s.record_open(ref, actor=ACTOR) if data.get("opened") is True else s.mark_read(ref, actor=ACTOR)
         elif action == "note":
             note = data.get("note")
             if not isinstance(note, str):
                 raise st.ValidationError("note must be a string")
-            r = s.set_note(ref, note, actor=ACTOR)
+            once = data.get("once")
+            if once is not None and not (isinstance(once, str) and re.fullmatch(r"[0-9a-f]{32}", once)):
+                raise st.ValidationError("once must be 32 hexadecimal characters")
+            with self.app.note_lock:
+                if data.get("append") and once in self.app.notes_added:      # sent again because the answer to it was lost
+                    r = {"task": s.get(ref), "changed": False}
+                elif data.get("append"):
+                    # streaming mode: the saved note is shown masked, so new text is added to it, never replaces it
+                    old = s.get(ref)["note"] or ""
+                    r = s.set_note(ref, (old + "\n" + note.strip()) if old and note.strip() else (old or note), actor=ACTOR, added=note)
+                    if once:
+                        self.app.notes_added.append(once)
+                else:
+                    base = data.get("base")
+                    if base is not None and not isinstance(base, str):
+                        raise st.ValidationError("base must be a string")
+                    sent = data.get("sent") or []
+                    if not (isinstance(sent, list) and all(isinstance(x, str) for x in sent)):
+                        raise st.ValidationError("sent must be a list of strings")
+                    r = s.set_note(ref, note, actor=ACTOR, base=base, sent=sent)
         else:
             status = data.get("status")
             heard = s.listeners(ref, "done" if status == "done" else status) if status in ("done", "cancelled") else None
@@ -294,6 +865,28 @@ class Handler(BaseHTTPRequestHandler):
                 r["listeners"] = heard
         r["version"] = s.version()
         self._json(200, r)
+
+    def _copy(self, ref, data):
+        """The Copy buttons in streaming mode: returns the real text so the page can put it on the clipboard
+        without ever displaying it. Not masked on purpose; same CSRF / Origin / Host checks as every POST."""
+        s = self.app.store
+        what = data.get("what")
+        t = s.get(ref)
+        if what in ("value", "link"):
+            i = data.get("index")
+            if isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < len(t["steps"]):
+                raise st.ValidationError("step index out of range")
+            text = t["steps"][i].get(what)
+            if not text:
+                raise st.NotFound(f"step {i + 1} has no {what}")
+            return self._json(200, {"text": text}, mask=False)
+        if what == "path":
+            fid = data.get("file")
+            f = next((f for f in t["files"] if f["id"] == fid), None)
+            if f is None:
+                raise st.NotFound("no such file on this task")
+            return self._json(200, {"text": f["path"]}, mask=False)
+        raise st.ValidationError("what must be value, link or path")
 
     def _upload(self, ref, query):
         s = self.app.store
@@ -315,18 +908,41 @@ class Handler(BaseHTTPRequestHandler):
             step = None
         label = query.get("label", [""])[0]
         r = s.ingest(ref, _CountedReader(self), name=name, size=n, step_index=step, label=label,
-                     client_mime=query.get("type", [None])[0], by=ACTOR, direction=HUMAN,
+                     client_mime=query.get("type", [None])[0], by=ACTOR, direction="founder",
                      max_size=self.app.max_upload)
         self._unread = 0
         self._json(200, {"file": r["file"], "version": s.version()})
 
-    def _download(self, fid):
+    def _download(self, fid, inline=False):
         d, f, size = self.app.store.open_file(fid)
         with f:
-            self.send_response(200)
+            # inline playback/preview only for media types that cannot run script (no SVG, no HTML)
+            inline = inline and fs.inline_ok(d["mime"])
+            start, end = 0, size - 1
+            rng = self.headers.get("Range") if inline else None
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", (rng or "").strip())
+            if m and size and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    start = int(m.group(1)); end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+                else:
+                    start = max(0, size - int(m.group(2)))
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", "bytes */%d" % size)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+                f.seek(start)
+            else:
+                self.send_response(200)
+            size = end - start + 1
             self.send_header("Content-Type", d["mime"])
             self.send_header("Content-Length", str(size))
-            self.send_header("Content-Disposition", fs.content_disposition(d["name"]))
+            self.send_header("Content-Disposition", fs.content_disposition(d["name"], inline=inline))
+            if inline:
+                self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
@@ -351,6 +967,62 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 64
 
+    def __init__(self, *args, **kw):
+        self.live = {}                          # open connection -> {"since", "until": deadline or None, "waiting": between requests, "known": signed in}
+        self._live_lock = threading.Lock()
+        self._closing = threading.Event()
+        self._reaper = None
+        super().__init__(*args, **kw)
+
+    def process_request(self, request, client_address):
+        """At most MAX_CONNECTIONS threads. When full, one gives way to the new one: strangers before signed-in browsers, idle before
+        busy, oldest first. A signed-in browser in the middle of something never does; with nothing else, the new one is refused."""
+        with self._live_lock:
+            full = len(self.live) >= MAX_CONNECTIONS
+            if full:
+                can_go = [(c["known"], not c["waiting"], c["since"], r) for r, c in self.live.items() if c["waiting"] or not c["known"]]
+                if can_go:
+                    self._cut(min(can_go, key=lambda x: x[:3])[3])
+                    full = False
+            if not full:
+                now = time.monotonic()
+                self.live[request] = {"since": now, "until": now + REQUEST_WAIT, "waiting": False, "known": False}
+            if self._reaper is None:
+                self._reaper = threading.Thread(target=self._reap, daemon=True)
+                self._reaper.start()
+        if full:
+            try:
+                request.settimeout(1)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            return self.shutdown_request(request)
+        super().process_request(request, client_address)
+
+    def _cut(self, request):
+        """End a connection from outside its thread (call with _live_lock held): the thread's read returns and it cleans up."""
+        self.live.pop(request, None)
+        try:
+            request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _reap(self):
+        while not self._closing.wait(min(5.0, REQUEST_WAIT / 4)):
+            now = time.monotonic()
+            with self._live_lock:
+                for r in [r for r, c in self.live.items() if c["until"] is not None and c["until"] < now]:
+                    self._cut(r)
+
+    def shutdown_request(self, request):
+        with self._live_lock:
+            self.live.pop(request, None)
+        super().shutdown_request(request)
+
+    def server_close(self):
+        self._closing.set()
+        super().server_close()
+
 
 def make_server(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload=None) -> Server:
     if ":" in host:
@@ -360,18 +1032,21 @@ def make_server(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload
     return srv
 
 
-def serve(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload=None, on_ready=None) -> int:
+def serve(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload=None) -> int:
     try:
         srv = make_server(db_path, host, port, allow_hosts, max_upload)
     except OSError as e:
         print(f"ftask: cannot listen on {host}:{port}: {e}", file=sys.stderr)
+        if e.errno == errno.EADDRINUSE:
+            print(f"ftask: is a board already running there? Open http://localhost:{port}, or choose another port: ftask serve --port {port + 1 if port < 65535 else port - 1}", file=sys.stderr)
         return 1
     if host not in ("127.0.0.1", "localhost", "::1"):
-        print(f"ftask: WARNING listening on {host}; there is no login, anyone who can reach it can edit tasks",
+        print(f"ftask: WARNING listening on {host}; anyone who can reach it can read and (with the passphrase) edit tasks",
               file=sys.stderr)
+    if not auth.configured():
+        print("ftask: no human passphrase is set, so the board cannot record your answers yet: run `ftask passphrase` "
+              "in your own terminal", file=sys.stderr)
     print(f"ftask listening on http://{host}:{srv.server_address[1]}  db={db_path}", flush=True)
-    if on_ready:
-        on_ready(f"http://{host if ':' not in host else '[' + host + ']'}:{srv.server_address[1]}")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

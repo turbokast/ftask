@@ -6,25 +6,25 @@ from helpers import TempDbCase
 
 class CliTests(TempDbCase):
     def test_add_with_steps_in_order(self):
-        p = self.ftask("add", "--project", "Website", "--title", "Resubmit", "--minutes", "10", "--priority", "5",
-                       "--key", "acme/website/resubmit", "--by", "website/claude", "--why", "Rejected.",
+        p = self.ftask("add", "--project", "Listings", "--title", "Resubmit", "--minutes", "10", "--priority", "5",
+                       "--key", "acme/listings/resubmit", "--by", "listings/claude", "--why", "Rejected.",
                        "--step", "Open console", "--link", "https://example.com/console",
                        "--step", "Paste text", "--value", "line one\nline two",
                        "--step", "Bare step", check=0)
         self.assertTrue(p.stdout.startswith("created "))
-        t = json.loads(self.ftask("show", "acme/website/resubmit", "--json", check=0).stdout)
+        t = json.loads(self.ftask("show", "acme/listings/resubmit", "--json", check=0).stdout)
         self.assertEqual(t["steps"], [
             {"text": "Open console", "link": "https://example.com/console"},
             {"text": "Paste text", "value": "line one\nline two"},
             {"text": "Bare step"},
         ])
-        self.assertEqual((t["created_by"], t["priority"], t["minutes"]), ("website/claude", 5, 10))
-        self.assertEqual(t["events"][0]["actor"], "website/claude")
+        self.assertEqual((t["created_by"], t["priority"], t["minutes"]), ("listings/claude", 5, 10))
+        self.assertEqual(t["events"][0]["actor"], "listings/claude")
 
     def test_add_json_file_stdin_and_array(self):
-        doc = {"project": "Docs", "title": "J", "key": "docs/j", "steps": [{"text": "s", "value": "  keep  spaces  "}]}
+        doc = {"project": "Books", "title": "J", "key": "books/j", "steps": [{"text": "s", "value": "  keep  spaces  "}]}
         self.ftask("add", "--json", "-", input=json.dumps(doc), check=0)
-        t = json.loads(self.ftask("show", "docs/j", "--json", check=0).stdout)
+        t = json.loads(self.ftask("show", "books/j", "--json", check=0).stdout)
         self.assertEqual(t["steps"][0]["value"], "  keep  spaces  ")
         arr = [{"project": "P", "title": "a"}, {"project": "P", "title": "b", "key": "kb"}]
         out = self.ftask("add", "--json", "-", input=json.dumps(arr), check=0).stdout
@@ -50,11 +50,11 @@ class CliTests(TempDbCase):
         self.assertEqual((t["status"], t["waiting_on"]), ("waiting", "Apple review"))
         self.assertEqual(len(json.loads(self.ftask("list", "--status", "waiting", "--json").stdout)), 1)
         self.ftask("open", "k", check=0)
-        self.ftask("note", "k", "needs", "a", "new", "link", "--by", "founder", check=0)
+        self.ftask("note", "k", "needs", "a", "new", "link", "--by", "me/claude", check=0)
         self.assertEqual(json.loads(self.ftask("show", "k", "--json").stdout)["note"], "needs a new link")
         n = json.loads(self.ftask("notes", "--json", check=0).stdout)
         self.assertEqual(n[0]["note"], "needs a new link")
-        self.ftask("done", "k", "--by", "founder", check=0)
+        self.ftask("done", "k", "--by", "me/claude", check=0)
         self.assertIn("already done", self.ftask("done", "k", check=0).stdout)
         self.assertEqual(self.ftask("list", check=0).stdout.strip(), "(no tasks)")
         ev = json.loads(self.ftask("events", "--since", "1h", "--json", check=0).stdout)
@@ -75,6 +75,33 @@ class CliTests(TempDbCase):
         self.assertEqual(self.ftask("list", "--status", "bogus").returncode, 2)
         self.assertEqual(self.ftask("notes", "--since", "whenever").returncode, 2)
         self.assertEqual(self.ftask().returncode, 2)
+
+    def test_odd_input_is_a_plain_error(self):
+        self.ftask("add", "--project", "Agents", "--title", "T", "--key", "p/agents/k", check=0)
+        big = "9" * 20
+        for args in (("unhandled", "--older-than", "99999999d"), ("agent", "claim", "p/agents/k", "--minutes", big),
+                     ("agent", "claim", "p/agents/k", "--minutes", "-5"), ("events", "--after", big), ("events", "--limit", big),
+                     ("run", "list", "--limit", big), ("show", b"\xff"), ("list", "--project", b"\xff"),
+                     ("wait", "--key-prefix", "a/", "--timeout", "nan"),
+                     ("add", "--project", "P", "--title", "T", "--step", "s", "--value", "v", "--approve", "--not-before",
+                      "9999-12-31T23:00:00-05:00")):
+            p = self.ftask(*args)
+            self.assertIn(p.returncode, (2, 3), args)
+            self.assertNotIn("Traceback", p.stderr, args)
+        for doc in ("[" * 100000, '{"project":"P","title":"T","minutes":1e999}'):
+            p = self.ftask("add", "--json", "-", input=doc)
+            self.assertEqual((p.returncode, "Traceback" in p.stderr), (2, False), doc[:20])
+
+    def test_an_agent_cannot_remove_the_humans_file_and_can_drop_a_noted_task(self):
+        import io
+        from ftask import store as st
+        s = st.Store(self.db)
+        self.ftask("add", "--project", "Agents", "--title", "T", "--key", "p/agents/k", check=0)
+        f = s.ingest("p/agents/k", io.BytesIO(b"hello"), name="a.txt", size=5, direction="founder", by="founder")["file"]
+        self.assertEqual(self.ftask("detach", "p/agents/k", str(f["id"])).returncode, 2)
+        s.set_note("p/agents/k", "my words", actor="founder")
+        self.ftask("agent", "drop", "p/agents/k", "--reason", "superseded", check=0)
+        self.assertEqual((s.get("p/agents/k")["note"], s.get("p/agents/k")["status"]), ("my words", "cancelled"))
 
     def test_help_has_examples(self):
         for sub in ("", "add", "list", "notes"):

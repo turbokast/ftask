@@ -28,7 +28,7 @@ class NoticeUiTests(ChromeCase):
         self.tab = self.new_tab("about:blank")
         self.tab.call("Page.enable")
         self.tab.call("Page.addScriptToEvaluateOnNewDocument",
-                      source=f"sessionStorage.setItem('ftask_session', {json.dumps(self.srv.app.sessions.create())});")
+                      source=f"localStorage.setItem('ftask_session', {json.dumps(self.srv.app.sessions.create())});")
         self.tab.call("Page.navigate", url=f"http://localhost:{self.bport}/{hash_}")
         self.until(self.tab, "document.readyState==='complete' && document.querySelectorAll('#detail-body article.card').length >= 1")
 

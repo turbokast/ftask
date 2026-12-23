@@ -56,7 +56,7 @@ class BudgetUiCase(ChromeCase):
         self.tab.call("Page.enable")
         # reading the board needs the human's sign-in: this tab starts signed in
         self.tab.call("Page.addScriptToEvaluateOnNewDocument",
-                      source=f"sessionStorage.setItem('ftask_session', {json.dumps(self.srv.app.sessions.create())});")
+                      source=f"localStorage.setItem('ftask_session', {json.dumps(self.srv.app.sessions.create())});")
         if stored_order:
             self.tab.call("Page.addScriptToEvaluateOnNewDocument", source=f"localStorage.setItem('ftask_order', {json.dumps(stored_order)});")
         self.tab.call("Page.navigate", url=f"http://localhost:{self.bport}/{query}")

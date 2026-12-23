@@ -22,6 +22,7 @@ ftask open|cancel ID|KEY           ftask wait ID|KEY --on TEXT      ftask note I
 
 # the human's answers, approvals and messages
 ftask reply ID|KEY TEXT            # answer the human's message; shows in the task's thread
+ftask take ID|KEY [--step TEXT]    # say you are working on it, and on what; refused while another agent is
 ftask handled ID|KEY TEXT          # confirm you acted on a close or a message, and say what you did
 ftask unhandled [--since ..] [--older-than ..] [--json]   # closes and messages nobody has confirmed
 ftask approved ID|KEY [N] [--text-only] [--json]           # the approved text (exit 1 if refused or undecided)
@@ -90,13 +91,14 @@ board. It speaks MCP 2026-07-28 and the earlier versions that start with `initia
 | `ftask_wait` | wait for the human on one task or a key prefix | `ftask wait` |
 | `ftask_show`, `ftask_list` | read tasks | `ftask show`, `ftask list` |
 | `ftask_news` | what changed lately, and what nobody has confirmed | `ftask notes`, `ftask unhandled` |
+| `ftask_take` | say you are working on something, and on what | `ftask take` |
 | `ftask_reply`, `ftask_handled` | write in the thread; confirm you acted | the same |
 | `ftask_approved`, `ftask_used` | the approved text; record that it was used | the same |
 | `ftask_attach` | give the human a file | `ftask attach` |
 | `ftask_close` | `finished` (you did it yourself) or `withdrawn`, with a message in the thread | `ftask done`, `ftask cancel` |
 
-* **Waiting.** `ftask_wait` returns after 50 seconds unless told otherwise (`timeout_seconds`, up to an hour), because many
-  clients give up on a tool call after a minute. It then says `timed_out` and gives a cursor to pass as `since` next time, so
+* **Waiting.** `ftask_wait` returns after 25 seconds unless told otherwise (`timeout_seconds`, up to an hour), because some
+  clients give up on a tool call after 30 seconds and many after a minute. It then says `timed_out` and gives a cursor to pass as `since` next time, so
   nothing is missed. It sends progress messages to clients that ask for them. A wait does not hold up other calls.
 * **Differences from the CLI.** `key` is required. `ftask_approved` refuses a text already marked used. `notify_cmd` (a shell
   command), agent-queue fields and agent builds are left to the CLI.
@@ -222,13 +224,15 @@ phone width. The view and project filter live in the URL hash (`#view=waiting&pr
 
 Security: it binds `127.0.0.1` by default. Tasks are shown only to a signed-in session, and every POST except `/api/login`
 needs one (header `X-Ftask-Session`), started with the passphrase set by `ftask passphrase` (scrypt hash in a `0600` file;
-sessions live in server memory and expire after 8 hours without use). The HttpOnly, SameSite=Strict `ftask_session` cookie
+a sign-in ends after 24 hours without use, holds for every tab of that browser, and survives a restart: the board keeps SHA-256
+hashes of its sessions in `tasks.db.sessions-PORT.json` beside the database, `0600` (with the address before the port when `--host` is not this machine only). **Sign out** in the menu ends it in every tab of
+that browser, a new passphrase ends it everywhere). The HttpOnly, SameSite=Strict `ftask_session` cookie
 carries a DIFFERENT token that only opens links (`/api/files/N/...`, `/x/` pages, `/api/tasks/ID/go/N`): browsers send
 `localhost` cookies to every port, so another local server could receive it. With it alone nothing can be changed and the task
 list, tasks, events, budget and config answer 401; files and `/x/` pages can be read until you sign out or the session ends. Form posts on `/x/` pages (the Ask page,
 plugins) need the cookie plus a form token, an HMAC with a server secret that is never served; pages carry an empty
 `_ftoken` field and the board's one small script fills it from `GET /api/form-token`, which answers only to the session
-header. A tab without the session (opened on its own) can read the page but shows "not signed in" when you send. Passphrase
+header. A browser that has the cookie but no session can read the page but shows "not signed in" when you send. Passphrase
 attempts are limited per client address: after 5 wrong ones in 5 minutes that address is locked, twice as long each time
 it comes back (up to an hour; an address quiet for an hour after its lock starts over), and 100 failures from all addresses
 together pause sign-in for everyone. Programs on the same machine, and everything behind a local proxy such as
@@ -244,7 +248,8 @@ those without the session header give way first), and a client that is not signe
 JSON API (used by the UI): `GET /api/version`, `GET /api/session`, `GET /api/csrf`, `GET /api/form-token` (session header only), `GET /api/tasks`, `GET /api/tasks/ID`,
 `GET /api/tasks/ID/go/N` (opens step N's link), `GET /api/events`, `GET /api/config`, `GET /api/budget`,
 `GET /api/files/N/download`, `GET /api/files/N/view`, `POST /api/login`, `POST /api/logout`,
-`POST /api/tasks/ID/{step,answer,approve,note,status,copy,message,read}`, `POST /api/tasks/ID/upload?name=..&step=..` (raw body),
+`POST /api/tasks/ID/{step,answer,approve,note,status,copy,message,read}`, `GET /api/tasks/ID/activity` (who is on it),
+`POST /api/tasks/ID/upload?name=..&step=..` (raw body),
 `POST /api/files/N/remove`; `answer` and `approve` (except `clear`) need `"seen"`: the step's `text`, `value`, `link`, `to`, `subject`, `not_before`
 and `choices` as the page showed them, or `{"rev": ...}` from the masked step in streaming mode. A step that has changed since
 answers 409 `StepChanged` and nothing is recorded; the Ask page lives under `/x/ask`. Agents create tasks through the CLI; over HTTP only an ask typed on the Ask page (`/x/ask`) creates one.
@@ -302,6 +307,20 @@ address it opens contains the task's id.
 
 Measured time (`ftask stats`, `ftask budget`): the human's own events on the board are sorted by time and the gaps between
 them added up, each gap counted as at most five minutes. It is an estimate of attention, not a stopwatch.
+
+## Who does an ask
+
+* **The choice** (agent, model, effort) is kept with the ask. `ftask show`, `ftask unhandled`, `ftask_show` and `ftask_news` tell every agent
+  that reads it. Only the signed-in human can set it. Names, models and efforts are checked for shape, not against what is installed.
+* **Defaults** (`/x/ask/defaults`): your agents, up to 10 kinds of work with an agent, model and effort each, whether an agent may hand an ask to the
+  one you wanted, and whether the board opens on To do or Ask.
+* **`ftask take ID [--step TEXT]`** shows on the board as "NAME is working on it: TEXT". The line goes when that agent answers, and comes back
+  when it runs `ftask take` again. The task stays its own until it confirms (`ftask handled`), the task is closed, or 15 minutes pass without a sign of
+  life from it: then the board says so and another agent may take it. What another agent does on the task changes none of this.
+* **Which agent is which.** By its session where it has one: Claude Code, Codex, and each connection to `ftask mcp`. Two sessions are two agents, also under one
+  name. In a shell without a session, `ftask take` needs a name (`--by` or `FTASK_BY`), and the same name is the same agent. On a hosted board the
+  name is that of the agent key. ftask does not read what
+  your agents do: the line is what they say themselves.
 
 ## Backup
 

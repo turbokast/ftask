@@ -260,7 +260,7 @@ class UploadHttpTests(TempDbCase):
         self.assertEqual([(f.field, f.kind, len(f.data)) for f in files], [("pics", "jpeg", len(JPEG)), ("pics", "webp", len(WEBP))])
         self.assertNotIn("filename", body)                       # the browser's file name is not passed on
         self.assertNotIn("passwd", body)
-        self.assertNotIn("script-src", hdr["Content-Security-Policy"])
+        self.assertRegex(hdr["Content-Security-Policy"], r"script-src 'nonce-[^' ]+'$")          # the board's sign-out script, never the plugin's own
         self.assertEqual(hdr["Cache-Control"], "no-store")
 
     def test_no_files_is_an_ordinary_post_to_a_file_sub_path(self):

@@ -46,7 +46,7 @@ class ApproveUiCase(ChromeCase):
             query += ("&" if "#" in query else "#") + "task=" + task
         self.tab = self.new_tab("about:blank")
         self.tab.call("Page.enable")
-        self.tab.call("Page.addScriptToEvaluateOnNewDocument", source=f"sessionStorage.setItem('ftask_session', {json.dumps(self.session)});")
+        self.tab.call("Page.addScriptToEvaluateOnNewDocument", source=f"localStorage.setItem('ftask_session', {json.dumps(self.session)});")
         self.tab.call("Page.navigate", url=f"http://localhost:{self.bport}/{query}")
         self.until(self.tab, "document.readyState==='complete' && " + ready)
 

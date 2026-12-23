@@ -5,14 +5,19 @@ passphrase only they know. The CLI refuses it (`reserved`), so the documented ag
 answer, tick, note, upload or done.
 
 What is stored: a scrypt hash of the passphrase in a 0600 file (never the passphrase, never a token). What a session
-is: two random tokens the server keeps in memory. The SESSION token is what may change things: the page keeps it in
-sessionStorage, so a tab survives a reload (a deliberate trade: browsers write sessionStorage to disk, so a same-user
-process could read it there), and sends it in an `X-Ftask-Session` header. The COOKIE token is a different value, only
-for reads a page cannot add a header to (links, downloads, /x/ pages): a cookie on `localhost` is sent to every port of
-that name, so another local server the browser opens could get it, and that must not let it write. The cookie token is
-never accepted as the session token, and the form token a plugin or Ask form needs is handed out only for the session
-token (server.py `/api/form-token`). Changing the passphrase (or removing its file) ends every session: each one remembers which
-version of the file it was made under (`generation`). Both expire after SESSION_TTL without use; each use of the session token extends them (a read by cookie does not).
+is: two tokens. The SESSION token is what may change things: the page keeps it in localStorage, so every tab of that
+browser is signed in, also after a reload or when the board is opened again later (a deliberate trade: browsers write it to
+disk, so a same-user process could read it there), and sends it in an `X-Ftask-Session` header. The COOKIE token is a
+different value, made from the session token and never the other way round, only for reads a page cannot add a header to
+(links, downloads, /x/ pages): a cookie on `localhost` is sent to every port of that name, so another local server the browser
+opens could get it, and that must not let it write. The cookie token is never accepted as the session token, and the form
+token a plugin or Ask form needs is handed out only for the session token (server.py `/api/form-token`). Changing the
+passphrase (or removing its file) ends every session: each one remembers which version of the file it was made under
+(`generation`). Both expire after SESSION_TTL without use; each use of the session token extends them (a read by cookie does not).
+
+The served board keeps its sessions in a 0600 file beside the database (`sessions_path`), so a restart signs nobody out. It
+holds SHA-256 hashes of the tokens, which open nothing. Whoever can write that file could add a session of their own, as they
+could already edit the database.
 
 Sign-in failures are counted per client address (Sessions.begin_attempt), with a lock that doubles each time an
 address reaches the limit again, so a guesser on another address cannot lock the human out (only a flood from
@@ -43,7 +48,8 @@ from pathlib import Path
 from . import paths
 
 FOUNDER = "founder"
-SESSION_TTL = 8 * 3600
+SESSION_TTL = 24 * 3600         # without use
+SAVE_EVERY = 600                # a session's last use reaches the file at most this often
 SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1}
 MIN_LENGTH = 12
 LOGIN_WINDOW = 300.0
@@ -164,22 +170,82 @@ def set_passphrase_interactive() -> int:
     return 0
 
 
-class Sessions:
-    """In-memory human sessions (a session token for changes and a separate cookie token for reads) plus a failure
-    throttle for the login route, per client address. Thread-safe."""
+def sessions_path(db_path, port, host="127.0.0.1") -> Path:
+    """One file per served address: a second board on the same database (another port, or another address) keeps its own."""
+    where = "" if host in ("127.0.0.1", "localhost") else "".join(c if c.isalnum() else "_" for c in host or "all") + "-"
+    return Path(f"{db_path}.sessions-{where}{int(port)}.json")
 
-    def __init__(self, ttl=SESSION_TTL, max_failures=LOGIN_MAX_FAILURES, window=LOGIN_WINDOW, clock=time.monotonic,
-                 max_lock=LOGIN_MAX_LOCK, global_failures=LOGIN_GLOBAL_FAILURES, generation=lambda: None):
+
+def _sha(token) -> str:
+    return hashlib.sha256(token.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _plain(generation):
+    """As it comes back from the file."""
+    return json.loads(json.dumps(generation))
+
+
+class Sessions:
+    """Human sessions (a session token for changes and a separate cookie token for reads) plus a failure throttle for the
+    login route, per client address. Kept in memory, and in `path` when there is one. Thread-safe."""
+
+    def __init__(self, ttl=SESSION_TTL, max_failures=LOGIN_MAX_FAILURES, window=LOGIN_WINDOW, clock=None,
+                 max_lock=LOGIN_MAX_LOCK, global_failures=LOGIN_GLOBAL_FAILURES, generation=lambda: None, path=None):
         self.generation = generation             # the passphrase's version now; a session made under another one is over
-        self._made_under: dict[str, object] = {} # session token -> the version it signed in with
-        self.ttl, self.max_failures, self.window, self.clock = ttl, max_failures, window, clock
+        self.path = Path(path) if path else None
+        self.ttl, self.max_failures, self.window = ttl, max_failures, window
+        self.clock = clock or (time.time if path else time.monotonic)     # a time in the file must mean the same after a restart
+        self.tick = clock or time.monotonic      # for the sign-in locks: a computer clock that jumps must not lengthen one
         self.max_lock, self.global_failures = max_lock, global_failures
-        self._tokens: dict[str, float] = {}      # session token -> expiry
-        self._cookies: dict[str, str] = {}       # cookie token -> its session token
-        self._cookie_of: dict[str, str] = {}     # session token -> its cookie token
+        self._rows: dict[str, dict] = {}         # hash of a session token -> {"cookie": hash, "until": expiry, "under": version}
+        self._saved: dict[str, float] = {}       # hash of a session token -> the expiry the file has
         self._failures: dict[str, list] = {}     # address -> times of attempts not yet cleared by a success
         self._locked: dict[str, tuple] = {}      # address -> (locked until, lock length)
         self._lock = threading.Lock()
+        if self.path:
+            self._load()
+
+    def _load(self) -> None:
+        """What the file says; a missing or damaged one only means signing in again."""
+        now = self.clock()
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            for k, r in data["sessions"].items():
+                until = min(float(r["until"]), now + self.ttl)       # a clock that was put back lengthens nothing
+                if until > now and isinstance(r["cookie"], str):
+                    self._rows[k] = {"cookie": r["cookie"], "until": until, "under": r["under"]}
+        except FileNotFoundError:
+            return
+        except Exception as e:      # whatever is in it, the board starts
+            self._rows = {}
+            print(f"ftask: the saved sign-ins could not be read, sign in again ({type(e).__name__})", file=sys.stderr, flush=True)
+        self._saved = {k: r["until"] for k, r in self._rows.items()}
+
+    def _save(self, ended=False) -> None:
+        """Call with the lock held. A disk that refuses costs a sign-in after the next restart, never the sign-in of now. `ended`: a
+        session is over, and a file that cannot be written must not bring it back: it goes, and with it the other sign-ins at a restart."""
+        if not self.path:
+            return
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".sessions-")      # 0600
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"v": 1, "sessions": self._rows}, f)
+            os.replace(tmp, self.path)
+        except OSError as e:
+            print(f"ftask: the sign-ins could not be saved ({type(e).__name__})", file=sys.stderr, flush=True)
+            for p in (tmp, self.path if ended else None):
+                try:
+                    if p:
+                        os.unlink(p)
+                except FileNotFoundError:
+                    pass
+                except OSError:             # a folder that lets nothing go: empty the file itself
+                    try:
+                        os.truncate(p, 0)
+                    except OSError:
+                        print(f"ftask: {p} could not be emptied: delete it, or a sign-out may not hold after a restart", file=sys.stderr, flush=True)
+        self._saved = {k: r["until"] for k, r in self._rows.items()}       # also after a failure: the next try is in SAVE_EVERY, not at every click
 
     def begin_attempt(self, addr: str = "") -> bool:
         """Count a login attempt before the passphrase is checked, so parallel guesses cannot all slip under the
@@ -187,7 +253,7 @@ class Sessions:
         that reaches the limit is locked for the window, then twice as long each time it reaches it again (up to
         max_lock). A successful login clears its address (`create`)."""
         with self._lock:
-            now = self.clock()
+            now = self.tick()
             for a in list(self._failures):
                 self._failures[a] = [t for t in self._failures[a] if now - t < self.window]
                 if not self._failures[a]:
@@ -208,70 +274,70 @@ class Sessions:
                 return False
             return True
 
+    @staticmethod
+    def _cookie(token) -> str:
+        return hmac.new(token.encode("utf-8", "surrogatepass"), b"cookie", hashlib.sha256).hexdigest()
+
     def create(self, addr: str = "", under=...) -> str:
         """A new session; returns the session token (cookie_for gives its cookie token). `under` is the passphrase's generation read
         BEFORE it was checked, so a change in between ends this session too."""
-        token, cookie = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        token = secrets.token_urlsafe(32)
         under = self.generation() if under is ... else under
         with self._lock:
             now = self.clock()
-            self._prune(now)
-            self._tokens[token] = now + self.ttl
-            self._made_under[token] = under
-            self._cookies[cookie], self._cookie_of[token] = token, cookie
+            for k in [k for k, r in self._rows.items() if r["until"] <= now]:
+                del self._rows[k]
+            self._rows[_sha(token)] = {"cookie": _sha(self._cookie(token)), "until": now + self.ttl, "under": _plain(under)}
             self._failures.pop(addr, None)
             self._locked.pop(addr, None)
+            self._save()
         return token
 
-    def _prune(self, now) -> None:
-        for t in [t for t, exp in self._tokens.items() if exp <= now]:
-            self._drop(t)
-
-    def _live(self, token) -> bool:
+    def _live(self, key) -> bool:
         """Not expired, and the passphrase is still the one it signed in with (call with the lock held)."""
-        exp = self._tokens.get(token) if token else None
-        if exp is None or exp <= self.clock():
+        row = self._rows.get(key)
+        if row is None:
             return False
-        if self._made_under.get(token) != self.generation():
-            self._drop(token)
+        if row["until"] <= self.clock() or row["under"] != _plain(self.generation()):      # over for good, also if the clock goes back
+            del self._rows[key]
+            self._save(ended=True)
             return False
+        row["until"] = min(row["until"], self.clock() + self.ttl)       # a clock that was put back lengthens nothing
         return True
 
-    def _drop(self, token) -> None:
-        self._tokens.pop(token, None)
-        self._made_under.pop(token, None)
-        c = self._cookie_of.pop(token, None)
-        if c is not None:
-            self._cookies.pop(c, None)
+    def _by_cookie(self, cookie):
+        h = _sha(cookie) if cookie else None
+        return next((k for k, r in self._rows.items() if r["cookie"] == h), None) if h else None
 
     def valid(self, token: str) -> bool:
         """Is this a live SESSION token (never a cookie token)?"""
         if not token:
             return False
+        key = _sha(token)
         with self._lock:
-            if not self._live(token):
+            if not self._live(key):
                 return False
-            self._tokens[token] = self.clock() + self.ttl              # idle timeout: use keeps the session alive
+            until = self._rows[key]["until"] = self.clock() + self.ttl      # idle timeout: use keeps the session alive
+            if self.path and until - self._saved.get(key, 0) > SAVE_EVERY:
+                self._save()
             return True
 
     def valid_cookie(self, cookie: str) -> bool:
         """Is this the live COOKIE token of a session? Reads only, and a read by cookie does not extend the session (only the
         signed-in page, with the session token, keeps it alive)."""
         with self._lock:
-            return self._live(self._cookies.get(cookie) if cookie else None)
+            return self._live(self._by_cookie(cookie))
 
     def known(self, token: str, cookie: str = "") -> bool:
         """Does either token belong to a live session? Only looks: unlike valid(), it never extends one."""
         with self._lock:
-            return self._live(token) or self._live(self._cookies.get(cookie))
+            return bool(token and self._live(_sha(token))) or self._live(self._by_cookie(cookie))
 
     def cookie_for(self, token: str) -> str:
         """The cookie token of a live session token, else ''."""
-        if not self.valid(token):
-            return ""
-        with self._lock:
-            return self._cookie_of.get(token, "")
+        return self._cookie(token) if self.valid(token) else ""
 
     def revoke(self, token: str) -> None:
         with self._lock:
-            self._drop(token)
+            if token and self._rows.pop(_sha(token), None) is not None:
+                self._save(ended=True)

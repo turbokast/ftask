@@ -20,6 +20,7 @@ does the safety work (sign-in, same origin, form token, limits) before anything 
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import io
 import json
@@ -32,8 +33,9 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import files as fs
 from . import lines as ln
-from . import redact
+from . import redact, routing
 from . import store as st
 from . import paths, settings
 
@@ -53,7 +55,8 @@ SLOW_OPEN_S = 5 * 60
 SAME_MESSAGE_S = 10 * 60
 _SENDING = threading.Lock()      # one send at a time: a phone that retries a slow upload must not make two asks
 MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES = 6, 100 * 1024 * 1024, 100 * 1024 * 1024
-WHY = ("The human asked this on the board's Ask page; their words are the messages in the thread. Answer them there with "
+WHY = ("The human asked this on the board's Ask page; their words are the messages in the thread. When it is yours to do, run `ftask take` "
+       "first, so they see who is on it. Answer them there with "
        "`ftask reply` (first what you are doing, if it takes longer than a minute or two; then the result), do the work, and "
        "close it with `ftask done` when nothing is left: an open ask with no word from you for 90 minutes is listed by `ftask unhandled` again. If they moved it to another product, the newest message says so.")
 
@@ -140,28 +143,36 @@ def check_text(text) -> str:
                                  % (len(text), st.LIMITS["message"]))
     if redact.looks_like_credential(text):
         raise st.ValidationError(redact.CREDENTIAL_REFUSAL)
-    return text
+    return st._str("message", text, st.LIMITS["message"], required=True, multiline=True)      # also refuses control characters, before anything is saved
 
 
-def create(store, text, line, files=(), nonce="") -> dict:
+def create(store, text, line, files=(), nonce="", want=None) -> dict:
     """Save an ask and send it. `line` '' = Claude picks (the hook asks for it). The nonce of the form makes a second press of
-    Send, or a reload, the same ask; other words from the same form (Back, then edited) are a new one. Returns the task."""
-    text = check_text(text)
+    Send, or a reload, the same ask; other words from the same form (Back, then edited) are a new one. `want`: who should do it,
+    as {"who", "model", "effort"} from the form (routing.choose). Returns the task."""
+    text, files = check_text(text), list(files)
+    want = {k: (want or {}).get(k) or "" for k in ("who", "model", "effort")}
+    form = hashlib.sha256(json.dumps([text, line or "", *want.values(), *([f.name, _digest(f.data)] for f in files)]).encode()).hexdigest()[:16]
     with _SENDING:
-        return _create(store, text, line, files, nonce)
+        return _create(store, text, line, files, nonce, want, form)
 
 
-def _create(store, text, line, files, nonce):
+def _digest(data) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _create(store, text, line, files, nonce, want, form):
+    """`form` stands for the words, choices and files as they were sent. It is kept with the message, so that a retry finds its own ask
+    whatever has become of that ask or of the defaults since; the same page sent with anything changed is an ask of its own."""
     nonce = nonce if NONCE_RE.fullmatch(nonce or "") else secrets.token_hex(6)
     key = key_prefix() + nonce
-    try:
-        old = store.get(key)
-    except st.NotFound:
-        old = None
+    old = _find(store, key)
+    if old and old["thread"] and not _same_form(store, old, text, form):
+        key = key_prefix() + hashlib.sha256((nonce + form).encode()).hexdigest()[:12]
+        old = _find(store, key)
     if old and old["thread"]:
-        if old["thread"][0]["text"] == text:
-            return old
-        old, key = None, key_prefix() + secrets.token_hex(6)
+        return old
+    wanted = routing.choose(store, **want)                 # by today's defaults, so only once it is known to be new
     items = products(store)["items"]
     p = product(items, line) if line else None
     if line and not p:
@@ -170,13 +181,31 @@ def _create(store, text, line, files, nonce):
                              "priority": 40, **({"line": line} if p else {})}, actor=ACTOR)["task"]
     if old and p and old["line"] != line:                  # an earlier try stopped half-way; they have since picked another product
         store.ask_set_line(t["id"], line, p["project"], auth_founder(), "founder")
-    attach(store, t["id"], files, {(f["name"], f["size"]) for f in old["files"]} if old else ())
-    return store.add_message(t["id"], text)["task"]        # last: this is what wakes an agent
+    attach(store, t["id"], files, [(f["name"], f["sha256"]) for f in old["files"] if f["direction"] == "founder"] if old else ())
+    if wanted or (old and old.get("wanted")):
+        store.set_wanted(t["id"], wanted, auth_founder())
+    return store.add_message(t["id"], text, extra={"form": form})["task"]        # last: this is what wakes an agent
+
+
+def _find(store, key):
+    try:
+        return store.get(key)
+    except st.NotFound:
+        return None
+
+
+def _same_form(store, t, text, form) -> bool:
+    first = next(e["detail"] for e in store.task_events(t["id"]) if e["kind"] == "message")
+    return first["form"] == form if first.get("form") else first["text"] == text        # without one: sent before ftask 0.4
 
 
 def attach(store, ref, files, have=()) -> None:
+    """`have`: (name, sha256) of what an earlier try already saved; each stands for one file."""
+    have = list(have)
     for f in files:
-        if (f.name, len(f.data)) in have:
+        this = (fs.sanitize_name(f.name or "file"), _digest(f.data))
+        if this in have:
+            have.remove(this)
             continue
         store.ingest(ref, io.BytesIO(f.data), name=f.name or "file", size=len(f.data), by=auth_founder(), direction="founder")
 
@@ -341,6 +370,9 @@ def state(task, items, picking=False) -> dict:
         where = "A fresh agent has it."
     else:
         where = "It is on the board. The %s agent reads it the next time it looks." % name
+    want = (task.get("wanted") or {}).get("agent")
+    if want and where.startswith("It is on the board."):
+        where = "It is on the board for %s, which reads it the next time it looks." % want
     if not route and last and last["kind"] == "message":   # a simple hook says only that it was delivered
         got = last.get("status") or {}
         agent = "The %s agent" % name if task["line"] else "An agent"
@@ -356,7 +388,9 @@ def state(task, items, picking=False) -> dict:
     else:
         kind, label = "working", "Waiting for a reply"
         if last and _age_s(last["at"]) > CHASE_AFTER_S:
-            where += " No reply after %s: ask your agent to look at the board." % ago(last["at"]).replace(" ago", "")
+            where += " No reply after %s: ask %s to look at the board." % (ago(last["at"]).replace(" ago", ""), want or "your agent")
+    if (task.get("act") or {}).get("kind") == "working":      # a first "on it" is not the answer yet
+        kind, label = "working", "Working"
     return {"kind": kind, "label": label, "where": where, "new": bool(task["unread_replies"]), "name": name if task["line"] else "",
             "picked": (chosen or {}).get("how") or ("founder" if task["line"] else "")}
 
@@ -427,6 +461,19 @@ CSS = """
 .ask .marks .mk.on::before { content: "✓"; }
 .ask .marks .mk.wait { opacity: 1; color: var(--ink-2); }
 .ask .marks .mk.wait::before { content: "…"; }
+.ask .act { display: flex; gap: 10px; align-items: baseline; margin: 0 0 var(--s4); color: var(--ink-2); font-size: var(--t-sm); overflow-wrap: anywhere; }
+.ask .act:empty { display: none; } .ask .asks .act { margin: 4px 0 0; }
+.ask .act i { flex: none; width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--ink-3); }
+.ask .act.working { color: var(--ink); font-weight: 600; } .ask .act.working i { background: var(--go-text); border-color: var(--go-text); }
+@media (prefers-reduced-motion: no-preference) { .ask .act.working i { animation: act 1.6s ease-in-out infinite; } @keyframes act { 50% { opacity: .25; } } }
+.ask .more { margin: var(--s2) 0; } .ask .more .opts + * { margin-top: var(--s2); } .pf-main .ask .more summary { display: flex; align-items: center; gap: 8px; width: max-content; min-height: 44px; color: var(--ink-2); font-size: var(--t-sm); font-weight: 600; cursor: pointer; list-style: none; }
+.ask .more summary::-webkit-details-marker { display: none; }
+.ask .more summary::before { content: ""; width: 7px; height: 7px; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(-45deg); } .ask .more[open] summary::before { transform: rotate(45deg); }
+.pf-main .ask .fld input { width: 100%; min-height: 48px; font: 400 1rem/1.4 var(--sans); padding: 8px 14px; border: 1px solid var(--ctl); border-radius: var(--r2); background: var(--surface); color: var(--ink); }
+.ask form > .fld { display: block; margin: var(--s4) 0; }
+.ask .kind { display: flex; flex-wrap: wrap; gap: var(--s3); margin: 0; padding: var(--s4) 0; border: 0; border-top: 1px solid var(--rule); }
+.ask .tick { display: flex; gap: 12px; align-items: center; min-height: 48px; } .pf-main .ask .tick input { width: 22px; height: 22px; min-height: 0; flex: none; }
+.ask .ok { margin: 0 0 var(--s3); color: var(--go-text); font-weight: 600; }
 .pf-main .ask .files { list-style: none; padding: 0; margin: 0 0 var(--s4); font-size: var(--t-sm); } .ask .files a { display: inline-flex; min-height: 40px; align-items: center; overflow-wrap: anywhere; }
 .pf-main .ask h1.small { font-size: 1.5rem; line-height: 1.25; margin: 6px 0; overflow-wrap: anywhere; }
 .pf-main .ask .up { display: inline-flex; align-items: center; min-height: 44px; font-weight: 600; text-decoration: none; }
@@ -465,7 +512,8 @@ JS = r"""
     addEventListener('pageshow', () => { btn.disabled = false; btn.textContent = label; });
   }
   const url = root.dataset.live, head = $('head'), live = $('live'), gone = $('gone');
-  let was = { head: head ? head.innerHTML : '', live: live.innerHTML }, timer = 0, t0 = Date.now();
+  const act = $('act');
+  let was = { head: head ? head.innerHTML : '', live: live.innerHTML, act: act ? act.innerHTML : '' }, timer = 0, t0 = Date.now();
   const read = () => {                                             // they are looking at the new replies
     if (!root.dataset.read || document.hidden || !live.querySelector('.is-new')) return;
     if (!document.documentElement.dataset.ftoken) { document.addEventListener('ftokenready', read, { once: true }); return; }  // the board's script is still fetching it
@@ -482,6 +530,7 @@ JS = r"""
         if (tab && d.unread) { const b = old || tab.appendChild(Object.assign(document.createElement('b'), { className: 'pf-n' })); if (parseInt(b.textContent) !== d.unread) b.innerHTML = d.unread + '<i class="pf-sr"> new</i>'; }
         else if (old) old.remove();
         if (head && d.head !== was.head && !head.querySelector('details[open]')) { head.innerHTML = d.head; was.head = d.head; }
+        if (act && d.act !== was.act) { act.innerHTML = d.act; was.act = d.act; }
         if (d.live !== was.live) {
           const n = live.querySelectorAll('.agent').length, sel = String(getSelection());
           const lastEl = [...live.querySelectorAll('.thread li')].pop(), r0 = lastEl && lastEl.getBoundingClientRect();
@@ -520,19 +569,103 @@ def _document(title, body, attrs, nonce) -> str:
             % (_esc(title), CSS, a, body, nonce, JS))
 
 
-def _form(action, draft, token, items, text="", line="", error="", nonce="") -> str:
+def _form(action, draft, token, items, text="", line="", error="", nonce="", who="") -> str:
     first = draft == "new"
     return ('<form method="post" action="{action}" enctype="multipart/form-data" data-draft="{draft}" data-max-files="{mf}" data-max-bytes="{mb}"{cls}>'
             '<input type="hidden" name="_ftoken" value="{token}">{n}'
             '<p class="err" id="form-err" role="alert"{hide}>{err}</p><p class="tip" id="draft-tip" hidden>This is what you had typed before; it was not sent.</p>'
             '<textarea name="text" rows="{rows}" aria-label="{label}" placeholder="{ph}" enterkeyhint="enter" autocapitalize="sentences">{text}</textarea>'
-            '<div class="opts">{prod}<label class="addf">Add files<input type="file" name="file" multiple></label><p class="chosen" role="status" hidden></p>'
+            '{who}<div class="opts">{prod}<label class="addf">Add files<input type="file" name="file" multiple></label><p class="chosen" role="status" hidden></p>'
             '<button class="pri" type="submit">Send</button></div></form>').format(
         action=_esc(action), draft=_esc(draft), mf=MAX_FILES, mb=MAX_TOTAL_BYTES, cls="" if first else ' class="reply-form"', token=token,
         n='<input type="hidden" name="nonce" value="%s">' % nonce if first else "", hide="" if error else " hidden", err=_esc(error),
         rows=5 if first else 3, label="Your ask" if first else "Your message", text=_esc(text),
         ph="Type or dictate what you want done, or ask a question" if first else "Reply, or add something",
-        prod='<label class="fld"><span>Product</span><select name="line">%s</select></label>' % _options(items, line) if first and items else "")
+        who=who, prod='<label class="fld"><span>Product</span><select name="line">%s</select></label>' % _options(items, line) if first and items else "")
+
+
+def act_words(a) -> str:
+    """One line on who is at work on it (Store.taken), or "". An agent's answer ends the line until it says it goes on."""
+    if not a:
+        return ""
+    by = re.sub(r"#[0-9a-f]+$", "", a["by"])
+    if a["age"] >= st.TAKEN_S:
+        return "" if a["replied"] else "%s started on this, but has shown no sign of life for %d min" % (by, a["age"] // 60)
+    return "" if a["replied"] else "%s is working on it%s" % (by, ": " + a["step"] if a["step"] else "")
+
+
+def act_of(store, t) -> dict:
+    """{"kind": working|quiet, "text"} of an ask or task, or {}."""
+    a = store.taken(t["id"])
+    text = act_words(a)
+    return {"kind": "working" if a["age"] < st.TAKEN_S else "quiet", "text": text} if text else {}
+
+
+def act_line(a, tag="p") -> str:
+    return '<%s class="act %s"><i aria-hidden="true"></i><span>%s</span></%s>' % (tag, a["kind"], _esc(a["text"]), tag) if a else ""
+
+
+def _effort_options(now_) -> str:
+    return '<option value="">Its own default</option>' + "".join(
+        '<option value="%s"%s>%s</option>' % (k, " selected" if k == now_ else "", v) for k, v in routing.EFFORTS.items())
+
+
+def who_fields(store, who="", model="", effort="") -> str:
+    """Who does it: Default, a kind of work with its own default, or an agent; and the model and effort for this one ask."""
+    d = routing.defaults(store)
+    opt = lambda v, label: '<option value="%s"%s>%s</option>' % (_esc(v), " selected" if v == who else "", _esc(label))  # noqa: E731
+    kinds = "".join(opt("kind:" + r["kind"], "%s: %s" % (r["kind"], routing.short(r))) for r in d["kinds"])
+    return ('<div class="opts"><label class="fld"><span>Who does it</span><select name="who"><option value="">Default</option>%s<optgroup label="Agent">%s</optgroup></select></label></div>'
+            '<details class="more"%s><summary>Model and effort</summary><div class="opts"><label class="fld"><span>Model</span>'
+            '<input name="model" value="%s" maxlength="60" placeholder="Its own default" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></label>'
+            '<label class="fld"><span>Effort</span><select name="effort">%s</select></label></div>'
+            '<p class="tip">Your agent is told. A window that is already open cannot change its model.</p></details>'
+            '<p class="tip"><a href="/x/ask/defaults">%s</a></p>') % (
+        '<optgroup label="Kind of work">%s</optgroup>' % kinds if kinds else "", "".join(opt("agent:" + a, a) for a in d["agents"]),
+        " open" if model or effort else "", _esc(model), _effort_options(effort), "Change your defaults" if kinds else "Set a default agent for each kind of work")
+
+
+def _rows_of(d) -> list:
+    """The rows of the defaults form: theirs, the suggested kinds they have not filled in, and empty ones."""
+    have = {r["kind"].lower() for r in d["kinds"]}
+    empty = {"agent": "", "model": "", "effort": ""}
+    rows = d["kinds"] + [{"kind": k, **empty} for k in routing.KINDS if k.lower() not in have]
+    return (rows + [{"kind": "", **empty}] * 2)[:routing.MAX_KINDS]
+
+
+def _posted(one) -> dict:
+    """The defaults form as it came in."""
+    return {"agents": [a for a in re.split(r"[,\n]", one("agents")) if a.strip()], "handover": one("handover") == "1", "open_on": one("open_on"),
+            "kinds": [{k: one("%s%d" % (k, i)) for k in ("kind", "agent", "model", "effort")} for i in range(routing.MAX_KINDS)]}
+
+
+def save_defaults(store, one) -> dict:
+    return routing.save(store, **_posted(one))
+
+
+def defaults_page(store, token, one=None, error="", saved=False) -> str:
+    """/x/ask/defaults: an agent, model and effort for each kind of work. `one` gives the fields of a form that was refused."""
+    d = _posted(one) if one else routing.defaults(store)
+    rows = [r for r in d["kinds"] if any(r.values())] if one else _rows_of(d)
+    names = d["agents"] + [r["agent"] for r in rows if r["agent"] and r["agent"] not in d["agents"]]
+    out = []
+    for i, r in enumerate(rows):
+        agents = '<option value="">Any agent</option>' + "".join('<option%s>%s</option>' % (" selected" if a == r["agent"] else "", _esc(a)) for a in names)
+        out.append('<fieldset class="kind"><legend class="pf-skip">Kind of work %d</legend>'
+                   '<label class="fld"><span>Kind of work</span><input name="kind%d" value="%s" maxlength="40" placeholder="Your own"></label>'
+                   '<label class="fld"><span>Agent</span><select name="agent%d">%s</select></label>'
+                   '<label class="fld"><span>Model</span><input name="model%d" value="%s" maxlength="60" placeholder="Its own default" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></label>'
+                   '<label class="fld"><span>Effort</span><select name="effort%d">%s</select></label></fieldset>'
+                   % (i + 1, i, _esc(r["kind"]), i, agents, i, _esc(r["model"]), i, _effort_options(r["effort"])))
+    body = ('<a class="up" href="/x/ask">← Ask</a><h1>Your defaults</h1><p class="lede">Who does which kind of work when you leave Who does it on Default. Your agents '
+            'read this with every ask. It asks them; it cannot start one or stop one.</p>%s<form method="post" action="/x/ask/defaults"><input type="hidden" name="_ftoken" value="%s">%s'
+            '<label class="fld"><span>Your agents, with commas between</span><input name="agents" value="%s"></label>'
+            '<label class="tick"><input type="checkbox" name="handover" value="1"%s><span>An agent may hand an ask to the one you wanted, if it can start it</span></label>'
+            '<label class="fld"><span>The board opens on</span><select name="open_on"><option value="todo">To do</option><option value="ask"%s>Ask</option></select></label>'
+            '<div class="opts"><button class="pri" type="submit">Save</button></div></form>'
+            % ('<p class="err" role="alert">%s</p>' % _esc(error) if error else '<p class="ok" role="status">Saved.</p>' if saved else "", token, "".join(out),
+               _esc(", ".join(d["agents"])), " checked" if d["handover"] else "", " selected" if d["open_on"] == "ask" else ""))
+    return ("<!doctype html><html><head><title>Your defaults</title><style>%s</style></head><body><div class=\"ask\">%s</div></body></html>" % (CSS, body))
 
 
 def _row(t, items, picking=False) -> str:
@@ -542,8 +675,9 @@ def _row(t, items, picking=False) -> str:
     second = last["text"] if last and last["kind"] == "reply" else s["where"]
     when = ago(last["at"] if last else t["created_at"])
     badge = '<span class="st new">New reply</span>' if s["new"] else '<span class="st %s">%s</span>' % (s["kind"], s["label"])
-    return ('<li><a href="/x/ask/%s"><span class="line1">%s<b>%s</b><span class="when">%s</span></span><span class="q">%s</span><span class="a">%s</span></a></li>'
-            % (_esc(t["id"]), badge, _esc(s["name"]), when, _esc(msgs[0]["text"] if msgs else t["title"]), _esc(second[:400])))
+    return ('<li><a href="/x/ask/%s"><span class="line1">%s<b>%s</b><span class="when">%s</span></span><span class="q">%s</span><span class="a">%s</span>%s</a></li>'
+            % (_esc(t["id"]), badge, _esc(s["name"] or (t.get("wanted") or {}).get("agent", "")), when,
+               _esc(msgs[0]["text"] if msgs else t["title"]), _esc(second[:400]), act_line(t.get("act"), "span")))
 
 
 def home_live(store, items=None) -> str:
@@ -552,14 +686,17 @@ def home_live(store, items=None) -> str:
     if not asks:
         return '<p class="empty">Nothing asked yet. Your asks and their answers will be listed here.</p>'
     on = picking(store)
+    for t in asks:
+        t["act"] = act_of(store, t)
     return '<ol class="asks">%s</ol>' % "".join(_row(t, items, on) for t in asks)
 
 
-def home(store, token, script_nonce, text="", line="", error="", nonce="") -> str:
+def home(store, token, script_nonce, text="", line="", error="", nonce="", want=None) -> str:
     items = products(store)["items"]
     body = ('<h1>Ask</h1><p class="lede">%s The answer comes back here.</p>%s<h2>Recent asks</h2><div id="live">%s</div>'
             % ("It goes to the agent for that product." if items else "It goes on the board for your agent.",
-               _form("/x/ask/send", "new", token, items, text, line, error, nonce if NONCE_RE.fullmatch(nonce or "") else secrets.token_hex(6)),
+               _form("/x/ask/send", "new", token, items, text, line, error, nonce if NONCE_RE.fullmatch(nonce or "") else secrets.token_hex(6),
+                     who_fields(store, **(want or {}))),
                home_live(store, items)))
     return _document("Ask", body, {"live": "/x/ask/live"}, script_nonce)
 
@@ -573,8 +710,10 @@ def thread_head(t, items, token, picking=False) -> str:
                 '<select name="line" aria-label="The right product">%s</select><button type="submit">Move it</button></form></details></div>'
                 % (_esc(s["name"]) or "Your ask", "Wrong product?" if t["line"] else "Choose the product", _esc(t["id"]), token, _options(items, t["line"] or "", pick=False)))
     waiting = s["kind"] == "working" or not any(m["kind"] == "reply" for m in t["thread"])
-    return '%s<p class="where"><span class="st %s">%s</span>. %s%s</p>' % (
-        prod, s["kind"], s["label"], _esc(s["where"]) if waiting else "", " " + note if note and waiting else note)
+    want = routing.short(t.get("wanted"))
+    return '%s<p class="where"><span class="st %s">%s</span>. %s%s</p>%s' % (
+        prod, s["kind"], s["label"], _esc(s["where"]) if waiting else "", " " + note if note and waiting else note,
+        '<p class="tip">You chose: %s.</p>' % _esc(want) if want else "")
 
 
 HOW_WORDS = {"held": "Queued", "opening": "Opening", "busy": "To a helper",
@@ -618,13 +757,14 @@ def thread_live(t, items) -> str:
 
 def thread(store, ref, token, script_nonce, text="", error="", sent="") -> str:
     t = get(store, ref)
+    t["act"] = act_of(store, t)
     items = products(store)["items"]
     title = re.sub(r"^Ask: ", "", t["title"])
     asks_him = any(s.get("choices") or s.get("approve") or s.get("upload") for s in t["steps"]) and t["status"] not in st.CLOSED
-    body = ('<a class="up" href="/x/ask">← All asks</a><div id="head">%s</div>%s<div id="live">%s</div>%s'
+    body = ('<a class="up" href="/x/ask">← All asks</a><div id="head">%s</div>%s<div id="live">%s</div><div id="act">%s</div>%s'
             % (thread_head(t, items, token, picking(store)),
                '<p class="tip"><a href="/#task=%s">The agent needs something from you: open the task</a></p>' % _esc(t["id"]) if asks_him else "",
-               thread_live(t, items), _form("/x/ask/%s/send" % t["id"], t["id"], token, items, text, error=error)))
+               thread_live(t, items), act_line(t["act"]), _form("/x/ask/%s/send" % t["id"], t["id"], token, items, text, error=error)))
     return _document(title, body, {"live": "/x/ask/%s/live" % t["id"], "read": "/x/ask/%s/read" % t["id"], "sent": sent}, script_nonce)
 
 
@@ -633,5 +773,6 @@ def live(store, ref, token) -> dict:
     if not ref:
         return {"live": home_live(store), "unread": store.asks_unread(key_prefix())}
     t = get(store, ref)
+    t["act"] = act_of(store, t)
     items = products(store)["items"]
-    return {"head": thread_head(t, items, token, picking(store)), "live": thread_live(t, items), "unread": store.asks_unread(key_prefix())}
+    return {"head": thread_head(t, items, token, picking(store)), "live": thread_live(t, items), "act": act_line(t["act"]), "unread": store.asks_unread(key_prefix())}

@@ -104,7 +104,8 @@ class PluginPostTests(TempDbCase):
         self.assertIn('"a": ["one"]', body)
         self.assertIn('"b": ["two words"]', body)
         self.assertNotIn("_ftoken", body)           # the plugin never sees the token field
-        self.assertNotIn("script-src", hdr["Content-Security-Policy"])   # a page with no form gets no script at all
+        self.assertNotIn("connect-src", hdr["Content-Security-Policy"])   # a page with no form gets only the sign-out script, which may ask nothing
+        self.assertNotIn("form-token", body)
         self.assertEqual(hdr["Referrer-Policy"], "same-origin")   # so the browser still names its Origin on a form post
         self.assertEqual(hdr["Cache-Control"], "no-store")
 

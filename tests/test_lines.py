@@ -32,9 +32,9 @@ class MigrationTests(TempDbCase):
 
     def test_adds_nullable_columns_and_keeps_every_row(self):
         self.old_db()
-        self.assertEqual(len(st.MIGRATIONS), 9)   # v6: tasks.tried; v7: tasks.call_windows; v8 (14 Dec): agent queue; v9 (15 Dec): runs
+        self.assertEqual(len(st.MIGRATIONS), 10)   # v10 (23 Dec): prefs; v6: tasks.tried; v7: tasks.call_windows; v8 (14 Dec): agent queue; v9 (15 Dec): runs
         c = st.connect(self.db)
-        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 9)
+        self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], len(st.MIGRATIONS))
         cols = {r["name"]: r for r in c.execute("PRAGMA table_info(tasks)")}
         for name in ("line", "kind"):
             self.assertEqual((cols[name]["type"], cols[name]["notnull"], cols[name]["dflt_value"]), ("TEXT", 0, None))
@@ -55,7 +55,7 @@ class MigrationTests(TempDbCase):
         self.old_db(50)
         for _ in range(3):
             st.connect(self.db).close()
-        self.assertEqual(st.connect(self.db).execute("PRAGMA user_version").fetchone()[0], 9)
+        self.assertEqual(st.connect(self.db).execute("PRAGMA user_version").fetchone()[0], len(st.MIGRATIONS))
 
 
 class LineKindTests(TempDbCase):

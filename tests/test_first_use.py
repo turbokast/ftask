@@ -70,7 +70,7 @@ class Asks(TempDbCase):
         t = ask.create(self.s, "Why does the form send two copies?", "")
         self.assertEqual(self.where(t), "It is on the board. Your agent reads it the next time it looks.")
         page = ask.home(self.s, "tok", "n")
-        self.assertNotIn("<select", page)
+        self.assertNotIn('name="line"', page)
         self.assertNotIn("that product", page)
         self.assertIn(t["id"], self.ftask("unhandled", check=0).stdout)     # what the agent instructions tell it to run
         self.assertIn("ftask unhandled", (ROOT / "ftask" / "AGENTS-SNIPPET.md").read_text().split("Check what the human did")[1])

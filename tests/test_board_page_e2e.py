@@ -37,7 +37,7 @@ class CardCase(ChromeCase):
         self.tab = self.new_tab("about:blank")
         self.tab.call("Emulation.setDeviceMetricsOverride", width=size[0], height=size[1], deviceScaleFactor=1, mobile=False)
         self.tab.call("Page.enable")
-        self.tab.call("Page.addScriptToEvaluateOnNewDocument", source="sessionStorage.setItem('ftask_session', %s);%s"
+        self.tab.call("Page.addScriptToEvaluateOnNewDocument", source="localStorage.setItem('ftask_session', %s);%s"
                       % (json.dumps(self.srv.app.sessions.create()), script))
         self.tab.call("Page.navigate", url=f"http://localhost:{self.bport}/" + (f"#task={key}" if key else ""))
         self.until(self.tab, "document.readyState === 'complete' && " + ready)
@@ -512,7 +512,7 @@ class CallTimeTests(CardCase):
         self.tab = self.new_tab("about:blank")
         self.tab.call("Page.enable")
         self.tab.call("Emulation.setTimezoneOverride", timezoneId=tz)
-        self.tab.call("Page.addScriptToEvaluateOnNewDocument", source=CLOCK % json.dumps(at) + "sessionStorage.setItem('ftask_session', %s);"
+        self.tab.call("Page.addScriptToEvaluateOnNewDocument", source=CLOCK % json.dumps(at) + "localStorage.setItem('ftask_session', %s);"
                       % json.dumps(self.srv.app.sessions.create()))
         self.tab.call("Page.navigate", url=f"http://localhost:{self.bport}/")
         self.until(self.tab, "document.readyState === 'complete' && /Another/.test(document.getElementById('list').textContent)")

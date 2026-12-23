@@ -72,7 +72,7 @@ class Demo(ChromeCase):
         tab.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "dark" if dark else "light"},
                                                          {"name": "prefers-reduced-motion", "value": "reduce"}])
         s = self.srv.app.sessions.create()
-        tab.call("Page.addScriptToEvaluateOnNewDocument", source=f"sessionStorage.setItem('ftask_session', {json.dumps(s)});")
+        tab.call("Page.addScriptToEvaluateOnNewDocument", source=f"localStorage.setItem('ftask_session', {json.dumps(s)});")
         return tab
 
     def go(self, frag, ready):

@@ -368,6 +368,10 @@ video.fmedia { max-height: 24rem; background: #000; border-radius: var(--r2); }
 .msg.you { align-self: flex-end; background: var(--go-soft); border-bottom-right-radius: 4px; }
 .msg.agent { align-self: flex-start; background: var(--surface); border: 1px solid var(--rule); border-bottom-left-radius: 4px; }
 .msg.is-new { border-color: var(--new); box-shadow: 0 0 0 1px var(--new); }
+.chat .act { display: flex; gap: 10px; align-items: baseline; margin: var(--s2) 0; color: var(--ink-2); font-size: var(--t-sm); overflow-wrap: anywhere; }
+.chat .act i { flex: none; width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--ink-3); }
+.chat .act.working { color: var(--ink); font-weight: 600; } .chat .act.working i { background: var(--go-text); border-color: var(--go-text); }
+@media (prefers-reduced-motion: no-preference) { .chat .act.working i { animation: pulse 1.6s ease-in-out infinite; } }
 .marks { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px 10px; margin-top: 4px; font: 600 var(--t-xs)/1.4 var(--sans); color: var(--ink-3); white-space: normal; }
 .marks .mk { opacity: .55; }
 .marks .mk::before { content: "\25CB"; margin-right: 3px; }
@@ -750,11 +754,43 @@ const VIEWS = {
   done:    { label: 'Done',    statuses: ['done', 'cancelled'],   emptyBig: 'Nothing here yet', empty: 'Nothing completed yet.' },
 };
 const state = { tasks: [], counts: {}, version: null, loaded: false, token: document.querySelector('meta[name=csrf-token]').content };
-// sessionStorage: this tab stays signed in across a reload; a new tab gets it from another open one (askTabs)
+// localStorage: every tab of this browser is signed in, also a new one or one opened again later
 const SESSION_KEY = 'ftask_session';
-function getSession() { try { return sessionStorage.getItem(SESSION_KEY) || ''; } catch (e) { return ''; } }
-const OUT_KEY = 'ftask_signed_out';                         // they signed out here: this tab takes no other tab's session until they sign in
-function setSession(v) { try { if (v) sessionStorage.removeItem(OUT_KEY); v ? sessionStorage.setItem(SESSION_KEY, v) : sessionStorage.removeItem(SESSION_KEY); } catch (e) {} }
+function getSession() { try { return localStorage.getItem(SESSION_KEY) || ''; } catch (e) { return ''; } }
+function setSession(v) { try { v ? localStorage.setItem(SESSION_KEY, v) : localStorage.removeItem(SESSION_KEY); } catch (e) {} }
+// So Sign out is for every tab too: it leaves a mark (OUT_KEY), and a tab that finds a new one, at once or when it wakes, forgets what
+// it holds. A sign-in that only ran out leaves no mark: what they were typing then stays.
+const OUT_KEY = 'ftask_out';
+const outMark = () => { try { return localStorage.getItem(OUT_KEY) || ''; } catch (e) { return ''; } };
+const outSeen = outMark();
+try {                                                     // a sign-out while this tab was elsewhere, asleep or closed: its words go now
+  if ((sessionStorage.getItem('ftask_out_seen') || '') !== outSeen) sessionStorage.removeItem('ftask_drafts');
+  sessionStorage.setItem('ftask_out_seen', outSeen);
+} catch (e) {}
+// Which tabs hold words that are not sent: a time per tab, never the words. Sign out asks when there is one, so no other tab needs to be
+// awake to say so. A tab that was closed for good is forgotten after a week.
+const TYPED = 'ftask-typed-', TYPED_FOR = 7 * 86400000;
+function markTyped() {
+  try {
+    let id = sessionStorage.getItem('ftask_tab'); if (!id) sessionStorage.setItem('ftask_tab', id = Date.now() + '-' + Math.random());
+    drafts.size ? localStorage.setItem(TYPED + id, Date.now()) : localStorage.removeItem(TYPED + id);
+  } catch (e) {}
+}
+function halfTyped() {
+  try { return !!drafts.size || Object.keys(localStorage).some(k => k.startsWith('ftask-ask-') || (k.startsWith(TYPED) && Date.now() - localStorage.getItem(k) < TYPED_FOR)); }
+  catch (e) { return !!drafts.size; }
+}
+function forgetTyped() { drafts.clear(); try { sessionStorage.removeItem(DRAFTS_KEY); } catch (e) {} markTyped(); }   // this tab's words; the asks, which all tabs share, go with the click on Sign out
+function leftElsewhere() {
+  if (outMark() === outSeen) return false;
+  forgetTyped();
+  document.body.hidden = true;                            // not one more look, however long the next page takes
+  location.replace('/');
+  return true;
+}
+window.addEventListener('storage', leftElsewhere);
+window.addEventListener('pageshow', leftElsewhere);
+window.addEventListener('storage', e => { if (e.key && e.key.startsWith(TYPED) && !e.newValue && drafts.size) markTyped(); });   // a copy of this tab has the same name and is done with its words
 const $list = document.getElementById('list');
 const $chips = document.getElementById('chips'), $chipsTop = document.getElementById('chips-top');
 const $detail = document.getElementById('detail'), $detailBody = document.getElementById('detail-body'), $detailEmpty = document.getElementById('detail-empty');
@@ -890,13 +926,14 @@ async function api(path, body, opts) {
   return apiCall(doFetch, path, body, opts);
 }
 async function apiCall(doFetch, path, body, opts) {
+  const sent = getSession();
   let r = await doFetch();
   if (r.status === 403 && body !== undefined) {           // server restarted: token changed
     const t = await fetch('/api/csrf', { cache: 'no-store' });
     if (t.ok) { state.token = (await t.json()).token; r = await doFetch(); }
   }
   if (r.status === 401 && path !== '/api/login') {   // not signed in as the human (reads need it too)
-    if (await askTabs()) r = await doFetch();
+    if (getSession() !== sent && getSession()) r = await doFetch();      // another tab signed in while this was on its way
     if (r.status === 401 && !(opts && opts.quiet)) { await signIn(); r = await doFetch(); }
   }
   let data = null;
@@ -905,35 +942,8 @@ async function apiCall(doFetch, path, body, opts) {
   return data;
 }
 
-// A second tab: the cookie alone does not read the board, so a new tab asks the board's other open tabs for their session before
-// it asks the human. A BroadcastChannel reaches pages of this exact address and port only: no other local server hears it. A tab
-// offers its session only after the board has said it is live (after a restart an old tab holds a dead one), and whoever signs in
-// tells the others, so a dialog waiting in another tab closes by itself.
-const tabs = typeof BroadcastChannel === 'function' ? new BroadcastChannel('ftask-session') : null;
-let gotSession = null, dialogDone = null;                 // the waiting question; the open sign-in dialog
-async function liveSession(s) {
-  if (!s) return false;
-  try { return (await (await fetch('/api/session', { cache: 'no-store', headers: { 'X-Ftask-Session': s } })).json()).signed_in === true; }
-  catch (e) { return false; }
-}
-if (tabs) tabs.onmessage = async e => {
-  const d = e.data || {}, mine = getSession();
-  if (d.ask) { if (mine && mine !== d.not && await liveSession(mine)) tabs.postMessage({ session: mine }); }
-  else if (typeof d.session !== 'string' || !d.session) return;
-  else if (gotSession) gotSession(d.session);
-  else if (dialogDone) { setSession(d.session); dialogDone(); }
-};
-let asking = null;
-function askTabs() {                                      // true when another tab gave a live session this one did not have
-  let out = false; try { out = !!sessionStorage.getItem(OUT_KEY); } catch (e) {}
-  if (!tabs || signingIn || out) return Promise.resolve(false);
-  return asking = asking || new Promise(done => {
-    const had = getSession(), end = v => { clearTimeout(t); gotSession = null; asking = null; done(v); };
-    const t = setTimeout(end, 700, false);                // a phone's other tab checks with the board first
-    gotSession = s => { if (s !== had) { if (getSession() === had) setSession(s); end(true); } };
-    tabs.postMessage({ ask: true, not: had });
-  });
-}
+let dialogDone = null;                                    // the open sign-in dialog: closes by itself when they sign in in another tab
+window.addEventListener('storage', e => { if (e.key === SESSION_KEY && e.newValue && dialogDone) dialogDone(); });
 
 let signingIn = null;
 function signIn() {                                       // one dialog at a time; resolves once the human is signed in
@@ -951,11 +961,11 @@ function signIn() {                                       // one dialog at a tim
       try {
         const r = await api('/api/login', { passphrase: pass.value });
         setSession(r.session);
-        if (tabs) tabs.postMessage({ session: r.session });
         finish(resolve);
       } catch (e) { err.textContent = e.message; err.hidden = false; pass.select(); }
     };
     fetch('/api/session', { cache: 'no-store', headers: { 'X-Ftask-Session': getSession() } }).then(r => r.json()).then(s => {
+      if (s.signed_in && dialogDone) dialogDone();        // another tab was a moment earlier
       if (!s.passphrase_set) msg.textContent = 'No passphrase is set yet. In your own terminal run: ftask passphrase';
     }).catch(() => {});
     err.hidden = true; dlg.showModal(); pass.focus();
@@ -1027,6 +1037,7 @@ function toggleStream() {
   writeStream(false); enterMode(false);
 }
 async function poll() {
+  if (leftElsewhere()) return;
   syncMode();
   try {
     const v = await api('/api/version');
@@ -1904,6 +1915,12 @@ async function sendFile(taskId, stepIdx, file, ctl, onProgress) {
   }
 }
 
+// the questions and texts on a card they have not decided, and how to name them
+function unanswered(cur) {
+  return cur.steps.map((s, i) => i).filter(i => ((cur.steps[i].choices || []).length && !pickedIdx(cur, i).length && !ownText(cur, i))
+    || (cur.steps[i].approve && !approveDecided(cur, i)));
+}
+function noAnswer(blank) { return blank.length === 1 ? 'Step ' + (blank[0] + 1) + ' has' : 'Steps ' + blank.map(i => i + 1).join(', ') + ' have'; }
 function undoAsked(t) { const m = (t.thread || []).slice(-1)[0]; return t.kind === 'notice' && !!m && m.kind === 'message' && m.text === UNDO && !(m.status || {}).answered; }   // answered: a reply, or the agent confirmed it (handled)
 function buildCard(t) {
   const id = t.id;
@@ -1958,7 +1975,8 @@ function buildCard(t) {
     const cid = 'chat-' + id;
     const chat = h('section', { class: 'chat', 'aria-labelledby': cid + '-h' },
       h('h4', { id: cid + '-h' }, open ? 'Message the agent' : 'Messages', t.created_by ? h('span', { class: 'who' }, ' (' + t.created_by + ')') : null, readTag()),
-      h('ol', { class: 'thread', role: 'log', 'aria-label': 'Messages on this task', hidden: true }));
+      h('ol', { class: 'thread', role: 'log', 'aria-label': 'Messages on this task', hidden: true }),
+      h('p', { class: 'act', hidden: true }, h('i', { 'aria-hidden': 'true' }), h('span')));
     if (open) {
       const cta = h('textarea', { id: cid, rows: '2', placeholder: 'Type a message', 'aria-label': 'Message to the agent', 'aria-describedby': cid + '-s' });
       cta.dataset.saved = '';
@@ -2086,9 +2104,8 @@ function buildCard(t) {
       if (confirmMsg && !window.confirm(confirmMsg)) return;
       if (status === 'done') {                            // pressing Done sends the task to the agent: catch unanswered questions
         const cur = state.tasks.find(x => x.id === id) || t;
-        const blank = cur.steps.map((s, i) => i).filter(i => ((cur.steps[i].choices || []).length && !pickedIdx(cur, i).length && !ownText(cur, i))
-          || (cur.steps[i].approve && !approveDecided(cur, i)));
-        if (blank.length && !window.confirm((blank.length === 1 ? 'Step ' + (blank[0] + 1) + ' has' : 'Steps ' + blank.map(i => i + 1).join(', ') + ' have') +
+        const blank = unanswered(cur);
+        if (blank.length && !window.confirm(noAnswer(blank) +
           ' no answer yet. Mark done anyway? The agent will see ' + (blank.length === 1 ? 'it' : 'them') + ' unanswered.')) return;
       }
       setStatus(card, id, status, label, b);
@@ -2179,6 +2196,25 @@ function patchChat(card, t) {
   log.hidden = !th.length;
   log.scrollTop = log.scrollHeight;
 }
+
+// Whether an agent is working on the open task now (Store.take). Asked every 5 seconds, only while an open task is on screen.
+let actAsked = false;
+async function pollActivity() {
+  if (document.hidden || actAsked) return;
+  const card = $detailBody.querySelector('.card'), line = card && card.querySelector('.chat .act');
+  const t = line && state.tasks.find(x => x.id === card.dataset.id);
+  if (!t) return;
+  if (!['open', 'waiting'].includes(t.status)) { line.hidden = true; return; }
+  actAsked = true;
+  try {
+    const a = await api('/api/tasks/' + t.id + '/activity', undefined, { quiet: true });
+    line.className = 'act ' + a.kind; line.hidden = !a.text;
+    if (line.lastChild.textContent !== a.text) line.lastChild.textContent = a.text;
+  } catch (e) { line.hidden = true; }
+  finally { actAsked = false; }
+}
+setInterval(pollActivity, 5000);
+window.addEventListener('hashchange', () => setTimeout(pollActivity, 300));
 
 // The human opened a task's page: one quiet "read" mark (at most one per task per minute here, and the server keeps the
 // same limit) so their time on a task can be measured. Never asks to sign in; a failure is simply ignored.
@@ -2463,6 +2499,7 @@ function draftKey(id, what) { return (streamOn ? 'air:' : '') + id + ':' + what;
 function keepDraft(key, text, more) {
   if (text && !looksSecret(text)) drafts.set(key, { sig: '', ...more, text }); else if (!drafts.delete(key)) return;
   try { drafts.size ? sessionStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(drafts))) : sessionStorage.removeItem(DRAFTS_KEY); } catch (e) {}
+  markTyped();
 }
 // Words shown beside a step or in a notice are kept under a name of their own, so a new edit of that step does not replace them.
 function holds(whole, part) { return ('\n\n' + whole + '\n\n').includes('\n\n' + part + '\n\n'); }
@@ -2893,15 +2930,12 @@ document.getElementById('pg-next').addEventListener('click', () => stepFocus(1))
 const $help = document.getElementById('help');
 document.getElementById('help-open').addEventListener('click', () => $help.showModal());
 document.getElementById('sign-out').addEventListener('click', async () => {
-  const halfAsks = () => { try { return Object.keys(localStorage).filter(k => k.startsWith('ftask-ask-')); } catch (e) { return []; } };
-  if ((drafts.size || halfAsks().length) && !window.confirm('Sign out? What you typed and have not sent or approved is dropped.')) return;
+  if (halfTyped() && !window.confirm('Sign out in every tab of this browser? What you typed and have not sent or approved is dropped.')) return;
   try { await api('/api/logout', {}, { quiet: true }); }
   catch (e) { toast('Could not sign out: ' + e.message); return; }
-  setSession(''); drafts.clear();                         // leave nothing of theirs in this browser
-  try {
-    sessionStorage.removeItem(DRAFTS_KEY); sessionStorage.setItem(OUT_KEY, '1');
-    for (const k of halfAsks()) localStorage.removeItem(k);
-  } catch (e) {}
+  setSession(''); forgetTyped();
+  try { for (const k of Object.keys(localStorage)) if (k.startsWith('ftask-ask-') || k.startsWith(TYPED)) localStorage.removeItem(k); } catch (e) {}
+  try { localStorage.setItem(OUT_KEY, Date.now() + '-' + Math.random()); } catch (e) {}      // the other tabs too
   location.replace('/');
 });
 document.getElementById('help-close').addEventListener('click', () => $help.close());
@@ -2947,7 +2981,9 @@ setInterval(() => { /* keep the "x min ago" labels fresh for idle cards */
   document.querySelectorAll('.foot time').forEach(el => { if (!isBusy(el.closest('.card'))) el.textContent = ago(el.getAttribute('datetime')); });
 }, 60000);
 $detailBody.addEventListener('focusout', () => { setTimeout(render, 700); });
-load().catch(e => { setConn(false); $empty.hidden = false; $empty.textContent = 'Could not load tasks: ' + e.message; });
+markTyped();
+const bare = !location.hash && !location.search;           // the board's plain address: it opens where they chose (Your defaults on the Ask page)
+load().then(() => { if (bare && !location.hash && !streamOn && AGENT.open_on === 'ask') location.replace('/x/ask'); }).catch(e => { setConn(false); $empty.hidden = false; $empty.textContent = 'Could not load tasks: ' + e.message; });
 })();
 </script>
 </body>

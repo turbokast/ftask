@@ -15,8 +15,10 @@ Since 0.3 the board also does the other half of working with agents:
 * **Approve the exact text.** An email, post or reply is shown word for word; you approve it, edit it in place, or refuse.
   `ftask approved` hands the agent that text and nothing else.
 * **Messages both ways.** Write to the agent on any open task; it answers in the task's thread (`ftask reply`).
-* **Ask page.** Type or dictate a request on your phone; it becomes a task for the agent that owns that product (it reaches
-  an idle agent through the push hook below).
+* **Ask page.** Type or dictate a request on your phone; it becomes a task for your agents. Choose who does it, with which model
+  and effort, or set defaults by kind of work once ([who picks it up](#who-picks-up-an-ask)).
+* **See who is on it.** An agent says when it starts (`ftask take`): the board shows its name and what it is doing, and no other
+  agent starts the same work.
 * **Your time, measured.** Each task records the agent's estimate beside the time you really spent (`ftask stats`).
 * **Works with MCP clients.** `ftask mcp` gives Codex, Cursor and other agents the board as tools.
 * **Only you can answer.** Your answers, ticks and Done are recorded only from the board after you sign in with a
@@ -79,6 +81,7 @@ Requires Python 3.9+ on Linux or macOS. (Windows is not supported yet.)
 | Ask you a question you answer with one tap | `--step "Which day?" --choice "Sunday (recommended)" --choice "Monday"` |
 | Get a text approved word for word, then send only that | `--step "Approve this email" --value "..." --approve --to sam@example.com`, then `ftask approved KEY 1 --text-only` |
 | Answer a message you wrote on a task | `ftask reply KEY "text"` |
+| Say it is working on something you asked for, so no other agent starts it | `ftask take KEY --step "what it is doing"` |
 | Confirm it acted on what you did | `ftask handled KEY "what it did"`; `ftask unhandled` lists what nobody confirmed |
 | Tell you it decided something small for you | `--kind notice --title "Done for you: ..."` (created already done) |
 
@@ -119,6 +122,21 @@ The rules an agent should follow come with the server, so no snippet is needed. 
 may not find `ftask`: give it the full path (`which ftask`). The tools cover the agent's side only: no tool can answer,
 approve, tick or press Done as you, and none can set a shell command. See
 [docs/REFERENCE.md, MCP server](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#mcp-server).
+
+## Who picks up an ask?
+
+An answer to a card goes back to the agent that put the card up. An ask from the Ask page belongs to nobody yet:
+
+* **Who does it** on the Ask page names an agent, and under *Model and effort* what it should use. Under **Change your defaults** you
+  set this once for each kind of work, for example research to Antigravity and reviews to Codex. An ask left on *Default* carries
+  that list, and the agent that reads it judges which kind it is.
+* Every agent that looks at the ask is told your choice. It is an instruction, not a lock: an agent meant to leave it alone could still
+  take it. A window that is already open cannot change its own model.
+* The first agent to run `ftask take` has it. Others are refused until it has been quiet for 15 minutes.
+* An agent has to look. It does when it starts (the snippet tells it to), or when a
+  [push hook](#push-human-replies-to-the-agent-that-owns-the-task) wakes it.
+
+ftask does not know how much of a plan or quota you have left, so it cannot choose an agent by that.
 
 ## On your phone
 
@@ -186,7 +204,7 @@ ftask service uninstall
 
 | | Linux | macOS |
 | --- | --- | --- |
-| Database, uploaded and attached files, hook log | `~/.local/share/ftask/` (`$XDG_DATA_HOME`) | `~/Library/Application Support/ftask/` |
+| Database, uploaded and attached files, sign-ins (hashes only), hook log | `~/.local/share/ftask/` (`$XDG_DATA_HOME`) | `~/Library/Application Support/ftask/` |
 | Settings, pointer files, passphrase hash (always in `~/.config/ftask/`) | `~/.config/ftask/` (`$XDG_CONFIG_HOME`) | `~/Library/Application Support/ftask/` |
 | Hooks | `~/.config/ftask/hooks/` | `~/Library/Application Support/ftask/hooks/` |
 
@@ -196,13 +214,15 @@ consistent copy.
 ## Security
 
 The board binds `127.0.0.1` by default. It shows tasks only after you sign in with your passphrase (stored as a scrypt hash
-in a `0600` file), and every change needs that session: the page keeps it in the tab and sends it in a header. An
+in a `0600` file), and every change needs that session: the page keeps it in the browser and sends it in a header. A sign-in
+lasts until 24 hours pass without use, in every tab and over a restart of the board; **Sign out** in the menu ends it in every tab
+(close a file you opened in a tab of its own yourself). An
 HttpOnly, SameSite=Strict cookie with a separate, read-only token keeps links signed in: file downloads, the Ask page and
 plugin pages. Browsers send `localhost` cookies to every port, so a server of somebody else's on this machine that you visit
 could receive it and open those same links (your files and asks) until you sign out; it cannot read the task list or change
 anything. An approval or answer counts only for the text that was on your screen: if an agent changed the step meanwhile, the
 board refuses the click and shows you the new text, and a decision you already made is withdrawn when its text, link, recipient
-or subject changes. Form posts on the Ask page need a token the board hands only to the signed-in tab. Five wrong passphrases lock
+or subject changes. Form posts on the Ask page need a token the board hands only to the signed-in browser. Five wrong passphrases lock
 the address they came from, longer each time (up to an hour); one guesser on another address cannot lock you out (only a
 flood from many addresses pauses sign-in for everyone), and a
 program on the same machine (or anything behind `tailscale serve`, which shows one address) shares yours. It refuses foreign `Host` headers (DNS rebinding, also with

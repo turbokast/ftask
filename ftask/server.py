@@ -15,7 +15,7 @@ Security model (it listens on localhost):
   * plugin form posts (/x/<mount>/...): Host, a positive same-origin Origin/Referer, the session COOKIE, a per-session form token,
     form content type and a body limit (plugins.MAX_FORM_BYTES). The form token is an HMAC with a server secret that is
     never served; pages carry an empty field and the board's one small script (FORM_JS) fills it from /api/form-token,
-    which answers only to the session HEADER (from the tab's sessionStorage), never to the cookie
+    which answers only to the session HEADER (from the browser's localStorage), never to the cookie
   * the Ask page (/x/ask, ftask/ask.py): the same gates as a plugin form post; its own script and FORM_JS are allowed by one nonce
   * strict CSP, no CORS headers, no external resources
   * chat messages, task notes and own answers are refused when they look like a credential (store.py, redact.looks_like_credential)
@@ -51,6 +51,7 @@ from . import frame as frame_mod
 from . import multipart as mp
 from . import plugins as pl
 from . import redact
+from . import routing
 from . import settings
 from . import store as st
 
@@ -78,6 +79,7 @@ ACTOR = auth.FOUNDER
 PLUGIN_ROUTE = re.compile(r"/x/([a-z][a-z0-9-]{0,30})(/[A-Za-z0-9/_.-]*)?")
 PLUGIN_HEADERS = {"Content-Security-Policy": pl.CSP, "Referrer-Policy": "same-origin"}  # same-origin: a form POST still names its Origin
 SESSION_HEADER = "X-Ftask-Session"
+COOKIE_AGE = 30 * 86400         # how long a browser keeps the cookie; how long it opens anything is up to auth.SESSION_TTL
 SESSION_COOKIE = "ftask_session"  # the session's separate READ-ONLY token, for reads a page cannot add a header to (downloads, /x/ pages)
 # Reads anyone may make.
 # The page shell carries no task text; version is a number; session, csrf and config hold nothing about the work.
@@ -85,28 +87,55 @@ OPEN_READS = frozenset({"/", "/index.html", "/api/version", "/api/session", "/ap
 SIGN_IN_PAGE = pl.error_page("Sign in first", "Sign in on the board first (the link at the top), then open this link again.").encode("utf-8")
 FORM_REFUSED = ("The form was too old or not from this board. Open the board in this tab (sign in if it asks), "
                 "then open this page again and retry.")
-# The one script on plugin and Ask pages: puts this session's form token in every form. The token comes from /api/form-token,
-# which answers only to the session token this tab keeps in sessionStorage (ui.html, SESSION_KEY), never to the cookie.
+# On every framed /x/ page: Sign out in another tab leaves a mark (ui.html, OUT_KEY), and nothing of theirs stays on this page or in
+# this tab, at once or when it wakes. It reads and removes what the browser holds and asks the board nothing.
+OUT_JS = r"""(() => {
+  const mark = () => { try { return localStorage.getItem('ftask_out') || ''; } catch (e) { return ''; } }, seen = mark();
+  const left = () => { if (mark() === seen) return; for (const f of document.forms) f.reset(); document.body.hidden = true;
+    try { sessionStorage.removeItem('ftask_drafts'); } catch (e) {} location.replace('/'); };
+  for (const e of ['storage', 'pageshow', 'focus']) addEventListener(e, left);
+  document.addEventListener('visibilitychange', left);
+})();"""
+# On Ask pages and plugin pages with a form: puts this session's form token in every form. The token comes from /api/form-token,
+# which answers only to the session token this browser keeps in localStorage (ui.html, SESSION_KEY), never to the cookie.
 FORM_JS = r"""(() => {
-  let tok = '';
-  const note = f => { if (f.querySelector('.pf-form-err')) return; const p = document.createElement('p');
+  let tok = '', out = false, fresh = false, busy = false;
+  const sent = new WeakMap();                             // a form that was sent, and with which button: until they change it or come back to it
+  const note = f => { const p = f.querySelector('.pf-form-err') || document.createElement('p');
     p.className = 'err pf-form-err'; p.setAttribute('role', 'alert');
-    p.textContent = 'This tab is not signed in, so it cannot send. Open the board in this tab, sign in, then come back.'; f.prepend(p); };
+    p.textContent = out ? 'You are not signed in, so this cannot be sent. Sign in on the board, in this tab or another one, then send it again.'
+      : 'The board did not answer, so this was not sent. Try again in a moment.'; f.prepend(p); };
   const fill = () => { document.documentElement.dataset.ftoken = tok; for (const i of document.querySelectorAll('input[name=_ftoken]')) i.value = tok;
     if (tok) document.dispatchEvent(new Event('ftokenready')); };
-  const ready = (async () => {
-    let s = ''; try { s = sessionStorage.getItem('ftask_session') || ''; } catch (e) {}
-    if (s) try { const r = await fetch('/api/form-token', { cache: 'no-store', credentials: 'same-origin', headers: { 'X-Ftask-Session': s } });
-      if (r.ok) tok = (await r.json()).token || ''; } catch (e) {}
+  const get = async () => {
+    let s = ''; try { s = localStorage.getItem('ftask_session') || ''; } catch (e) {}
+    if (!s) { tok = ''; out = true; }
+    else try { const r = await fetch('/api/form-token', { cache: 'no-store', credentials: 'same-origin', headers: { 'X-Ftask-Session': s } });
+      out = r.status === 401; if (r.ok) tok = (await r.json()).token || ''; else if (out) tok = ''; } catch (e) { out = false; }   // no answer: the one we have may still do
     fill(); return tok;
-  })();
+  };
+  get();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) get(); });
+  // words typed in a plugin's form: Sign out in another tab asks before it drops them (ui.html, TYPED); the Ask page keeps its own
+  let words = false;
+  const typed = on => { try { let id = sessionStorage.getItem('ftask_tab'); if (!id) sessionStorage.setItem('ftask_tab', id = Date.now() + '-' + Math.random());
+    on ? localStorage.setItem('ftask-typed-' + id + ':form', Date.now()) : localStorage.removeItem('ftask-typed-' + id + ':form'); } catch (e) {} };
+  for (const n of ['input', 'change']) document.addEventListener(n, e => { const f = e.target.form; if (!f) return; sent.delete(f);
+    if (!f.dataset.draft && f.querySelector('input[name=_ftoken]')) typed(words = true); });
+  addEventListener('pagehide', () => typed(false));
+  addEventListener('pageshow', e => { if (e.persisted && words) typed(true); if (e.persisted) for (const f of document.forms) sent.delete(f); });
   document.addEventListener('submit', e => {
     const f = e.target, i = f.querySelector && f.querySelector('input[name=_ftoken]');
     if (!i) return;
-    if (tok) { i.value = tok; return; }
-    e.preventDefault(); e.stopPropagation();
-    ready.then(t => { if (t) { i.value = t; f.requestSubmit ? f.requestSubmit() : f.submit(); } else note(f); });
+    if (fresh) { fresh = false; i.value = tok; return; }
+    e.preventDefault(); e.stopPropagation();              // a new token for every send: the board may have restarted since the page was opened
+    const by = e.submitter, was = sent.get(f);
+    if (busy || (was && was.by === by && (Date.now() - was.at < 2000 ||       // a double press; later they may mean it
+      !window.confirm('This was sent already, and the answer may still be on its way. Send it again?')))) return;
+    busy = true;
+    get().then(t => { busy = false; if (!t) return note(f); fresh = true; f.requestSubmit ? f.requestSubmit(by) : f.submit(); fresh = false; });
   }, true);
+  document.addEventListener('submit', e => { if (!e.defaultPrevented) sent.set(e.target, { by: e.submitter, at: Date.now() }); });   // it really goes
 })();"""
 
 
@@ -114,14 +143,13 @@ _FTOKEN_FIELD = re.compile(r"""name\s*=\s*["']?_ftoken\b""", re.I)
 
 
 def _with_form_js(body: str, nonce: str, own_script: bool = False):
-    """A plugin or Ask page with a form token field gets FORM_JS (allowed by the nonce); returns the page and its CSP.
+    """Every framed page gets OUT_JS, and one with a form token field FORM_JS too (allowed by the nonce); returns the page and its CSP.
     own_script: the page has its own script with this nonce (the Ask page), so the CSP allows the nonce either way."""
     has_form = bool(_FTOKEN_FIELD.search(body))
-    if has_form:
-        tag = '<script nonce="%s">%s</script>' % (nonce, FORM_JS)
-        i = body.lower().rfind("</body>")
-        body = body[:i] + tag + body[i:] if i >= 0 else body + tag
-    return body, pl.CSP + (f"; script-src 'nonce-{nonce}'; connect-src 'self'" if has_form or own_script else "")
+    tag = '<script nonce="%s">%s</script>' % (nonce, OUT_JS + ("\n" + FORM_JS if has_form else ""))
+    i = body.lower().rfind("</body>")
+    body = body[:i] + tag + body[i:] if i >= 0 else body + tag
+    return body, pl.CSP + (f"; script-src 'nonce-{nonce}'" + ("; connect-src 'self'" if has_form or own_script else ""))
 
 
 class _SessionEnded(Exception):
@@ -129,7 +157,7 @@ class _SessionEnded(Exception):
 
 
 class App:
-    def __init__(self, db_path, host="127.0.0.1", allow_hosts=(), max_upload=None):
+    def __init__(self, db_path, host="127.0.0.1", allow_hosts=(), max_upload=None, sessions_file=None):
         self.store = st.Store(db_path)
         if max_upload is None:
             try:
@@ -139,7 +167,7 @@ class App:
         self.max_upload = max_upload
         self.token = secrets.token_urlsafe(32)          # the CSRF token: public (/api/csrf), so it proves nothing alone
         self.form_secret = secrets.token_bytes(32)      # keys the form tokens; never served
-        self.sessions = auth.Sessions(generation=auth.generation)
+        self.sessions = auth.Sessions(generation=auth.generation, path=sessions_file)
         self.note_lock = threading.Lock()
         self.notes_added = collections.deque(maxlen=500)      # marks of the streaming-mode notes already stored (see the note route)
         self.ui = load_ui()
@@ -439,7 +467,7 @@ class Handler(BaseHTTPRequestHandler):
             # streaming mode known to the server (?stream=1 or the cookie): the page starts on air, and fetches its (masked) list
             # itself. The list is never in the page: this address answers to the cookie, which other local servers receive.
             html = html.replace("__SECURE__", "")
-            html = html.replace("__AGENTCFG__", json.dumps(settings.public()).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+            html = html.replace("__AGENTCFG__", json.dumps({**settings.public(), "open_on": routing.defaults(self.app.store)["open_on"]}).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
             html = html.replace("__STREAM__", ' data-stream="1"' if self.stream else "")
             html = html.replace("__PLUGINS__", self.app.plugins.nav_html())
             csp = (
@@ -474,6 +502,12 @@ class Handler(BaseHTTPRequestHandler):
             if not link:
                 return self._error(404, "not found", "NotFound")
             return self._send(302, b"", "text/plain", {"Location": link})
+        m = re.fullmatch(r"/api/tasks/([^/]+)/activity", path)
+        if m:  # is an agent working on it now (Store.take); on air only that one is, never which or on what
+            a = ask.act_of(s, s.get(m.group(1)))
+            if self.stream and a:
+                a["text"] = "An agent is working on it" if a["kind"] == "working" else "An agent started on this, but has gone quiet"
+            return self._json(200, {"kind": a.get("kind", ""), "text": a.get("text", "")})
         m = re.fullmatch(r"/api/tasks/([^/]+)", path)
         if m:
             t = s.get(m.group(1))
@@ -530,6 +564,8 @@ class Handler(BaseHTTPRequestHandler):
         sub = sub.rstrip("/")
         if sub == "/live":
             return self._json(200, ask.live(s, "", token))
+        if sub == "/defaults":
+            return self._ask_page(200, ask.defaults_page(s, token, saved=query.get("saved", [""])[0] == "1"))
         if sub.endswith(("/send", "/move")):      # a reload of a page that came back from a refused form
             return self._send(303, b"", "text/html; charset=utf-8", {**PLUGIN_HEADERS, "Location": "/x/ask" + sub.rsplit("/", 1)[0]})
         m = self.ASK_ROUTE.fullmatch(sub)
@@ -555,12 +591,19 @@ class Handler(BaseHTTPRequestHandler):
         plugin form has passed. A refusal shows the page again with their words still in the box."""
         s, one = self.app.store, lambda k: (form.get(k) or [""])[0]
         m = self.ASK_ROUTE.fullmatch(sub)
-        ref, action = ("", "new") if sub == "/send" else m.groups() if m else ("", None)
+        ref, action = ("", "new") if sub == "/send" else ("", "defaults") if sub == "/defaults" else m.groups() if m else ("", None)
+        want = {k: one(k) for k in ("who", "model", "effort")}
         go = lambda where: self._send(303, b"", "text/html; charset=utf-8", {**PLUGIN_HEADERS, "Location": where})  # noqa: E731
         nonce = secrets.token_urlsafe(16)
         try:
+            if action == "defaults":
+                try:
+                    ask.save_defaults(s, one)
+                except st.ValidationError as e:
+                    return self._ask_page(400, ask.defaults_page(s, "", one, str(e)))
+                return go("/x/ask/defaults?saved=1")
             if action == "new":
-                t = ask.create(s, one("text"), one("line"), files or (), one("nonce"))
+                t = ask.create(s, one("text"), one("line"), files or (), one("nonce"), want)
                 return go(f"/x/ask/{t['id']}?sent=new")
             if action in ("send", "move", "read"):
                 ask.get(s, ref)        # an ask, not any other task
@@ -577,7 +620,7 @@ class Handler(BaseHTTPRequestHandler):
         except st.FtaskError as e:
             msg = str(e) + (" Add your files again before you send it." if files else "")
             token = ""
-            page = (ask.home(s, token, nonce, one("text"), one("line"), msg, one("nonce")) if action == "new"
+            page = (ask.home(s, token, nonce, one("text"), one("line"), msg, one("nonce"), want) if action == "new"
                     else ask.thread(s, ref, token, nonce, one("text"), msg))
             return self._ask_page(400, page, nonce)
         return self._ask_page(404, pl.error_page("Not found", "No such page on this board."))
@@ -705,7 +748,7 @@ class Handler(BaseHTTPRequestHandler):
         gets). Secure when reached by name (Tailscale serves it over HTTPS)."""
         host = (self.headers.get("Host") or "").split(":")[0].lower()
         secure = "" if host in ("127.0.0.1", "localhost", "::1", "[::1]") else "; Secure"
-        self._cookie_out = (f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict{secure}" if token else
+        self._cookie_out = (f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={COOKIE_AGE}{secure}" if token else
                             f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
 
     def _read_ok(self) -> bool:
@@ -1024,17 +1067,17 @@ class Server(ThreadingHTTPServer):
         super().server_close()
 
 
-def make_server(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload=None) -> Server:
+def make_server(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload=None, sessions_file=None) -> Server:
     if ":" in host:
         Server.address_family = __import__("socket").AF_INET6
     srv = Server((host, port), Handler)
-    srv.app = App(db_path, host, allow_hosts, max_upload)  # type: ignore[attr-defined]
+    srv.app = App(db_path, host, allow_hosts, max_upload, sessions_file)  # type: ignore[attr-defined]
     return srv
 
 
 def serve(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload=None) -> int:
     try:
-        srv = make_server(db_path, host, port, allow_hosts, max_upload)
+        srv = make_server(db_path, host, port, allow_hosts, max_upload, auth.sessions_path(db_path, port, host))
     except OSError as e:
         print(f"ftask: cannot listen on {host}:{port}: {e}", file=sys.stderr)
         if e.errno == errno.EADDRINUSE:

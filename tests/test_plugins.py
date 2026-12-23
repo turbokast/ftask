@@ -57,7 +57,7 @@ class PluginPageTests(TempDbCase):
         self.assertIn("demo page sub=/today q=hi", body)
         csp = h["Content-Security-Policy"]
         self.assertIn("default-src 'none'", csp)
-        self.assertNotIn("script-src", csp)
+        self.assertRegex(csp, r"script-src 'nonce-[^' ]+'$")          # the board's sign-out script, never the plugin's own
         self.assertEqual(h["X-Frame-Options"], "DENY")
 
     def test_streaming_mode_hides_it(self):

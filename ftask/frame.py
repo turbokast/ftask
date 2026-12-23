@@ -4,8 +4,8 @@ A plugin answers with a whole HTML document of its own. The board keeps its cont
 the same shell as the board itself: the brand, the views and every plugin tab (a sidebar on a desk, a top bar on a tablet, a
 bottom tab bar on a phone), the shared theme (theme.css: fonts and design tokens) and one set of content rules that give the
 plugin's tables, cards, buttons, forms, chips and tab rows the board's look. Plugin pages may run no script of their own
-(their CSP), so the frame has none either: plain links only. (server.py adds one nonce script, FORM_JS, to a page that has a
-form token field.)
+(their CSP), so the frame has none either: plain links only. (server.py adds the board's own nonce script: OUT_JS to every page, FORM_JS to
+one that has a form token field.)
 
 frame(page_html, mount, plugins, sub) -> str. A page that is not a whole document (no <body>) is returned unchanged.
 """
@@ -75,6 +75,7 @@ body.pf { margin: 0; background: var(--paper); color: var(--ink); font: 400 var(
   .pf-nav a:hover { background: var(--sunken); color: var(--ink); }
   .pf-nav a[aria-current="page"] { background: var(--surface); box-shadow: var(--shadow-1), inset 0 0 0 1px var(--rule); }
 }
+[hidden] { display: none !important; }
 /* desktop: the board's sidebar */
 @media (min-width: 1180px) {
   body.pf { display: grid; grid-template-columns: 260px minmax(0, 1fr); min-height: 100dvh; }

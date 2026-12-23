@@ -34,12 +34,12 @@ Files:
 Messages:
 
 - While a task is open the human can write to you on it; the message reaches you through `ftask wait --for message`, `ftask show`, or a push hook if one is set up. Answer with `ftask reply <key> "text"` (not only in chat): the reply shows in the task's thread with an unread badge and never changes the task's status.
-- The board's Ask page lets the human start a conversation from scratch; an ask is an ordinary task under the `ask/` key prefix. Answer it with `ftask reply`, then `ftask done` it.
+- The board's Ask page lets the human start a conversation from scratch; an ask is an ordinary task under the `ask/` key prefix. `ftask show` and `ftask unhandled` say who the human wants for it: when that is another agent, leave it alone unless it says you may hand it over. Before you start, run `ftask take <key> --step "what you are doing"` (refused when another agent is on it), and again when you go on after an interim reply: the human sees who is on it. Answer with `ftask reply`, then `ftask done` it.
 
 Check what the human did (do this at session start and before asking again):
 
 - `ftask notes --since 1d` lists tasks the human completed or cancelled and any note they wrote back (`--json` for scripts).
-- `ftask unhandled` lists what is still waiting for an agent: messages they wrote, asks from the Ask page, and closed tasks nobody confirmed. An ask that fits your project is yours: answer it.
+- `ftask unhandled` lists what is still waiting for an agent: messages they wrote, asks from the Ask page, and closed tasks nobody confirmed. An ask that fits your project and is not meant for another agent is yours: take it and answer it.
 - `ftask show <id|key>` shows steps ticked, answers, the note, messages, files and the history; `ftask list --project "<Project>" --status all` shows everything for your project.
 - Treat the human's note, answer or message as an instruction. A task that is `done` is finished: do not re-add it (re-adding the same `--key` leaves it done; only pass `--reopen` if it genuinely needs doing again). Update a task in place by re-running `ftask add` with the same `--key`; ticked steps and notes are kept unless the number of steps changes.
 - When you have acted on something the human did (closed a task, answered, wrote to you), confirm it with `ftask handled <key> "what you did"` ("nothing needed" for an FYI). `ftask unhandled` lists human actions nobody has confirmed yet.

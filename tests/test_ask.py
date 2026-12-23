@@ -328,5 +328,3 @@ class AskHttpTests(AskCase):
     def test_too_many_files(self):
         self.assertGreaterEqual(self.post("/x/ask/send", {"text": "hello there"}, files=[("f%d" % i, b"x") for i in range(ask.MAX_FILES + 1)])[0], 400)
         self.assertEqual(self.asks(), [])
-
-

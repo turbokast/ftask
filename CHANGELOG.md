@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0 - 2026-12-24
+
+* **Choose who does an ask.** The Ask page can name an agent, a model and an effort, and *Your defaults* sets them once for each kind of
+  work. Every agent that reads the ask is told. It is an instruction to the agents, not a lock.
+* **See who is on it.** `ftask take` (`ftask_take` over MCP) shows on the board which agent is working and on what, and refuses a second agent on the
+  same task until the first has been quiet for 15 minutes.
+* **Open on Ask.** The board can open on the Ask page instead of To do (*Your defaults*).
+* **Streaming mode no longer shows your agents' names** beside their messages and in a task's history. In 0.3.0 it did.
+* **A send that was cut off half-way keeps all its files** when you press Send again, also two with the same name and size.
+* `ftask_wait` returns after 25 seconds by default (it was 50), because some clients give up after 30.
+* **You stay signed in.** The board asks for the passphrase after 24 hours without use (it was 8). One sign-in covers every tab of
+  that browser, also one you open later, and restarting the board or the computer no longer signs you out. The board keeps hashes of
+  its sign-ins, never the sign-ins themselves, in a file only you can read beside the database. Updating to this version asks once more.
+* **Sign out works for the whole browser.** Every tab with the board, the Ask page or a plugin page clears at once, and it asks first
+  when any of them has words you have not sent. A file you opened in a tab of its own stays there until you close it.
+* **A form that was open while the board restarted still sends.** The Ask page and plugin pages used to say it was too old. A double
+  press sends a plugin's form once, and a later press of the same button asks before it sends again.
+
 ## 0.3.0 - 2026-12-23
 
 The board grows from "tasks with steps" into the whole loop between you and your agents.

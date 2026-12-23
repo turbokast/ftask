@@ -154,9 +154,9 @@ def main():
                 "; then ".join(describe(k, d) for _, k, d in evs), key, os.environ.get("FTASK_TITLE", ""), tid, tid))
 
     if fresh_ask:
-        text = ("[ftask] The human %s on the board's Ask page (id %s). If it fits what you work on it is yours: run "
-                "`ftask show %s`, answer with `ftask reply %s`, and do it." % (
-                    "; then ".join(describe(k, d) for _, k, d in evs).replace("wrote to you:", "asked:", 1), tid, tid, tid))
+        text = ("[ftask] The human %s on the board's Ask page (id %s). Run `ftask show %s`: if it fits what "
+                "you work on and is not meant for another agent it is yours. Then `ftask take %s`, do it, and answer with `ftask reply %s`." % (
+                    "; then ".join(describe(k, d) for _, k, d in evs).replace("wrote to you:", "asked:", 1), tid, tid, tid, tid))
 
     sent_to = push(owner, text)
     if not sent_to:

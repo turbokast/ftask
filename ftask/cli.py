@@ -15,7 +15,7 @@ from . import auth
 from . import budget as bg
 from . import files as fs
 from . import lines as ln
-from . import settings
+from . import routing, settings
 from . import store as st
 
 PROG = "ftask"
@@ -330,6 +330,10 @@ def _fmt_task(t, events):
     L.append("            " + " | ".join(meta))
     if t["why"]:
         L.append(f"why:        {t['why']}")
+    if t.get("who"):
+        L.append(f"who does it: {t['who']}")
+    if t.get("taken"):
+        L.append(f"taken by:   {t['taken']['by']}, last sign of life {int(t['taken']['age'] // 60)} min ago" + (f": {t['taken']['step']}" if t["taken"]["step"] else ""))
     if t.get("tried"):
         L.append(f"tried:      {t['tried']}")
     if t.get("call_windows"):
@@ -445,6 +449,9 @@ def cmd_show(store, args):
     except Exception:
         pass  # reading must never fail because the mark could not be written
     events = store.task_events(t["id"])
+    t["who"] = _who(store, t)
+    if "taken" not in t:
+        t["taken"] = store.taken(t["id"])
     if args.json:
         t["events"] = events
         t["measured_seconds"] = st.time_spent(events)
@@ -694,6 +701,23 @@ def cmd_ask_route(store, args):
     return 0
 
 
+def _who(store, t) -> str:
+    """Who the human wants for it, in words. A board elsewhere has said so already."""
+    return t["who"] if "who" in t else routing.advice(store, t)
+
+
+def cmd_take(store, args):
+    who = _actor(args)
+    if not (args.by or os.environ.get("FTASK_BY") or st.agent_session()):       # "shop/claude" worked out from the folder is every Claude in that folder
+        raise UsageError("say who you are, so that no other agent starts the same work: --by <project>/<agent>, or set FTASK_BY")
+    r = store.take(args.ref, args.step, actor=who)
+    print(f"{r['task']['id']} is yours; the human sees that you are on it" + (f" ({r['from']} had it and went quiet)" if r["from"] else ""))
+    who = _who(store, store.get(args.ref))
+    if who:
+        print(who)
+    return 0
+
+
 def cmd_handled(store, args):
     text = " ".join(args.text) if args.text != ["-"] else sys.stdin.read()
     r = store.add_handled(args.ref, text, actor=_actor(args))
@@ -711,6 +735,8 @@ def cmd_unhandled(store, args):
             raise st.ValidationError("--older-than takes a duration like 30m, 2h, 1d")
         older = int(m.group(1)) * st._REL_UNITS[m.group(2)]
     rows = store.unhandled(since, older)
+    for r in rows:
+        r["who"] = _who(store, r)
     if args.json:
         _out(rows)
         return 0
@@ -722,6 +748,11 @@ def cmd_unhandled(store, args):
         print(f"{r['id']}  [{r['status']}]  {r['project']}: {r['title']}" + (f"  <{r['key']}>" if r["key"] else ""))
         print(f"  human {what} at {r['founder_at']} (seq {r['founder_seq']}); by {r['created_by']}; "
               f"owner cwd {r['owner'].get('cwd', '?')}")
+        who = _who(store, r)
+        if who:
+            print(f"  who does it: {who}")
+        if r["taken"] and r["taken"]["age"] < st.TAKEN_S:
+            print(f"  taken by {r['taken']['by']} {int(r['taken']['age'] // 60)} min ago: leave it to them")
     return 0
 
 
@@ -1287,6 +1318,16 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
     p.add_argument("ref", metavar="ID|KEY")
     p.add_argument("text", nargs="+", metavar="TEXT", help="reply text ('-' reads stdin)")
     p.set_defaults(func=cmd_reply)
+
+    p = sub.add_parser("take", parents=[by], formatter_class=raw,
+        help="say you are working on something the human asked for, and on what",
+        description="Before you start on an ask: the human sees on the board who is on it and what you are doing, and no other agent starts the "
+                    "same work. Refused while another agent is on it and has shown a sign of life in the last 15 minutes. Run it again when the "
+                    "step changes, and after an interim reply. `ftask done` or `ftask handled` ends it.",
+        epilog="examples:\n  ftask take ask/3f2a --step \"reading the three quotes\"\n")
+    p.add_argument("ref", metavar="ID|KEY")
+    p.add_argument("--step", default="", metavar="TEXT", help="what you are doing now, in a few plain words")
+    p.set_defaults(func=cmd_take)
 
     p = sub.add_parser("handled", parents=[by], formatter_class=raw,
         help="confirm you acted on the human's close (done/cancelled) or message on a task, and say what you did",

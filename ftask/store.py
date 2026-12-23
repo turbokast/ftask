@@ -317,6 +317,14 @@ MIGRATIONS = [
     );
     CREATE INDEX idx_runs_started ON runs(started_at);
     """,
+    # v10: what the human set on the board itself (routing.py): one JSON value per name. Additive.
+    """
+    CREATE TABLE prefs (
+        name  TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        at    TEXT NOT NULL
+    );
+    """,
 ]
 RUN_KINDS = ("seat", "worker", "responder", "other")
 CLAIM_HEARTBEAT_MIN = 90   # any event by the claim holder keeps its claim for at least this long
@@ -1106,12 +1114,22 @@ def row_to_event(r: sqlite3.Row) -> dict:
 VIA: contextvars.ContextVar = contextvars.ContextVar("ftask_via", default=None)
 
 
+AGENT_SESSION: contextvars.ContextVar = contextvars.ContextVar("ftask_agent_session", default=None)     # set where one process serves several agents
+
+
+def agent_session() -> str:
+    """What tells this agent from another that goes by the same name: the id of its session, "" when it has none. It is kept in the
+    `session` column of its events, which no event, task or `taken` that is read back includes."""
+    said = AGENT_SESSION.get()
+    return said if said is not None else next((os.environ[k] for k in ("FTASK_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID") if os.environ.get(k)), "")
+
+
 def _event(conn, task_id, actor, kind, detail=None, at=None):
     detail = dict(detail or {})
     if VIA.get() and _actor(actor) == "founder":
         detail["via"] = VIA.get()
     who = _actor(actor)
-    session = None if who == "founder" else (os.environ.get("CLAUDE_CODE_SESSION_ID") or None)
+    session = None if who == "founder" else (agent_session() or None)
     cur = conn.execute(
         "INSERT INTO events(task_id, at, actor, kind, detail, session) VALUES (?,?,?,?,?,?)",
         (task_id, at or now(), who, kind, json.dumps(detail, ensure_ascii=False), session),
@@ -1337,6 +1355,43 @@ FINAL_HOWS = ("pushed", "opened")   # it is in an agent's window: a later `held`
 ASK_QUIET_S = 90 * 60           # an open ask with no word from its agent for this long is chased again
 
 
+TAKEN_S = 15 * 60               # an agent that took a task and gave no sign of life on it for this long no longer keeps it from others
+TAKEN_STEP = 110
+
+
+def _same_agent(session, name, other_session, other_name) -> bool:
+    """By the session when either of the two has one, else by the name."""
+    return session == other_session if session or other_session else name == other_name
+
+
+def _taken(c, task_id):
+    """Who has started on a task (Store.take), or None: nobody, it was closed since, or that agent has confirmed it (handled).
+    Only what that same agent did counts as its sign of life, its answer or its end; `replied`: it has written to the human since."""
+    r = c.execute("SELECT seq, actor, detail, session FROM events WHERE task_id=? AND kind='taken' ORDER BY seq DESC LIMIT 1", (task_id,)).fetchone()
+    if not r:
+        return None
+    at, replied = "", False
+    for e in c.execute("SELECT at, actor, kind, session FROM events WHERE task_id=? AND seq>=? ORDER BY seq", (task_id, r["seq"])):
+        if e["kind"] in ("done", "cancelled"):
+            return None
+        if e["actor"] == "founder" or e["actor"].startswith("board/") or not _same_agent(e["session"] or "", e["actor"], r["session"] or "", r["actor"]):
+            continue
+        if e["kind"] == "handled":
+            return None
+        at, replied = max(at, e["at"]), replied or e["kind"] == "reply"
+    return {"by": r["actor"], "session": r["session"] or "", "step": json.loads(r["detail"] or "{}").get("step", ""), "replied": replied,
+            "age": max(0.0, (datetime.now(timezone.utc) - _parse_at(at)).total_seconds())}
+
+
+def _taken_out(t):
+    """As the board and other agents may see it: without the session."""
+    return t and {k: v for k, v in t.items() if k != "session"}
+
+
+def is_ask_key(key) -> bool:
+    return (key or "").startswith(settings.ask_prefix())
+
+
 def _threads(c, task_ids=None) -> dict:
     """The chat on each task (or only on `task_ids`), from the events table: {task_id: {"thread": [...], "unread_replies": n}}.
 
@@ -1396,6 +1451,14 @@ def _threads(c, task_ids=None) -> dict:
 
 
 _NO_THREAD = {"thread": [], "unread_replies": 0}
+
+
+def _with_wanted(c, t) -> dict:
+    """What only an ask has: who the human wants to do it (`wanted`: agent, model, effort), or None."""
+    if is_ask_key(t["key"]):
+        w = c.execute("SELECT detail FROM events WHERE task_id=? AND kind='wanted' ORDER BY seq DESC LIMIT 1", (t["id"],)).fetchone()
+        t["wanted"] = (json.loads(w["detail"]) if w else None) or None
+    return t
 
 
 def _task(c, r) -> dict:
@@ -1676,7 +1739,7 @@ class Store:
     def get(self, ref) -> dict:
         c = self._conn()
         try:
-            return _task(c, resolve(c, ref))
+            return _with_wanted(c, _task(c, resolve(c, ref)))
         finally:
             c.close()
 
@@ -2519,23 +2582,33 @@ class Store:
     def mark_seen(self, ref, actor) -> bool:
         """An agent read this task (`ftask show`): a `seen` event when a human message is newer than anything an agent has
         read, replied or confirmed since, so the board can show Seen under it. One event per new message, never by the
-        human or the board itself. Returns whether one was written."""
+        human or the board itself. Returns whether one was written. Reading must not wait for this mark: when the database is
+        busy it is left out, and the next read writes it."""
         who = _actor(actor)
         if who == "founder" or str(who).startswith(("board/", "tracker/", "watch/")):   # the board and scripts that only read
             return False
         c = self._conn()
         try:
+            c.execute("PRAGMA busy_timeout=300")
+            t = resolve(c, ref)
+            if not self._unseen(c, t["id"]):
+                return False
             with _Tx(c):
-                t = resolve(c, ref)
-                last = c.execute("SELECT MAX(seq) FROM events WHERE task_id=? AND actor='founder' AND kind='message'",
-                                 (t["id"],)).fetchone()[0]
-                if not last or c.execute("SELECT 1 FROM events WHERE task_id=? AND seq>? AND actor!='founder' AND kind IN "
-                                         "('seen','reply','handled') LIMIT 1", (t["id"], last)).fetchone():
-                    return False
-                _event(c, t["id"], who, "seen", {"upto": last})
-                return True
+                last = self._unseen(c, t["id"])
+                if last:
+                    _event(c, t["id"], who, "seen", {"upto": last})
+                return bool(last)
+        except DatabaseBusy:
+            return False
         finally:
             c.close()
+
+    @staticmethod
+    def _unseen(c, task_id):
+        """The seq of their newest message when no agent has read, answered or confirmed anything since, else None."""
+        last = c.execute("SELECT MAX(seq) FROM events WHERE task_id=? AND actor='founder' AND kind='message'", (task_id,)).fetchone()[0]
+        return last if last and not c.execute("SELECT 1 FROM events WHERE task_id=? AND seq>? AND actor!='founder' AND kind IN "
+                                              "('seen','reply','handled') LIMIT 1", (task_id, last)).fetchone() else None
 
     # ---- the Ask page (ftask/ask.py) ---------------
 
@@ -2589,7 +2662,7 @@ class Store:
                 (prefix, prefix + "\U0010ffff", limit)).fetchall()
             out = []
             for r in rows:
-                t = _task(c, r)
+                t = _with_wanted(c, _task(c, r))
                 t["ask_events"] = self._ask_events(c, t["id"])
                 out.append(t)
             return out
@@ -2604,7 +2677,7 @@ class Store:
     def ask(self, ref) -> dict:
         c = self._conn()
         try:
-            t = _task(c, resolve(c, ref))
+            t = _with_wanted(c, _task(c, resolve(c, ref)))
             t["ask_events"] = self._ask_events(c, t["id"])
             return t
         finally:
@@ -2643,6 +2716,74 @@ class Store:
         if _actor(actor) == "founder":
             raise ValidationError("the actor 'founder' (the human) is reserved for the web board; a reply is written by an agent")
         return self._chat_event(ref, "reply", text, actor, LIMITS["reply"])
+
+    # ---- who does an ask (routing.py), and who has started on it
+
+    def get_pref(self, name):
+        """A setting the human made on the board, or None. One that cannot be read counts as none."""
+        c = self._conn()
+        try:
+            r = c.execute("SELECT value FROM prefs WHERE name=?", (name,)).fetchone()
+            return json.loads(r["value"]) if r else None
+        except ValueError:
+            return None
+        finally:
+            c.close()
+
+    def set_pref(self, name, value) -> dict:
+        c = self._conn()
+        try:
+            with _Tx(c):
+                c.execute("INSERT INTO prefs(name, value, at) VALUES (?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value, at=excluded.at",
+                          (name, json.dumps(value, ensure_ascii=False), now()))
+            return value
+        finally:
+            c.close()
+
+    def set_wanted(self, ref, wanted, actor="founder") -> None:
+        """The agent, model and effort the human chose for an ask: written by the signed-in board only."""
+        if actor != "founder":
+            raise ValidationError("who does an ask is chosen by the human on the board")
+        c = self._conn()
+        try:
+            with _Tx(c):
+                _event(c, resolve(c, ref)["id"], actor, "wanted", wanted)
+        finally:
+            c.close()
+
+    def take(self, ref, step="", actor="cli") -> dict:
+        """An agent says it starts on this task, or what it is doing on it now: a `taken` event {"step"}, shown to the human. Refused
+        while another agent that took it has shown a sign of life on it in the last TAKEN_S, so two do not do the same work. Two sessions
+        that go by one name are two agents (agent_session)."""
+        who, step = _actor(actor), " ".join(_str("step", step or "", LIMITS["step_text"], multiline=True).split())
+        if who == "founder" or str(who).startswith("board/"):
+            raise ValidationError("only an agent takes a task")
+        _refuse_credential(step)
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                if t["status"] in CLOSED:
+                    raise ValidationError(f"this task is already {t['status']}")
+                cur = _taken(c, t["id"])
+                mine = cur and _same_agent(cur["session"], cur["by"], agent_session(), who)
+                if cur and not mine and cur["age"] < TAKEN_S:
+                    other = f"another session of {who}" if cur["by"] == who else cur["by"]
+                    raise ValidationError(f"{other} is working on this (last sign of life {int(cur['age'] // 60)} min ago): leave it, or ask the human")
+                _event(c, t["id"], who, "taken", {"step": step[:TAKEN_STEP]})
+                return {"task": _task(c, t), "from": cur["by"] if cur and not mine else None}
+        finally:
+            c.close()
+
+    def taken(self, ref) -> dict | None:
+        """{"by", "step", "age", "replied"} of the agent that has started on this task and not finished, else None. age: seconds since its last
+        sign of life on it; replied: it has written an answer since it last said what it was doing."""
+        c = self._conn()
+        try:
+            t = resolve(c, ref)
+            return None if t["status"] in CLOSED else _taken_out(_taken(c, t["id"]))
+        finally:
+            c.close()
 
     def add_handled(self, ref, text, actor="cli") -> dict:
         """An agent confirms it acted on the human's latest close (done/cancelled) or message on this task, saying
@@ -2698,7 +2839,8 @@ class Store:
                 out.append({"id": task["id"], "key": task["key"], "project": task["project"], "title": task["title"],
                             "status": task["status"], "created_by": task["created_by"],
                             "founder_seq": r["f_seq"], "founder_kind": r["f_kind"], "founder_at": r["f_at"],
-                            "owner": json.loads(r["f_owner"]) if r["f_owner"] else {}})
+                            "owner": json.loads(r["f_owner"]) if r["f_owner"] else {},
+                            "wanted": _with_wanted(c, dict(task)).get("wanted"), "taken": _taken_out(_taken(c, task["id"])) if task["status"] not in CLOSED else None})
             return out
         finally:
             c.close()

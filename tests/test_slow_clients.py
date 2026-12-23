@@ -96,7 +96,7 @@ class SlowClientTests(TempDbCase):
         s = auth.Sessions(ttl=10, clock=lambda: now[0])
         t = s.create()
         now[0] = 9
-        self.assertTrue(s.known(t) and s.known("", s._cookie_of[t]))
+        self.assertTrue(s.known(t) and s.known("", s._cookie(t)))
         self.assertFalse(s.known("") or s.known("x", "y"))
         now[0] = 11
         self.assertFalse(s.known(t) or s.valid(t))

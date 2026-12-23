@@ -132,7 +132,7 @@ class UnhandledCasesTests(TempDbCase):
         self.assertEqual(keys, ["c/open-close", "c/reply-only", "ask/quiet-one"])
         row = [r for r in s.unhandled() if r["key"] == "c/open-close"][0]
         self.assertEqual(row["founder_kind"], "done")
-        self.assertEqual(set(row), {"id", "key", "project", "title", "status", "created_by",
+        self.assertEqual(set(row), {"wanted", "taken", "id", "key", "project", "title", "status", "created_by",
                                     "founder_seq", "founder_kind", "founder_at", "owner"})
         self.assertEqual(s.unhandled(since="2999-01-01T00:00:00.000Z"), [])
         self.assertEqual(s.unhandled(older_than_s=3600), [r for r in s.unhandled() if r["key"] == "ask/quiet-one"])

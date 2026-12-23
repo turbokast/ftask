@@ -75,6 +75,25 @@ class Client:
         return r["result"]
 
 
+class TakeTests(TempDbCase):
+    NONE = {"CLAUDECODE": "", "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": "", "FTASK_SESSION": ""}
+
+    def test_two_connections_from_one_program_are_two_agents(self):
+        t = st.Store(self.db).upsert({"project": "P", "title": "t", "key": "k"}, actor="x")["task"]["id"]
+        for name in ("shop/agent", ""):                              # one name in the client's settings, or none at all
+            one, two = (Client(self, dict(self.NONE, FTASK_BY=name)) for _ in range(2))
+            for c in (one, two):
+                c.initialize()
+            one.tool("ftask_take", task=t, step="first")
+            self.assertIn("is working on this", two.fails(self, "ftask_take", task=t))
+            two.tool("ftask_handled", task=t, text="not mine")
+            self.assertIn("is working on this", two.fails(self, "ftask_take", task=t))
+            one.tool("ftask_take", task=t, step="second")
+            one.tool("ftask_handled", task=t, text="finished")
+            self.assertEqual(two.tool("ftask_take", task=t)["id"], t)
+            two.tool("ftask_handled", task=t, text="finished too")
+
+
 class ProtocolTests(TempDbCase):
     def test_older_clients_start_with_initialize(self):
         c = Client(self)

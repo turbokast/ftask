@@ -8,8 +8,9 @@ Off unless a config file lists them: $FTASK_PLUGINS_FILE, or plugins.json in the
 
     board_page(sub: str, query: dict[str, list[str]]) -> tuple[int, str]
 
-returning an HTTP status and a whole HTML document. The board serves it at /x/<mount><sub> with a CSP that allows no
-script at all, so a plugin page is plain HTML: links, tables and forms back to itself.
+returning an HTTP status and a whole HTML document. The board serves it at /x/<mount><sub> with a CSP that allows none
+of its scripts, so a plugin page is plain HTML: links, tables and forms back to itself. The board adds one small script of its own to
+every page, which clears it when the human signs out in another tab.
 
 A plugin may also define
 

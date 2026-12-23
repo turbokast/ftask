@@ -4,6 +4,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -157,6 +158,126 @@ class SessionTests(unittest.TestCase):
         s.revoke(token)                                         # signing out ends the cookie with the session
         self.assertFalse(s.valid_cookie(cookie))
 
+    def test_a_session_lasts_at_least_twelve_hours_without_use(self):
+        now = [0.0]
+        s = auth.Sessions(clock=lambda: now[0])
+        token = s.create()
+        now[0] = 12 * 3600 + 60
+        self.assertTrue(s.valid(token))
+
+    def kept(self, now, gen=lambda: (1, 2, 3), **kw):
+        if not hasattr(self, "file"):
+            d = tempfile.TemporaryDirectory()
+            self.addCleanup(d.cleanup)
+            self.file = auth.sessions_path(Path(d.name) / "tasks.db", 4747)
+        return auth.Sessions(clock=lambda: now[0], generation=gen, path=self.file, **kw)
+
+    def test_a_restart_signs_nobody_out_and_the_file_opens_nothing(self):
+        now = [1e9]
+        a = self.kept(now)
+        token = a.create()
+        cookie = a.cookie_for(token)
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+        text = self.file.read_text()
+        self.assertNotIn(token, text)
+        self.assertNotIn(cookie, text)
+        b = self.kept(now)
+        self.assertTrue(b.valid(token) and b.valid_cookie(cookie))
+        self.assertEqual(b.cookie_for(token), cookie)
+        for k, r in json.loads(text)["sessions"].items():
+            self.assertFalse(b.valid(k) or b.valid(r["cookie"]) or b.valid_cookie(k) or b.valid_cookie(r["cookie"]))
+        b.revoke(token)
+        self.assertFalse(self.kept(now).valid(token))                  # signed out stays signed out
+
+    def test_a_restart_keeps_the_idle_time_and_use_reaches_the_file(self):
+        now = [1e9]
+        a = self.kept(now, ttl=5000)
+        token = a.create()
+        now[0] += 4000
+        self.assertTrue(a.valid(token))
+        now[0] += 4000
+        self.assertTrue(self.kept(now, ttl=5000).valid(token))
+        now[0] += 5001
+        self.assertFalse(self.kept(now, ttl=5000).valid(token))
+        token = a.create()
+        now[0] -= 10 ** 6                                               # a clock put back lengthens nothing
+        b = self.kept(now, ttl=5000)
+        now[0] += 5001
+        self.assertFalse(b.valid(token))
+
+    def test_a_clock_put_back_while_running_lengthens_nothing(self):
+        now = [1e9]
+        s = self.kept(now, ttl=5000)
+        token = s.create()
+        now[0] -= 10 ** 6
+        self.assertTrue(s.known(token))
+        now[0] += 5001
+        self.assertFalse(s.valid(token))
+
+    def test_a_new_passphrase_ends_the_kept_sessions_too(self):
+        now, gen = [1e9], [(1, 2, 3)]
+        token = self.kept(now, lambda: gen[0]).create()
+        self.assertTrue(self.kept(now, lambda: gen[0]).valid(token))
+        for other in ((1, 2, 4), None):
+            gen[0] = other
+            self.assertFalse(self.kept(now, lambda: gen[0]).valid(token))
+        gen[0] = (1, 2, 3)
+        self.assertFalse(self.kept(now, lambda: gen[0]).valid(token))   # and they do not come back
+
+    def test_a_damaged_file_or_a_full_disk_only_costs_a_sign_in(self):
+        now = [1e9]
+        self.kept(now)
+        for text in ("", "{", "[]", '{"sessions": {"a": 1}}', '{"sessions": {"a": {"cookie": "b", "until": "x"}}}',
+                     '{"sessions": {"a": {"cookie": "b", "until": ' + "9" * 400 + '}}}', "[" * 200000):
+            self.file.write_text(text)
+            s = self.kept(now)
+            self.assertFalse(s.valid("a") or s.valid_cookie("b"))
+        with mock.patch("tempfile.mkstemp", side_effect=OSError(28, "full")):
+            token = s.create()
+        self.assertTrue(s.valid(token))
+        token = s.create()
+        with mock.patch("tempfile.mkstemp", side_effect=OSError(28, "full")):
+            s.revoke(token)
+        self.assertFalse(self.kept(now).valid(token))                   # signed out, also when that could not be written
+
+    def test_a_session_that_ran_out_stays_over_when_the_clock_goes_back(self):
+        now = [1e9]
+        s = self.kept(now, ttl=100)
+        token = s.create()
+        now[0] += 101
+        self.assertFalse(s.known(token))
+        now[0] -= 60
+        self.assertFalse(s.valid(token) or self.kept(now, ttl=100).valid(token))
+
+    def test_a_sign_out_holds_when_the_folder_lets_nothing_be_written_or_removed(self):
+        now = [1e9]
+        s = self.kept(now)
+        token = s.create()
+        with mock.patch("tempfile.mkstemp", side_effect=OSError(30, "read-only")), mock.patch("os.unlink", side_effect=OSError(13, "no")):
+            s.revoke(token)
+        self.assertFalse(self.kept(now).valid(token))
+
+    def test_boards_on_other_addresses_keep_their_own_file(self):
+        p = [auth.sessions_path("/x/tasks.db", 4747, h).name for h in ("127.0.0.1", "0.0.0.0", "::1", "100.64.0.7")]
+        self.assertEqual(p[0], "tasks.db.sessions-4747.json")
+        self.assertEqual(len(set(p)), 4)
+        self.assertFalse(any("/" in n or ":" in n for n in p))
+
+    def test_a_full_disk_is_not_tried_again_at_every_click_and_a_jumping_clock_lengthens_no_lock(self):
+        now = [1e9]
+        s = self.kept(now)
+        token = s.create()
+        now[0] += 700
+        with mock.patch("tempfile.mkstemp", side_effect=OSError(28, "full")) as tries:
+            for _ in range(5):
+                self.assertTrue(s.valid(token))
+        self.assertEqual(tries.call_count, 1)
+        real = auth.Sessions(path=self.file, max_failures=1)
+        with mock.patch("time.time", return_value=0.0):
+            self.assertTrue(real.begin_attempt("a"))
+            self.assertFalse(real.begin_attempt("a"))
+        self.assertLess(real._locked["a"][0] - time.monotonic(), auth.LOGIN_WINDOW + 1)
+
     def test_a_good_login_clears_the_count(self):
         s = auth.Sessions(max_failures=2)
         s.begin_attempt()
@@ -168,6 +289,45 @@ class SessionTests(unittest.TestCase):
         import pwd
         with mock.patch.dict(os.environ, {"HOME": "/tmp/elsewhere", "FTASK_AUTH_FILE": "/tmp/own.json"}):
             self.assertEqual(auth.auth_path(), paths.config_dir_at(Path(pwd.getpwuid(os.getuid()).pw_dir)) / "founder-auth.json")
+
+
+class RestartTests(TempDbCase):
+    def test_the_served_board_keeps_its_sign_ins_over_a_restart(self):
+        """`ftask serve` twice on one database and one port, as systemd does it."""
+        with socket.socket() as p:
+            p.bind(("127.0.0.1", 0))
+            port = p.getsockname()[1]
+        servers = []
+        real = server.make_server
+
+        def remember(*a, **kw):
+            servers.append(real(*a, **kw))
+            servers[-1].quiet = True
+            return servers[-1]
+
+        def ask(token):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+            try:
+                c.request("GET", "/api/tasks", headers={"X-Ftask-Session": token})
+                return c.getresponse().status
+            finally:
+                c.close()
+        token = None
+        with mock.patch.object(server, "make_server", remember):
+            for run in range(2):
+                t = threading.Thread(target=server.serve, args=(self.db, "127.0.0.1", port), daemon=True)
+                t.start()
+                deadline = time.time() + 20
+                while len(servers) <= run and time.time() < deadline:
+                    time.sleep(0.02)
+                if token is None:
+                    token = servers[0].app.sessions.create()
+                self.assertEqual(ask(token), 200)
+                self.assertEqual(ask("x" + token), 401)
+                servers[run].shutdown()
+                t.join(20)
+                servers[run].server_close()
+        self.assertIsNot(servers[0].app.sessions, servers[1].app.sessions)
 
 
 class CliRefusesFounderTests(AuthFileCase):

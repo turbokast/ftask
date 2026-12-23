@@ -22,7 +22,7 @@ class FirstUseTests(CardCase):
         tab.call("Runtime.enable")
         tab.call("Page.navigate", url=f"http://localhost:{self.srv.server_address[1]}/static-none")
         self.until(tab, "location.port === '%d' && document.readyState === 'complete'" % self.srv.server_address[1])
-        self.ev(tab, f"sessionStorage.setItem('ftask_session', {json.dumps(token)}); true")
+        self.ev(tab, f"localStorage.setItem('ftask_session', {json.dumps(token)}); true")
         tab.call("Page.navigate", url=f"http://localhost:{self.srv.server_address[1]}/{frag}")
         self.until(tab, "document.readyState === 'complete' && !!document.querySelector('.row, .card')")
         return tab, token
@@ -38,7 +38,7 @@ class FirstUseTests(CardCase):
         self.ev(tab, "window.confirm = () => true; document.getElementById('sign-out').click(); true")
         self.until(tab, "!!document.getElementById('signin') && document.getElementById('signin').open")
         self.assertFalse(self.srv.app.sessions.valid(token))
-        self.assertEqual(self.ev(tab, "[sessionStorage.getItem('ftask_drafts'), sessionStorage.getItem('ftask_session'), localStorage.getItem('ftask-ask-new')]"), [None, None, None])
+        self.assertEqual(self.ev(tab, "[sessionStorage.getItem('ftask_drafts'), localStorage.getItem('ftask_session'), localStorage.getItem('ftask-ask-new')]"), [None, None, None])
         self.assertNotIn("Ring the insurer", self.ev(tab, "document.body.innerText"))
 
     def test_sign_out_asks_when_only_an_ask_is_half_typed(self):

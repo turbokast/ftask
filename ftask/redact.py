@@ -424,7 +424,22 @@ def name_looks_like_credential(name) -> bool:
 _PASS_KEYS = {"id", "task_id", "seq", "at", "created_at", "updated_at", "done_at", "note_at", "status", "kind",
               "version", "minutes", "priority", "size", "step", "step_index", "steps_done", "direction", "mime",
               "multi", "upload", "changed", "notified", "index", "done", "ok", "code", "n", "max_upload",
-              "free_bytes", "reserve_bytes", "actor"}
+              "free_bytes", "reserve_bytes"}
+# the values of `kind` that this program itself writes; any other (a kind of work the human named for their defaults) is words
+KNOWN_KINDS = {"decide", "approve", "sign-in", "pay", "call", "console", "read", "post", "do", "notice",       # of a task (store.KINDS)
+               "created", "updated", "note", "step", "answer", "upload", "attached", "detached", "open", "done", "cancelled", "reopened",
+               "waiting", "message", "reply", "delivered", "routed", "seen", "handled", "wanted", "taken", "used", "copied",
+               "claimed", "released", "asked-of", "deferred", "promoted"}
+
+
+def _passes(k, v) -> bool:
+    """May this value go on air as it is? A `step` is a number, except in what an agent says it is doing (Store.take): that is words."""
+    return k in _PASS_KEYS and not (isinstance(v, str) and (k == "step" or (k == "kind" and v not in KNOWN_KINDS)))
+
+
+def on_air_name(who):
+    """Who did it, on air: the human and the board itself by name, any agent only as "agent" (a label can be a name or an address)."""
+    return who if not who or who in ("founder", "human") or not isinstance(who, str) or re.fullmatch(r"board/[a-z-]+", who) else "agent"
 
 
 def redact_file(f: dict, *, names: bool = False) -> dict:
@@ -436,7 +451,7 @@ def redact_file(f: dict, *, names: bool = False) -> dict:
             out[k] = ""
         elif k == "task_key":
             out[k] = MASK if v else v
-        elif k in _PASS_KEYS:
+        elif _passes(k, v):
             out[k] = v
         else:
             out[k] = mask_payload(v, names=names)
@@ -463,7 +478,7 @@ def _redact_steps(steps, names):
                 n[k] = v
             elif k == "brief":              # a call brief names people, numbers and businesses: none of it on air
                 n[k] = {"hidden": True}
-            elif k in _PASS_KEYS:
+            elif _passes(k, v):
                 n[k] = v
             else:
                 n[k] = mask_payload(v, names=names)
@@ -494,7 +509,9 @@ def redact_task(t: dict) -> dict:
             out[k] = [redact_file(f, names=names) for f in v or []]
         elif k == "notify_cmd":
             out[k] = MASK if v else v
-        elif k in _PASS_KEYS:
+        elif k == "thread":
+            out[k] = [mask_payload(dict(m, by=on_air_name(m.get("by"))), names=names) for m in v or []]
+        elif _passes(k, v):
             out[k] = v
         elif k in ("picked", "own"):
             out[k] = v
@@ -561,9 +578,12 @@ def mask_payload(o, *, names: bool = False):
             out["counts"] = counts
             return out
         if "task_id" in o and "kind" in o and "detail" in o:
+            if o["kind"] == "taken":         # on air: that an agent is on it, never which or on what
+                o = dict(o, detail={})
             names = True  # history rows carry no task context, so they get the stricter name handling
         return {k: (MASK if k in ("key", "task_key") and isinstance(v, str) and v
-                    else v if k in _PASS_KEYS and not isinstance(v, (dict, list)) else mask_payload(v, names=names))
+                    else on_air_name(v) if k in ("actor", "note_by", "claimed_by") and not isinstance(v, (dict, list))
+                    else v if _passes(k, v) and not isinstance(v, (dict, list)) else mask_payload(v, names=names))
                 for k, v in o.items()}
     if isinstance(o, str):
         return redact_text(o, names=names)

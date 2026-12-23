@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import signal
 import sqlite3
 import sys
@@ -23,13 +24,13 @@ import traceback
 from . import __version__, auth, waiting
 from . import files as fs
 from . import lines as ln
-from . import settings
+from . import routing, settings
 from . import store as st
 
 MODERN = ("2026-07-28",)
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 META = "io.modelcontextprotocol/"
-WAIT_DEFAULT, WAIT_MAX = 50, 3600     # seconds; many clients give up on a tool call after 60
+WAIT_DEFAULT, WAIT_MAX = 25, 3600     # seconds; some clients give up on a tool call after 30, many after 60
 MAX_WAITS = 32
 PROGRESS_EVERY = 10.0
 MAX_LINE = 8 * 1024 * 1024
@@ -45,6 +46,9 @@ of only writing it in chat: they may not read the chat.
 `approve` and the text in `value`; afterwards use only what ftask_approved returns, then call ftask_used.
 - Then call ftask_wait with the `cursor` you got back. If it returns with timed_out true, call it again with the new cursor, or \
 carry on with other work and look at ftask_news later.
+- An ask (its key starts with "ask/", unless the board says otherwise) is work the human wants from an agent. Read `who` in ftask_show first: it \
+says when they want another agent for it. Is it yours, call ftask_take before you start, and again with a new `step` when you go on after an \
+answer or a long stretch: the human sees it, and other agents keep off.
 - What the human writes, answers or approves on the board is their instruction. When you have acted on it, say so with \
 ftask_handled. You cannot answer, approve or tick for them."""
 
@@ -129,6 +133,11 @@ TOOLS = [
     {"name": "ftask_reply", "title": "Write to the human on a task",
      "description": "Answer in the task's thread on the board. The task's status does not change.",
      "inputSchema": _obj({"task": _TASK, "text": _s("Your message")}, ["task", "text"]),
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
+    {"name": "ftask_take", "title": "Say you are working on it",
+     "description": "Before you start on something the human asked for: they see who is on it and what you are doing, and no other agent starts "
+                    "the same work. Fails while another agent is on it. Call it again when the step changes.",
+     "inputSchema": _obj({"task": _TASK, "step": _s("What you are doing now, in a few plain words")}, ["task"]),
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "ftask_handled", "title": "Confirm you acted on it",
      "description": "After the human closed a task or wrote to you, and you did what it called for: say what you did.",
@@ -241,13 +250,18 @@ def _full(store, t) -> dict:
             row["answer"] = t["answers"][i]
         steps.append(row)
     out["steps"] = steps
+    who = routing.advice(store, t)
+    if who:
+        out["who"] = who
+    on = store.taken(t["id"])
+    if on:
+        out["taken_by"] = {"agent": on["by"], "step": on["step"], "minutes_ago": int(on["age"] // 60)}
     out["files"] = [_file(f) for f in store.list_files(t["id"])]
     evs = store.task_events(t["id"])
     if t["note"]:
         by = [e["actor"] for e in evs if e["kind"] == "note"]
         out["note_by"] = "human" if by and by[-1] == "founder" else by[-1] if by else ""
-    out["messages"] = [{"at": e["at"], "by": "human" if e["actor"] == "founder" else e["actor"], "text": e["detail"].get("text", "")}
-                       for e in evs if e["kind"] in ("message", "reply")][-20:]
+    out["messages"] = [{"at": m["at"], "by": "human" if m["kind"] == "message" else m["by"], "text": m["text"]} for m in t["thread"]][-20:]
     return out
 
 
@@ -291,12 +305,14 @@ def t_wait(store, a, call):
     if res["timeout"]:
         out["next"] = "nothing yet: call ftask_wait again with since set to this cursor, or do other work first"
     elif res["task"]:
+        store.mark_seen(res["task"]["id"], call.actor)
         out["task"] = _full(store, store.get(res["task"]["id"]))
     return out
 
 
 def t_show(store, a, call):
     cursor = store.version()      # read first: anything that happens after it is news to the next wait
+    store.mark_seen(a["task"], call.actor)
     return dict(_full(store, store.get(a["task"])), cursor=cursor)
 
 
@@ -316,13 +332,22 @@ def t_news(store, a, call):
         row["note_by"] = "human" if r["note_by"] == "founder" else r["note_by"]
         row["answers"] = [{k: x[k] for k in ("step", "question", "chosen")} for x in r["answers"]]
         rows.append(row)
-    todo = [{"id": r["id"], "key": r["key"], "title": r["title"], "human": r["founder_kind"], "at": r["founder_at"]}
-            for r in store.unhandled()]
+    todo = []
+    for r in store.unhandled():
+        row = {"id": r["id"], "key": r["key"], "title": r["title"], "human": r["founder_kind"], "at": r["founder_at"]}
+        who, on = routing.advice(store, r), r["taken"]
+        todo.append(dict(row, **({"who": who} if who else {}), **({"taken_by": on["by"]} if on and on["age"] < st.TAKEN_S else {})))
     return {"since": since, "tasks": rows, "not_yet_handled": todo}
 
 
 def t_reply(store, a, call):
     return _brief(store.add_reply(a["task"], a["text"], actor=call.actor)["task"])
+
+
+def t_take(store, a, call):
+    r = store.take(a["task"], a.get("step", ""), actor=call.actor)
+    who = routing.advice(store, store.get(a["task"]))
+    return dict(_brief(r["task"]), taken_by=call.actor, **({"who": who} if who else {}))
 
 
 def t_handled(store, a, call):
@@ -372,7 +397,7 @@ def t_close(store, a, call):
 
 
 HANDLERS = {"ftask_add": t_add, "ftask_wait": t_wait, "ftask_show": t_show, "ftask_list": t_list, "ftask_news": t_news,
-            "ftask_reply": t_reply, "ftask_handled": t_handled, "ftask_approved": t_approved, "ftask_used": t_used,
+            "ftask_reply": t_reply, "ftask_take": t_take, "ftask_handled": t_handled, "ftask_approved": t_approved, "ftask_used": t_used,
             "ftask_attach": t_attach, "ftask_close": t_close}
 
 
@@ -659,6 +684,8 @@ def serve(db_path) -> int:
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)
     server = Server(db_path, out)
+    if not st.agent_session():               # a client that gives its agents no session id: each connection is an agent of its own
+        os.environ["FTASK_SESSION"] = "mcp-" + secrets.token_hex(8)
     try:
         while True:
             raw = inp.readline(MAX_LINE + 1)

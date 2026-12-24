@@ -246,8 +246,8 @@ ftask runs on Windows itself (10 version 1903 or later, and 11); WSL is not need
 
 * **Microsoft Store Python** keeps its programs' files and settings to itself: `ftask service install` refuses it. Use Python from python.org.
 
-Not on Windows yet: the part of the [Claude Code plugin](https://github.com/turbokast/ftask-plugin) that wakes a session when you act on the
-board; `ftask wait` does that. ftask was tested on Windows Server 2025, which shares its base with Windows 11; tell us in an issue if something
+The [Claude Code plugin](https://github.com/turbokast/ftask-plugin) wakes a session on Windows too, from version 0.7.0; its wake-up for Codex
+does not run there, and `ftask wait` does that. ftask was tested on Windows Server 2025, which shares its base with Windows 11; tell us in an issue if something
 is wrong on yours.
 
 ## Web UI

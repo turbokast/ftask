@@ -104,8 +104,8 @@ in: the `ftask` command, for any agent that can run one, and `ftask mcp`, for ag
 | Codex | `codex mcp add ftask -- ftask mcp` | `~/.codex/AGENTS.md` | yes |
 | Antigravity | `agy mcp add ftask -- ftask mcp` | `~/.gemini/AGENTS.md` | yes |
 | OpenCode 2 | `opencode mcp add --global ftask -- ftask mcp` | `~/.config/opencode/AGENTS.md` | yes (version 1: the same line without `--global`, tried only that it connects) |
-| Copilot CLI | `copilot mcp add ftask -- ftask mcp` | `~/.copilot/copilot-instructions.md` | only that this command works, not a question and an answer |
-| Cursor | [a few lines in a file](#codex-cursor-and-other-mcp-clients) | User Rules, in its settings | no, from its documentation |
+| Copilot CLI | `copilot mcp add ftask -- ftask mcp` | `~/.copilot/copilot-instructions.md` | yes |
+| Cursor (now Grok Build) | [a few lines in a file](#codex-cursor-and-other-mcp-clients) | User Rules: its settings, Customize, Rules | yes |
 | Any other that runs commands | `ftask snippet --append AGENTS.md` | the file it reads at the start | |
 
 Then start the agent again, say "Ask me something on my ftask board", and allow the ftask tools when it asks.

@@ -7,7 +7,8 @@
 Agents cannot pay, verify an ID, pass a CAPTCHA or click through a cloud console. When they hit one of those walls they
 usually write a paragraph in chat and stall. With ftask the agent instead drops a task in your inbox with the *exact* steps:
 the text to paste (with a Copy button), the exact link to open, files to download, files it needs back from you. You tick
-through it in a browser (laid out for your phone); the moment you press **Done**, the agent is woken up and carries on.
+through it in a browser (laid out for your phone); the moment you press **Done**, the waiting
+agent carries on ([one that has stopped can be woken](#if-the-agent-has-stopped-when-you-answer)).
 
 Since 0.3 the board also does the other half of working with agents:
 
@@ -20,7 +21,7 @@ Since 0.3 the board also does the other half of working with agents:
 * **See who is on it.** An agent says when it starts (`ftask take`): the board shows its name and what it is doing, and no other
   agent starts the same work.
 * **Your time, measured.** Each task records the agent's estimate beside the time you really spent (`ftask stats`).
-* **Works with MCP clients.** `ftask mcp` gives Codex, Cursor and other agents the board as tools.
+* **Works with the agent you have.** Claude Code, Codex, Antigravity, OpenCode, Copilot CLI, Cursor and others: [how each one connects](#set-up-your-agent).
 * **Only you can answer.** Your answers, ticks and Done are recorded only from the board after you sign in with a
   passphrase; an agent cannot answer for you from the CLI.
 
@@ -52,10 +53,10 @@ Local first: one SQLite file, Python standard library only (no dependencies; on 
 pipx install ftask            # or: uv tool install ftask
 ftask passphrase              # in your own terminal: the passphrase (12+ characters) you sign in to the board with
 ftask serve                   # the board, at http://localhost:4747 (leave it running)
-ftask snippet --append AGENTS.md    # teach your agent to use it (use CLAUDE.md for Claude Code)
 ```
 
-Open http://localhost:4747 and sign in with your passphrase.
+Open http://localhost:4747 and sign in with your passphrase. Then connect your agent, in a second terminal: [one or two lines for each
+agent](#set-up-your-agent).
 
 Try it without an agent:
 
@@ -94,43 +95,78 @@ Everything is also available as JSON (`--json`) and every command works from a s
 
 ## Set up your agent
 
-`ftask snippet` prints ready-made instructions (also in [`ftask/AGENTS-SNIPPET.md`](https://github.com/turbokast/ftask/blob/main/ftask/AGENTS-SNIPPET.md)). `ftask snippet --append FILE` adds them to the
-`AGENTS.md` (Codex and most other agents) or `CLAUDE.md` (Claude Code) of any project, or to your global
-`~/.claude/CLAUDE.md`.
+ftask connects to the agent itself, so it does not matter whether you run it in a plain terminal, tmux or another tool. There are two ways
+in: the `ftask` command, for any agent that can run one, and `ftask mcp`, for agents that take MCP servers.
 
-For Claude Code, let it run the CLI without asking each time, in `.claude/settings.json`:
+| Agent | Run this once in a terminal | Its own instructions file | Tried by us |
+| --- | --- | --- | --- |
+| Claude Code | the [plugin](#claude-code) | `~/.claude/CLAUDE.md` | yes |
+| Codex | `codex mcp add ftask -- ftask mcp` | `~/.codex/AGENTS.md` | yes |
+| Antigravity | `agy mcp add ftask -- ftask mcp` | `~/.gemini/AGENTS.md` | yes |
+| OpenCode 2 | `opencode mcp add --global ftask -- ftask mcp` | `~/.config/opencode/AGENTS.md` | yes (version 1: the same line without `--global`, tried only that it connects) |
+| Copilot CLI | `copilot mcp add ftask -- ftask mcp` | `~/.copilot/copilot-instructions.md` | only that this command works, not a question and an answer |
+| Cursor | [a few lines in a file](#codex-cursor-and-other-mcp-clients) | User Rules, in its settings | no, from its documentation |
+| Any other that runs commands | `ftask snippet --append AGENTS.md` | the file it reads at the start | |
+
+Then start the agent again, say "Ask me something on my ftask board", and allow the ftask tools when it asks.
+
+### Claude Code
+
+The [ftask plugin](https://github.com/turbokast/ftask-plugin) brings the instructions, holds back a question that was only asked in chat, and
+wakes a session that had stopped when you answer. In Claude Code:
+
+```
+/plugin marketplace add turbokast/ftask-plugin
+/plugin install ftask@ftask
+```
+
+Its two options, a board's address and key, stay empty: they are for a hosted board. To let it use the board without asking each time, in
+`.claude/settings.json`:
 
 ```json
 { "permissions": { "allow": ["Bash(ftask *)", "PowerShell(ftask *)"] } }
 ```
 
-The agent should start `ftask wait` with the Bash (on Windows also PowerShell) tool's `run_in_background` option; Claude Code then notifies the session
-when the command exits, which is when you click Done.
+Rather no plugin? Use the snippet below instead. The agent should then start `ftask wait` with the Bash (on Windows also PowerShell)
+tool's `run_in_background` option; Claude Code notifies the session when the command exits, which is when you click Done. Or take the
+board as tools: `claude mcp add --scope user ftask -- ftask mcp`, with `mcp__ftask` in the allowed list above.
+
+### Any agent that can run a command
+
+`ftask snippet` prints ready-made instructions (also in [`ftask/AGENTS-SNIPPET.md`](https://github.com/turbokast/ftask/blob/main/ftask/AGENTS-SNIPPET.md)). `ftask snippet --append FILE` adds them to the
+`AGENTS.md` (most agents) or `CLAUDE.md` (Claude Code) of one project, or to the agent's own instructions file in the table,
+which counts in every project. With Codex use `ftask mcp` rather than the snippet: its wake-up follows only tasks made with the tools.
 
 ### Codex, Cursor and other MCP clients
 
-ftask is also an MCP server, `ftask mcp` (standard library, runs on your machine, talks on stdin and stdout). Agents get the
-board as tools instead of commands:
-
-```sh
-codex mcp add ftask -- ftask mcp          # Codex
-claude mcp add ftask -- ftask mcp         # Claude Code, if you prefer tools to the CLI
-```
-
-For Cursor (`~/.cursor/mcp.json`) and most other clients:
+`ftask mcp` is an MCP server (standard library, runs on your machine, talks on stdin and stdout). Agents get the board as tools instead of
+commands. The table has the command for each agent. For Cursor (`~/.cursor/mcp.json`) and most other clients:
 
 ```json
 { "mcpServers": { "ftask": { "command": "ftask", "args": ["mcp"] } } }
 ```
 
-The rules an agent should follow come with the server, so no snippet is needed. An app that does not start from your shell
+The rules an agent should follow come with the server. If yours still asks in chat instead of on the board, add a line to its
+instructions file: "Use the ftask tools for anything you need from me." An app that does not start from your shell
 may not find `ftask`: give it the full path (`which ftask`, or `where.exe ftask` on Windows). The tools cover the agent's side only: no tool can answer,
 approve, tick or press Done as you, and none can set a shell command. See
 [docs/REFERENCE.md, MCP server](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#mcp-server).
 
+### If the agent has stopped when you answer
+
+An agent that is waiting carries on by itself when you answer. One that has stopped, with its window still open and the computer awake:
+
+* **Claude Code** wakes up by itself with the plugin above (on Windows from plugin version 0.7.0; not tried on macOS).
+* **Codex** does too, once you add the same plugin to Codex with [these steps](https://github.com/turbokast/ftask-plugin#codex). Tried on
+  Linux, not on macOS; it does not work on Windows yet.
+* **Any other** agent picks up your answer when you tell it to look at the board. If you like to tinker, a
+  [push hook](#push-human-replies-to-the-agent-that-owns-the-task) can pass it on.
+
+Closed the window? Then nothing runs. Your answer stays on the board: open the session again and tell the agent to look.
+
 ## Who picks up an ask?
 
-An answer to a card goes back to the agent that put the card up. An ask from the Ask page belongs to nobody yet:
+An answer to a card is for the agent that put the card up ([if it has stopped](#if-the-agent-has-stopped-when-you-answer)). An ask from the Ask page belongs to nobody yet:
 
 * **Who does it** on the Ask page names an agent, and under *Model and effort* what it should use. Under **Change your defaults** you
   set this once for each kind of work, for example research to Antigravity and reviews to Codex. An ask left on *Default* carries
@@ -193,7 +229,8 @@ remembers which agent last touched each task (Claude Code session, Codex thread,
 and hands it to your hooks as `FTASK_OWNER`. Two example hooks use it: one sends the reply to the agent with a command you
 choose (for example `tmux send-keys`), the other shows queued replies when a Claude Code or Codex session starts or you type
 the next prompt, so a restarted session still hears about it. Set-up, with copy-and-paste commands, is in
-[docs/REFERENCE.md](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#push-human-replies-to-the-agent-that-owns-the-task).
+[docs/REFERENCE.md](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#push-human-replies-to-the-agent-that-owns-the-task); the example
+files are in [docs/hooks](https://github.com/turbokast/ftask/tree/main/docs/hooks).
 
 ## Keep it running
 

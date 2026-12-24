@@ -1,0 +1,15 @@
+[Unit]
+Description=Secrets broker socket (agents and the board talk to the broker here)
+
+[Socket]
+ListenStream=/run/ftask-vault/broker.sock
+FileDescriptorName=ftask-vault-sock
+Service=ftask-vault.service
+DirectoryMode=0755
+# Anyone may connect; the broker asks the kernel who it is (SO_PEERCRED) and answers only the uids in /etc/ftask-vault/config.json.
+SocketMode=0666
+SocketUser=ftask-vault
+SocketGroup=ftask-vault
+
+[Install]
+WantedBy=sockets.target

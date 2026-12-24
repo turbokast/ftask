@@ -1,0 +1,58 @@
+[Unit]
+Description=Secrets broker for ftask (owns the secrets store and runs commands with secrets on agents' behalf)
+Documentation=https://github.com/turbokast/ftask
+Requires=ftask-vault.socket ftask-vault-page.socket
+After=ftask-vault.socket ftask-vault-page.socket
+
+[Service]
+Type=simple
+User=ftask-vault
+Group=ftask-vault
+SupplementaryGroups=tss
+Environment=FTASK_VAULT_DIR=/var/lib/ftask-vault/store
+Environment=FTASK_VAULT_CONFIG=/etc/ftask-vault/config.json
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -I -B /opt/ftask-vault/bin/ftask-vault-broker serve
+Restart=on-failure
+RestartSec=2
+# The store, the key blobs, the audit and the passphrase check live here and nowhere else is writable.
+RuntimeDirectory=ftask-vault-run
+RuntimeDirectoryMode=0700
+StateDirectory=ftask-vault
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/ftask-vault /var/lib/ftask-vault-exec
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# shared memory of its own too: no other account can leave files there for a command, or fill it to slow the clean-up between commands
+TemporaryFileSystem=/dev/shm:mode=1777
+PrivateIPC=yes
+NoNewPrivileges=yes
+# The broker starts commands as the unprivileged `ftask-vault-exec` account (so a command cannot read the store, the key blobs or this process) and
+# needs exactly these three capabilities for that; the commands themselves start with none.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL
+AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_KILL
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# AF_NETLINK: the secure page asks the kernel which user opened a connection
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+DeviceAllow=/dev/tpm0 rw
+UMask=0077
+LimitCORE=0
+TasksMax=512
+MemoryMax=1G
+# a command killed for memory must not stop the broker (it would come back locked until you unlock it again)
+OOMPolicy=continue
+
+[Install]
+WantedBy=multi-user.target

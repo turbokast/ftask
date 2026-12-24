@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "_comment": "Copy the rules you want into policy.json (as root). Default-deny: a secret with no rule, a program, sub-command or flag not listed here is refused. exe must be a compiled program, root-owned in root-owned folders, never a shell, interpreter or script. A name may be a pattern: acme/*. A program that wants the token in a header takes it from stdin (the broker feeds it; no shell, never on a command line).",
+  "secrets": {
+    "acme/deploy-token": {
+      "env": ["FLY_API_TOKEN"],
+      "timeout": 120,
+      "commands": [
+        {"exe": "/usr/local/bin/flyctl", "sub": ["status"], "flags": {"-a": 1, "--app": 1, "--json": 0}},
+        {"exe": "/usr/local/bin/flyctl", "sub": ["machine", "status"], "flags": {"-a": 1, "--app": 1}, "positional": 1, "positional_re": "[0-9a-f]{14}"}
+      ]
+    },
+    "acme/api-key": {
+      "commands": [
+        {"exe": "/usr/bin/curl", "sub": [], "prefix_args": ["-q", "-sS", "--max-time", "30", "-K", "-"],
+         "stdin": "header = \"Authorization: Bearer {value}\"\n", "stdin_escape": "curl", "flags": {},
+         "positional": 1, "positional_re": "https://api\\.example\\.com/v1/reports/[0-9]+"}
+      ]
+    }
+  }
+}

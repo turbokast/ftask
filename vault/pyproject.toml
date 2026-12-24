@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ftask-vault"
+version = "0.1.0a1"
+description = "Test release: site logins and secrets for ftask. Agents use them without reading them. Your own security chip, your own AWS account."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "TurboKast Ltd" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+dependencies = ["ftask>=0.3"]   # nothing else: standard library, plus the tpm2-tools programs
+
+[project.scripts]
+ftask-vault = "ftask_vault.logins:main"
+
+[tool.setuptools]
+packages = ["ftask_vault", "ftask_vault.systemd", "ftask_vault.broker_lib"]   # systemd holds only unit files
+
+[tool.setuptools.package-data]
+ftask_vault = ["broker-setup.sh", "policy.example.json"]
+"ftask_vault.systemd" = ["*.service", "*.socket"]

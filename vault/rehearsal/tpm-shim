@@ -1,0 +1,5 @@
+#!/bin/sh
+# software chip for the rehearsal: no resource manager, so left-over objects are flushed before every command
+export TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=2321"
+/usr/bin/tpm2_flushcontext -t >/dev/null 2>&1
+exec "/usr/bin/$(basename "$0")" "$@"

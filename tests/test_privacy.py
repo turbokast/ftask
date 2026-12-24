@@ -17,7 +17,7 @@ _LIST = json.loads(Path(_WORDS).read_text(encoding="utf-8")) if _WORDS else {}
 PRIVATE, PATTERNS = set(_LIST.get("sha256", ())), [re.compile(p, re.I) for p in _LIST.get("patterns", ())]
 PUBLISHER = "5708ada349f6d2cf2adee6c30aa0203d6761a42d067b3dab7be1fbf825b3fa74"  # allowed only in these files
 PUBLISHER_FILES = {"LICENSE", "pyproject.toml", "README.md", "site/index.html", "docs/BUSINESS.md", "docs/LAUNCH.md", "CHANGELOG.md", "server.json",
-                   "docs/REFERENCE.md"}
+                   "docs/REFERENCE.md", "vault/pyproject.toml", "vault/ftask_vault/systemd/ftask-vault.service"}
 SKIP_DIRS = {".pytest_cache", ".git", "__pycache__", "build", "dist", ".venv", "node_modules", "ftask.egg-info"}
 HOME_PATH = re.compile(r"(?:/home/|/Users/)(?!you\b|user\b|name\b|me\b|\$)[A-Za-z0-9_.-]+")
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@(?!example\.(?:com|org)\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -42,7 +42,7 @@ class PrivacyTests(unittest.TestCase):
                     bad.append(f"{name}: private word (sha256 {h[:8]})")
             for m in (m for rx in PATTERNS for m in rx.finditer(text)):
                 bad.append(f"{name}: private phrase {m.group(0)!r}")
-            if name.startswith("tests/"):   # test fixtures need made-up paths and addresses; private words are still checked
+            if name.startswith(("tests/", "vault/tests/")):   # test fixtures need made-up paths and addresses; private words are still checked
                 continue
             for m in HOME_PATH.findall(text):
                 bad.append(f"{name}: home path {m!r}")
@@ -57,7 +57,7 @@ class PrivacyTests(unittest.TestCase):
         dated = re.compile(r"\b\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* 20\d\d\b")
         asks = re.compile(r"\b(?:his|her|their|founder'?s?) (?:ask|choice|rule)\b", re.I)
         bad = [f"{name}: {m.group(0)!r}" for name, text in text_files()
-               if name.startswith(("ftask/", "tests/")) and not name.startswith("ftask/fonts/") and name != "tests/test_privacy.py"
+               if name.startswith(("ftask/", "tests/", "vault/")) and not name.startswith("ftask/fonts/") and name != "tests/test_privacy.py"
                for rx in (dated, asks) for m in rx.finditer(text)]
         self.assertEqual(bad, [])
 
@@ -68,7 +68,7 @@ class PrivacyTests(unittest.TestCase):
                              r"\bFOUNDER\w*|is_founder_event|direction='founder'|actor='founder'|actor!='founder'|--by founder")
         bad = []
         for name, text in text_files():
-            if not name.startswith("ftask/"):
+            if not name.startswith(("ftask/", "vault/ftask_vault/", "vault/README", "vault/SECURITY")):
                 continue
             for i, line in enumerate(text.split("\n"), 1):
                 rest = allowed.sub("", line)

@@ -1,0 +1,11 @@
+[Unit]
+Description=Secrets broker secure page (http://127.0.0.1:@PORT@/): a port below 1024, which only root can bind, held by systemd, so no program of your user can serve a look-alike
+
+[Socket]
+ListenStream=127.0.0.1:@PORT@
+FileDescriptorName=ftask-vault-page
+Service=ftask-vault.service
+FreeBind=no
+
+[Install]
+WantedBy=sockets.target

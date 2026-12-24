@@ -1,0 +1,8 @@
+[Unit]
+DefaultDependencies=yes
+[Service]
+ExecStartPre=/bin/mkdir -p /var/lib/swtpm
+ExecStart=/usr/bin/swtpm socket --tpm2 --tpmstate dir=/var/lib/swtpm --server type=tcp,port=2321,bindaddr=127.0.0.1 --ctrl type=tcp,port=2322,bindaddr=127.0.0.1 --flags not-need-init,startup-clear
+Restart=always
+[Install]
+WantedBy=multi-user.target

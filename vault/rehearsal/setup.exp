@@ -1,0 +1,9 @@
+set timeout 120
+set args [lrange $argv 0 end]
+spawn -noecho sudo -iu user sudo {*}$args
+expect {
+  -re "passphrase: $" { send "trial passphrase 12345\r"; exp_continue }
+  -re "Again: $" { send "trial passphrase 12345\r"; exp_continue }
+  eof
+}
+catch wait r; puts "EXIT [lindex $r 3]"

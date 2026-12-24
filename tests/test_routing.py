@@ -1,13 +1,19 @@
-"""Who does an ask: the choice on it, the defaults, what agents are told, and one agent at a time (ftask take)."""
+"""Who does an ask: the choice on it, the defaults, what agents are told, one agent at a time (ftask take), and the opt-in starter."""
 import json
 import os
 import re
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
 import time
 from types import SimpleNamespace
 from unittest import mock
 
-from helpers import ROOT, TempDbCase
-from ftask import ask, mcp, redact, routing
+from helpers import FTASK, PRIVATE, ROOT, WINDOWS, TempDbCase, config_env
+from ftask import ask, mcp, osdep, paths, redact, routing, starter
 from ftask import store as st
 
 
@@ -351,6 +357,7 @@ class TakeTests(RoutingCase):
     def test_on_air_nothing_of_it_shows(self):
         t = self.ask()
         self.s.take(t["id"], "writing to alice@example.com about Marmalade", actor="secret/agent")
+        self.s.start_ended(t["id"], 1, "", "Codex failed, see /home/alice/log")
         for shown in (self.s.task_events(t["id"]), self.s.events(), dict(self.s.get(t["id"]), events=self.s.task_events(t["id"]))):
             text = json.dumps(redact.mask_payload(shown))
             for word in ("alice", "Marmalade", "secret/agent"):
@@ -360,3 +367,361 @@ class TakeTests(RoutingCase):
         t = self.ask()
         self.s.take(t["id"], "", actor="a")
         self.assertEqual([r["id"] for r in self.s.unhandled()], [t["id"]])
+
+
+class StarterTests(RoutingCase):
+    """The program is a small script here; what it was given is what it writes down. The per-user folders are this test's own."""
+    def setUp(self):
+        super().setUp()
+        self.setenv(HOME=str(self.tmp), **config_env(self.tmp / "config", self.tmp / "data"), FTASK_IN_HOOK="1")     # nothing starts by itself behind a test
+        self.cfg = paths.config_dir() / "settings.json"
+        self.cfg.parent.mkdir(parents=True)
+        self.db = paths.real_db_path()
+        self.s = st.Store(self.db)
+
+    def configure(self, body='ftask reply "$FTASK_TEST_ID" "here you are"\n', default="Codex", **agent):
+        exe = self.tmp / "fake-agent.py"
+        exe.write_text("import json, os, subprocess, sys, time\nopen(%r, 'a').write(json.dumps({'pid': os.getpid(), 'argv': sys.argv[1:], 'by': os.environ.get('FTASK_BY'), 'claude': os.environ.get("
+                       "'CLAUDE_CODE_SESSION_ID'), 'cwd': os.getcwd()}) + '\\n')\n%s" % (str(self.tmp / "ran"), body), encoding="utf-8")
+        cfg = {"start_agents": {"Codex": {"command": [sys.executable, str(exe), ["-m", "{model}"], ["--effort={effort}"], "{prompt}"], "folder": str(self.tmp), **agent}}}
+        if default:
+            cfg["start_default"] = default
+        self.cfg.write_text(json.dumps(cfg))
+        self.setenv(CLAUDE_CODE_SESSION_ID="outer")
+
+    TAKE = "subprocess.run([sys.executable, %r, 'take', sys.argv[-1].split('(id ')[1].split(')')[0], '--step', 'on it'], check=True)\n" % FTASK
+    REPLY = "subprocess.run([sys.executable, %r, 'reply', sys.argv[-1].split('(id ')[1].split(')')[0], 'here you are'], check=True)\n" % FTASK
+
+    def stray(self):
+        """What an agent runs that leaves something behind it; `running` tells whether that is alive."""
+        beat = self.tmp / "beat"
+        self.running = lambda: beat.exists() and time.time() - beat.stat().st_mtime < 1.5
+        code = "import time\nend = time.time() + 60\nwhile time.time() < end:\n    open(%r, 'w').close(); time.sleep(0.1)" % str(beat)
+        return "subprocess.Popen([sys.executable, '-c', %r]); time.sleep(60)\n" % code
+
+    def ran(self):
+        f = self.tmp / "ran"
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def go(self, t):
+        return starter.run(self.db, t["id"], max(m["seq"] for m in t["thread"]), grace=0)
+
+    def test_off_unless_the_file_says_so(self):
+        t = self.ask()
+        self.assertFalse(starter.on(self.db))
+        self.assertEqual(self.go(t), "off")
+        for text in ("{", "[]", '{"start_agents": []}', '{"start_agents": {"Codex": {"command": "codex exec"}}}', '{"start_agents": {"Codex": {"command": []}}}'):
+            self.cfg.write_text(text)
+            self.assertFalse(starter.on(self.db), text)
+
+    def test_starts_the_wanted_agent_with_model_and_effort(self):
+        self.configure(self.REPLY)
+        t = self.ask("$(touch pwned) {model} `id`", who="agent:Codex", model="gpt-5.5", effort="high")
+        self.assertEqual(self.go(t), "Codex ended with code 0")
+        ran, = self.ran()
+        self.assertEqual(ran["argv"][:3], ["-m", "gpt-5.5", "--effort=high"])
+        self.assertIn(t["id"], ran["argv"][3])
+        self.assertNotIn("pwned", ran["argv"][3])                    # their words are read on the board, never put on a command line
+        self.assertEqual((ran["by"], ran["claude"], ran["cwd"]), ("started/codex", None, str(self.tmp)))
+        self.assertEqual([m["text"] for m in self.s.get(t["id"])["thread"]][1:], ["here you are"])
+
+    def test_what_was_left_open_is_left_out(self):
+        self.configure(self.REPLY)
+        self.go(self.ask())
+        self.assertEqual(len(self.ran()[0]["argv"]), 1)
+
+    def test_not_for_an_agent_it_does_not_know_and_not_without_a_default(self):
+        self.configure(default="")
+        self.assertEqual(self.go(self.ask(who="agent:Cursor")), "nobody to start for this ask")
+        self.assertEqual(self.go(self.ask("other")), "nobody to start for this ask")
+        self.assertEqual(self.ran(), [])
+
+    def test_not_when_an_agent_has_it_or_it_is_closed_or_they_wrote_again(self):
+        self.configure()
+        for i, act in enumerate((lambda t: self.s.take(t["id"], "", actor="a"), lambda t: self.s.mark_seen(t["id"], "a"),
+                                 lambda t: self.s.add_reply(t["id"], "yes", actor="a"), lambda t: self.s.set_status(t["id"], "cancelled", actor="founder"),
+                                 lambda t: self.s.add_message(t["id"], "wait"))):
+            t = self.ask("ask %d" % i)
+            act(t)
+            self.assertIn("not needed", self.go(t))
+        self.assertEqual(self.ran(), [])
+
+    def test_no_answer_is_said_with_where_the_output_is(self):
+        self.configure("print('no quota left'); sys.exit(3)\n")
+        t = self.ask()
+        self.go(t)
+        self.assertEqual(len(self.s.get(t["id"])["thread"]), 1)                        # no answer, so their message still waits for one
+        self.assertEqual([r["id"] for r in self.s.unhandled()], [t["id"]])
+        last = ask.act_of(self.s, self.s.get(t["id"]))["text"]
+        self.assertIn("Codex was started for this and ended with code 3 without an answer", last)
+        log = re.search(r"in (\S+)\.$", last).group(1)
+        self.assertIn("no quota left", open(log).read())
+        self.assertEqual(stat.S_IMODE(os.stat(log).st_mode), PRIVATE)
+
+    def test_it_is_stopped_after_its_time_with_what_it_started(self):
+        self.configure(self.stray(), minutes=0.05)
+        t0 = time.monotonic()
+        self.assertIn("was stopped after", self.go(self.ask()))
+        self.assertLess(time.monotonic() - t0, 20)
+        self.assertTrue((self.tmp / "beat").exists())
+        time.sleep(2)
+        self.assertFalse(self.running())
+
+    def test_a_failure_does_not_swallow_the_next_message(self):
+        self.configure("sys.exit(1)\n")
+        t = self.ask()
+        self.s.add_message(t["id"], "and the buses")
+        seqs = [m["seq"] for m in self.s.get(t["id"])["thread"]]
+        starter._start(self.s, self.s.get(t["id"]), "Codex", starter.config(self.db)["agents"]["Codex"], self.tmp, seqs[0], "s1")
+        self.assertEqual(self.go(self.s.get(t["id"])), "Codex ended with code 1")
+
+    def test_a_follow_up_after_an_answer_that_left_it_open_starts_one_again(self):
+        self.configure("subprocess.run([sys.executable, %r, 'take', sys.argv[-1].split('(id ')[1].split(')')[0], '--by', 'my/own-name'], check=True)\n" % FTASK + self.REPLY)
+        t = self.ask()
+        self.go(t)
+        self.assertIsNone(self.s.taken(t["id"]))                     # it has ended, so it holds nothing
+        self.s.add_message(t["id"], "more")
+        self.go(self.s.get(t["id"]))
+        self.assertEqual(len(self.ran()), 2)
+
+    def test_only_for_a_message_of_theirs(self):
+        self.configure()
+        t = self.s.upsert({"project": "x", "title": "x", "key": "ask/made-by-an-agent"}, actor="a")["task"]
+        for seq in (0, self.s.version(), 999):
+            self.assertIn("not needed", starter.run(self.db, t["id"], seq, grace=0))
+        self.assertEqual(self.ran(), [])
+
+    def test_switched_off_while_it_waited(self):
+        self.configure()
+        t = self.ask()
+        with mock.patch("time.sleep", side_effect=lambda s: self.cfg.write_text("{}")):
+            self.assertEqual(self.go(t), "nobody to start for this ask")
+
+    def test_nonsense_in_the_file_or_a_program_that_cannot_run_breaks_nothing(self):
+        self.configure()
+        cfg = json.loads(self.cfg.read_text())
+        self.cfg.write_text(json.dumps(dict(cfg, start_default=[])))
+        self.assertEqual(starter.config(self.db)["default"], "")
+        bad = self.tmp / "bad"
+        bad.write_text("no program")
+        bad.chmod(0o755)
+        cfg["start_agents"]["Codex"]["command"] = [str(bad)]
+        self.cfg.write_text(json.dumps(cfg))
+        t = self.ask()
+        with mock.patch("subprocess.Popen", side_effect=OSError(8, "Exec format error")):
+            self.assertIn("cannot start", self.go(t))
+        self.assertIsNone(self.s.get(t["id"])["thread"][0]["status"]["delivered"])
+        self.assertIn("Exec format error", ask.act_of(self.s, self.s.get(t["id"]))["text"])
+
+    def test_who_has_got_it(self):
+        t = self.ask()
+        first = t["thread"][0]["seq"]
+        self.s.add_message(t["id"], "second")
+        second = self.s.get(t["id"])["thread"][-1]["seq"]
+        self.s.record_delivery(t["id"], "pushed", first)
+        self.assertFalse(self.s.start_claim(t["id"], first, "x"))    # not the newest
+        mcp.t_show(self.s, {"task": t["id"]}, CALL)
+        self.assertFalse(self.s.start_claim(t["id"], second, "x"))   # read over MCP
+        u = self.ask("another")
+        self.s.take(u["id"], "", actor="a")
+        self.s.add_message(u["id"], "more")
+        self.assertFalse(self.s.start_claim(u["id"], self.s.get(u["id"])["thread"][-1]["seq"], "x"))
+
+    # the numbers are those of the second review (parity-0.4.0/codex-review2.md)
+    def test_1_a_late_reply_about_what_was_moved_does_not_stop_a_start(self):
+        t = self.s.upsert({"project": "x", "title": "x", "key": "t/x"}, actor="a")["task"]
+        self.s.add_message(t["id"], "question A")
+        a = ask.from_task(self.s, t["id"], "0123456789ab", "question B")["ask"]
+        self.s.add_reply(t["id"], "answer A", actor="a")
+        self.assertTrue(self.s.start_claim(a, self.s.get(a)["thread"][1]["seq"], "x"))
+
+    def test_8_no_agent_is_left_running_when_something_breaks(self):
+        self.configure(self.stray(), minutes=1)
+        running = self.running
+
+        def breaks(*a, **kw):
+            until = time.monotonic() + 15
+            while not running() and time.monotonic() < until:
+                time.sleep(0.05)
+            raise self.boom
+        for self.boom in (st.DatabaseBusy("busy"), RuntimeError("anything")):
+            t = self.ask("ask %s" % self.boom)
+            with mock.patch.object(st.Store, "record_delivery", breaks), mock.patch.object(starter, "MINUTES", 1):
+                cfg = json.loads(self.cfg.read_text())
+                cfg["start_agents"]["Codex"]["minutes"] = 0.02
+                self.cfg.write_text(json.dumps(cfg))
+                try:
+                    self.go(t)
+                except RuntimeError:
+                    pass
+            until = time.monotonic() + 5
+            while running() and time.monotonic() < until:
+                time.sleep(0.1)
+            self.assertFalse(running())
+            self.assertIn("without an answer", self.s.start_failed(t["id"]))
+
+    def test_8_told_to_stop_it_takes_the_agent_with_it(self):
+        self.configure(self.stray())
+        t = self.ask()
+        self.setenv(FTASK_START_AFTER="0")
+        p = subprocess.Popen([sys.executable, FTASK, "--db", str(self.db), "_start-agent", t["id"], "--seq", str(t["thread"][0]["seq"])],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.addCleanup(p.stdout.close)
+        running = self.running
+        until = time.monotonic() + 25
+        while not running() and time.monotonic() < until:
+            time.sleep(0.05)
+        self.assertTrue(running())
+        p.terminate()
+        p.wait(timeout=30)
+        while running() and time.monotonic() < until + 10:
+            time.sleep(0.1)
+        self.assertFalse(running())
+        if not WINDOWS:                                              # there it is ended without a word
+            self.assertIn("was stopped without an answer", self.s.start_failed(t["id"]))
+
+    def test_nobody_takes_it_while_the_program_starts_and_it_is_free_again_after(self):
+        """Third review (codex-review5.md), 1."""
+        self.configure(self.TAKE + self.REPLY)
+        t, real, said = self.ask(), starter._start, []
+
+        def late(store, *a):
+            with self.assertRaises(st.ValidationError):
+                store.take(t["id"], "", actor="existing-agent")
+            said.append(ask.act_of(store, store.get(t["id"]))["text"])
+            return real(store, *a)
+        with mock.patch.object(starter, "_start", late):
+            self.assertEqual(self.go(t), "Codex ended with code 0")
+        self.assertEqual(said, ["started/codex is working on it"])
+        self.assertEqual(self.s.get(t["id"])["thread"][-1]["text"], "here you are")
+        self.s.take(t["id"], "", actor="existing-agent")
+        self.configure(command=["/nowhere/no-such-program"])
+        u = self.ask("another")
+        self.assertIn("cannot start", self.go(u))
+        self.s.take(u["id"], "", actor="existing-agent")
+
+    def test_it_is_free_again_whatever_goes_wrong_before_the_program_runs(self):
+        """Fourth review (codex-review6.md), 2."""
+        self.configure(folder="~ftask_nonexistent_user_041")
+        t = self.ask()
+        self.assertIn("cannot start", self.go(t))
+        self.assertIn("there is no folder", self.s.start_failed(t["id"]))
+        self.s.take(t["id"], "", actor="existing-agent")
+        self.configure()
+        u = self.ask("another")
+        with mock.patch.object(starter, "_child_env", side_effect=RuntimeError("anything")), self.assertRaises(RuntimeError):
+            self.go(u)
+        self.s.take(u["id"], "", actor="existing-agent")
+
+    def test_an_agent_whose_starter_was_ended_without_a_word_does_not_hold_up_the_next_message(self):
+        """Sixth review (codex-review8.md): a restart of the service on Windows ends both at once."""
+        self.configure(self.stray())
+        t = self.ask()
+        self.setenv(FTASK_START_AFTER="0")
+        p = subprocess.Popen([sys.executable, FTASK, "--db", str(self.db), "_start-agent", t["id"], "--seq", str(t["thread"][0]["seq"])], stdout=subprocess.DEVNULL)
+        until = time.monotonic() + 25
+        while not self.running() and time.monotonic() < until:
+            time.sleep(0.05)
+        self.assertTrue(self.running())
+        self.s.add_message(t["id"], "and now?")
+        newest = self.s.get(t["id"])["thread"][-1]["seq"]
+        self.assertFalse(self.s.start_claim(t["id"], newest, "x"))     # nobody who does not hold the lock may say that it is gone
+        p.kill()
+        p.wait()
+        self.configure(self.REPLY)
+        self.assertEqual(self.go(self.s.get(t["id"])), "Codex ended with code 0")
+        self.assertEqual(self.s.get(t["id"])["thread"][-1]["text"], "here you are")
+        self.assertIsNone(self.s.taken(t["id"]))
+        ends = [e["detail"].get("text", "") for e in self.s.task_events(t["id"]) if e["kind"] == "start-failed"]
+        self.assertEqual(ends, ["Codex was started for this and was stopped without an answer."])
+        if not WINDOWS:                                              # only there does the agent end together with a starter that is killed
+            os.killpg(self.ran()[0]["pid"], signal.SIGKILL)
+
+    def test_9_one_message_starts_one_agent(self):
+        self.configure("")
+        t = self.ask()
+        self.assertEqual(self.go(t), "Codex ended with code 0")
+        self.assertIn("not needed", self.go(t))
+        self.assertEqual(len(self.ran()), 1)
+        self.s.add_message(t["id"], "and now?")                      # they ask again: that is another start
+        self.go(self.s.get(t["id"]))
+        self.assertEqual(len(self.ran()), 2)
+
+    def test_9_of_many_that_look_at_once_one_starts_it(self):
+        t = self.ask()
+        gate, got = threading.Barrier(6), []
+
+        def look():
+            s = st.Store(self.db)
+            gate.wait()
+            got.append(s.start_claim(t["id"], t["thread"][0]["seq"], "x"))
+        many = [threading.Thread(target=look) for _ in range(6)]
+        [x.start() for x in many]
+        [x.join() for x in many]
+        self.assertEqual(sorted(got), [False] * 5 + [True])
+
+    def test_10_a_late_word_from_the_hook_is_about_its_own_message(self):
+        t = self.ask()
+        first = t["thread"][0]["seq"]
+        self.s.add_message(t["id"], "second")
+        second = self.s.get(t["id"])["thread"][-1]["seq"]
+        self.assertEqual(self.ftask("_ask-route", t["id"], "pushed", env={"FTASK_DB": str(self.db), "FTASK_SEQ": str(first)}).returncode, 0)
+        self.assertEqual([bool(m["status"]["delivered"]) for m in self.s.get(t["id"])["thread"]], [True, False])
+        self.assertNotIn("has it", ask.state(ask.get(self.s, t["id"]), [])["where"])
+        self.assertTrue(self.s.start_claim(t["id"], second, "x"))
+
+    def test_11_a_message_that_comes_while_it_looks_waits_its_turn(self):
+        t = self.ask()
+        first, seen = t["thread"][0]["seq"], []
+        real = st._taken
+
+        def meanwhile(c, task_id):                                   # another process tries to write in the middle of the look
+            try:
+                other = sqlite3.connect(self.db, timeout=0, isolation_level=None)
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("ROLLBACK")
+                seen.append("got in")
+            except sqlite3.OperationalError:
+                seen.append("waits")
+            finally:
+                other.close()
+            return real(c, task_id)
+        with mock.patch.object(st, "_taken", meanwhile):
+            self.assertTrue(self.s.start_claim(t["id"], first, "x"))
+        self.assertEqual(seen, ["waits"])
+
+    def test_the_boards_own_settings_reach_the_agent(self):
+        self.setenv(FTASK_ASK_KEY_PREFIX="instructions/", FTASK_SOMETHING="x")
+        env = starter._child_env(self.s, "Codex", "s")
+        self.assertEqual((env["FTASK_ASK_KEY_PREFIX"], "FTASK_SOMETHING" in env), ("instructions/", False))
+
+    def test_the_prompt_can_be_given_to_a_batch_file(self):
+        with mock.patch.object(osdep, "WINDOWS", True):
+            osdep.check_batch_args(["codex.cmd", starter.PROMPT.replace("{id}", "abc123").replace("{by}", "started/codex")])
+
+    def test_settings_saved_by_notepad_are_read(self):
+        self.configure()
+        self.cfg.write_text(self.cfg.read_text(), encoding="utf-16")
+        self.assertTrue(starter.on(self.db))
+
+    def test_a_missing_program_or_folder_is_said(self):
+        self.configure(folder="/nowhere/at/all")
+        t = self.ask()
+        self.go(t)
+        self.assertIn("there is no folder /nowhere/at/all", ask.live(self.s, t["id"], "")["act"])
+
+    def test_a_board_that_is_not_the_real_one_never_reads_the_real_settings(self):
+        self.configure()
+        self.assertTrue(starter.on(self.db))
+        self.setenv(FTASK_START_AGENTS=str(self.cfg))
+        self.assertFalse(starter.on(self.tmp / "other.db"))
+
+    def test_from_the_page_to_the_agent(self):
+        self.configure(self.REPLY)
+        self.setenv(FTASK_START_AFTER="0.2", FTASK_IN_HOOK="")
+        t = self.ask()
+        until = time.monotonic() + 25
+        while time.monotonic() < until and len(self.s.get(t["id"])["thread"]) < 2:
+            time.sleep(0.2)
+        self.assertEqual(self.s.get(t["id"])["thread"][-1]["text"], "here you are")
+        self.assertEqual(len(self.ran()), 1)

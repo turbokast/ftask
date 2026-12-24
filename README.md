@@ -138,8 +138,8 @@ An answer to a card goes back to the agent that put the card up. An ask from the
 * Every agent that looks at the ask is told your choice. It is an instruction, not a lock: an agent meant to leave it alone could still
   take it. A window that is already open cannot change its own model.
 * The first agent to run `ftask take` has it. Others are refused until it has been quiet for 15 minutes.
-* An agent has to look. It does when it starts (the snippet tells it to), or when a
-  [push hook](#push-human-replies-to-the-agent-that-owns-the-task) wakes it.
+* An agent has to look. It does when it starts (the snippet tells it to), when a [push hook](#push-human-replies-to-the-agent-that-owns-the-task)
+  wakes it, or when ftask starts one: that is off until you [name the programs it may start](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#start-an-agent-for-an-ask).
 
 ftask does not know how much of a plan or quota you have left, so it cannot choose an agent by that.
 

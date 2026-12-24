@@ -183,11 +183,12 @@ def after_commit(conn, seqs) -> None:
         f"WHERE e.seq IN ({marks}) ORDER BY e.seq", list(seqs)).fetchall()
     record_owners(conn, rows)
     todo = []
+    from . import starter
     for r in rows:
         ev = {"actor": r["actor"], "kind": r["kind"]}
         if not is_founder_event(ev):
             continue
-        if (r["notify_cmd"] or "") or hook_files(db_path, r["kind"]):
+        if (r["notify_cmd"] or "") or hook_files(db_path, r["kind"]) or (r["kind"] == "message" and starter.on(db_path)):
             todo.append(r["seq"])
     if todo:
         spawn_runner(db_path, todo)
@@ -342,6 +343,14 @@ def run_events(db_path, seqs) -> int:
             events.append(ev)
     finally:
         conn.close()
+    try:
+        from . import starter
+        if starter.on(db_path):
+            for ev in events:
+                if ev["kind"] == "message" and st.is_ask_key(ev.get("task_key")):
+                    starter.spawn(db_path, ev["task_id"], ev["seq"])
+    except Exception as e:                       # whatever is wrong with it, the hooks below still run
+        _log(db_path, f"{st.now()} start-agent: {type(e).__name__}: {e}")
     timeout = hook_timeout()
     for ev in events:
         owner = ev.pop("_owner", "")

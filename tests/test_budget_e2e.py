@@ -51,7 +51,7 @@ class BudgetUiCase(ChromeCase):
         c.close()
         self.tab = None
 
-    def open_board(self, query="", stored_order=None, ready="document.querySelectorAll('#list article.row').length >= 1"):
+    def open_board(self, query="", stored_order=None, ready="document.querySelectorAll('#list .row').length >= 1"):
         self.tab = self.new_tab("about:blank")
         self.tab.call("Page.enable")
         # reading the board needs the human's sign-in: this tab starts signed in
@@ -66,7 +66,7 @@ class BudgetUiCase(ChromeCase):
         return self.ev(self.tab, expr)
 
     def titles(self, box="list"):
-        return self.js(f"[...document.querySelectorAll('#{box} article.row .r-title')].map(h => h.textContent)")
+        return self.js(f"[...document.querySelectorAll('#{box} .row .r-title')].map(h => h.textContent)")
 
 
 class StripTests(BudgetUiCase):
@@ -150,7 +150,7 @@ class OrderTests(BudgetUiCase):
     def test_search_still_finds_a_task_in_the_later_section(self):
         self.open_board(stored_order="budget", ready="!document.getElementById('later').hidden")
         self.js("(() => { const q = document.getElementById('q'); q.value = 'charlie'; q.dispatchEvent(new Event('input')); return true; })()")
-        self.until(self.tab, "document.getElementById('later').open && document.querySelectorAll('#later-list article.row').length === 1")
+        self.until(self.tab, "document.getElementById('later').open && document.querySelectorAll('#later-list .row').length === 1")
         self.assertEqual(self.titles(), [])
 
     def test_the_open_task_stays_open_when_its_row_moves_to_later(self):
@@ -159,10 +159,10 @@ class OrderTests(BudgetUiCase):
         self.open_board("#task=charlie", stored_order="priority", ready="!!document.querySelector('#detail-body article.card')")
         self.js("document.querySelector('#detail-body input[type=checkbox]').focus(); true")
         self.js("document.getElementById('order-budget').click(); true")
-        self.until(self.tab, "document.querySelectorAll('#later-list article.row').length === 1")
+        self.until(self.tab, "document.querySelectorAll('#later-list .row').length === 1")
         self.assertEqual(self.js("document.querySelector('#detail-body h3').textContent"), "Charlie")
         self.assertTrue(self.js("document.getElementById('later').open"))       # the open task's row is shown, not folded away
-        self.assertEqual(self.js("document.querySelector('#later-list article.row').getAttribute('aria-current')"), "true")
+        self.assertEqual(self.js("document.querySelector('#later-list .row').getAttribute('aria-current')"), "true")
         self.assertTrue(self.js("document.querySelector('#detail-body').contains(document.activeElement)"))
 
 if __name__ == "__main__":

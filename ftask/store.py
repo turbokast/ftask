@@ -117,6 +117,10 @@ class StepChanged(FtaskError):
     code = 4
 
 
+class ChatMoved(FtaskError):
+    """The chat on this task is carried on in an ask (Store.move_chat)."""
+
+
 class DatabaseBusy(FtaskError):
     code = 5
 
@@ -1350,93 +1354,135 @@ def _taken(c, task_id):
     if not r:
         return None
     at, replied = "", False
-    for e in c.execute("SELECT at, actor, kind, session FROM events WHERE task_id=? AND seq>=? ORDER BY seq", (task_id, r["seq"])):
-        if e["kind"] in ("done", "cancelled"):
+    for e in c.execute("SELECT at, actor, kind, session, detail FROM events WHERE task_id=? AND seq>=? ORDER BY seq", (task_id, r["seq"])):
+        if e["kind"] in ("done", "cancelled") or (e["kind"] == "released" and json.loads(e["detail"] or "{}").get("take") == r["seq"]):
             return None
         if e["actor"] == "founder" or e["actor"].startswith("board/") or not _same_agent(e["session"] or "", e["actor"], r["session"] or "", r["actor"]):
             continue
         if e["kind"] == "handled":
             return None
         at, replied = max(at, e["at"]), replied or e["kind"] == "reply"
-    return {"by": r["actor"], "session": r["session"] or "", "step": json.loads(r["detail"] or "{}").get("step", ""), "replied": replied,
+    return {"seq": r["seq"], "by": r["actor"], "session": r["session"] or "", "step": json.loads(r["detail"] or "{}").get("step", ""), "replied": replied,
             "age": max(0.0, (datetime.now(timezone.utc) - _parse_at(at)).total_seconds())}
 
 
 def _taken_out(t):
     """As the board and other agents may see it: without the session."""
-    return t and {k: v for k, v in t.items() if k != "session"}
+    return t and {k: v for k, v in t.items() if k not in ("session", "seq")}
 
 
 def is_ask_key(key) -> bool:
     return (key or "").startswith(settings.ask_prefix())
 
 
-def _threads(c, task_ids=None) -> dict:
-    """The chat on each task (or only on `task_ids`), from the events table: {task_id: {"thread": [...], "unread_replies": n}}.
+# A chat that has outgrown its task is moved to an ask (Store.move_chat). Three events hold it, all written in that one transaction:
+#   `moved` on the task {"ask", "nonce", "closed": did this end the task}: agents' replies go to that ask from here on, until the task is opened again;
+#   `carried` on the ask {"task", "start", "end", "upto"}: the ask shows what was said and attached on the task between those two event
+#   numbers. It is read from the task, never copied, and nothing that happens on the task later can change what the ask shows;
+#   `done` on the task by the board {"moved_to"}: not their Done.
+# A reply that was sent to the task and forwarded has "for" (the task) as the first thing in its detail. It answers what was carried, not
+# what they wrote in the ask since.
+FORWARDED = "(e.kind='reply' AND e.detail LIKE '{\"for\": \"%')"
 
-    thread = the human's messages and the agents' replies in time order ({seq, at, kind, by, text}).
+
+def _opened_again(kind, detail) -> bool:
+    return kind in ("reopened", "waiting") and json.loads(detail or "{}").get("from") in CLOSED
+
+
+def _moved(c, task_id):
+    """{"ask", "nonce", "seq"} of the last move of this task's chat while it holds, else None: never moved, or the task was opened again."""
+    r = c.execute("SELECT seq, detail FROM events WHERE task_id=? AND kind='moved' ORDER BY seq DESC LIMIT 1", (task_id,)).fetchone()
+    if not r or any(_opened_again(e["kind"], e["detail"]) for e in c.execute(
+            "SELECT kind, detail FROM events WHERE task_id=? AND seq>? AND kind IN ('reopened','waiting')", (task_id, r["seq"]))):
+        return None
+    return {**json.loads(r["detail"]), "seq": r["seq"]}
+
+
+def _threads(c, task_ids=None, between=None) -> dict:
+    """The chat on each task (or only on `task_ids`), from the events table: {task_id: {"thread": [...], "unread_replies": n, "moved_to"}}.
+
+    thread = the human's messages and the agents' replies in time order ({seq, at, kind, by, text}); in an ask that carries on the chat of
+    a task, first what was said there, marked "earlier".
     unread_replies = agent replies the human has not yet seen: those after their last message or `read` mark.
+    moved_to = {"ask", "nonce", "closed"} while this chat is carried on in an ask, else None.
     Each human message also carries "status": {"delivered": {"at", "how"} or None, "seen": at or None,
     "answered": at or None}: where the push hook put it, when an agent first read the task after it, and when an agent
-    first replied or confirmed it (handled)."""
-    kinds = CHAT_KINDS + STATUS_KINDS
+    first replied or confirmed it (handled). `between`: only the events between these two numbers."""
+    kinds = CHAT_KINDS + STATUS_KINDS + ("moved", "carried", "reopened", "waiting")
     q = "SELECT seq, task_id, at, actor, kind, detail FROM events WHERE kind IN (%s)" % ",".join("?" * len(kinds))
     args = list(kinds)
     if task_ids is not None:
         q += " AND task_id IN (%s)" % ",".join("?" * len(task_ids))
         args += task_ids
-    out = {}
-    for r in c.execute(q + " ORDER BY seq", args):
-        e = out.setdefault(r["task_id"], {"thread": [], "unread_replies": 0})
+    if between:
+        q += " AND seq>? AND seq<?"
+        args += between
+    out, seen = {}, {}                                      # seen: they have read the replies up to this event; it only ever goes up
+    for r in c.execute(q + " ORDER BY seq", args).fetchall():
+        tid = r["task_id"]
+        e = out.setdefault(tid, {"thread": [], "unread_replies": 0, "moved_to": None})
         kind, agent = r["kind"], r["actor"] != "founder"
-        if kind in STATUS_KINDS or (kind == "reply" and agent):
-            d = json.loads(r["detail"] or "{}")
-            mine = [m for m in e["thread"] if m["kind"] == "message"]
-            if kind in ("delivered", "routed"):
-                how = d.get("how")
-                upto = d.get("upto") or r["seq"]
-                for m in mine:
+        d = json.loads(r["detail"] or "{}")
+        if kind == "moved":
+            e["moved_to"] = d
+            seen[tid] = r["seq"]                            # what they had not read is unread in the ask
+        elif kind in ("reopened", "waiting"):
+            if _opened_again(kind, r["detail"]):
+                e["moved_to"] = None
+        elif kind == "carried":
+            if between is None:
+                e["thread"] = [{**m, "earlier": True} for m in _threads(c, [d["task"]], (d["start"], d["end"])).get(d["task"], _NO_THREAD)["thread"]]
+                seen[tid] = d["upto"]
+        elif kind == "read":
+            if not d.get("opened"):  # a card-opened mark (record_open) only measures time; it is not "replies seen"
+                seen[tid] = max(seen.get(tid, 0), d.get("upto") or r["seq"])
+        elif kind in ("delivered", "routed"):
+            for m in e["thread"]:
+                if m["kind"] == "message" and m["seq"] <= (d.get("upto") or r["seq"]) and d.get("how") in DELIVERED_HOWS:
                     old = m["status"]["delivered"]
-                    if m["seq"] <= upto and how in DELIVERED_HOWS and not (old and old["how"] in FINAL_HOWS):
-                        m["status"]["delivered"] = {"at": r["at"], "how": how}
-            elif kind == "seen" and agent:
-                for m in mine:
-                    if m["seq"] <= (d.get("upto") or r["seq"]) and not m["status"]["seen"]:
-                        m["status"]["seen"] = r["at"]
-            elif kind in ("reply", "handled") and agent:
-                for m in mine:
-                    if not m["status"]["answered"]:
-                        m["status"]["answered"] = r["at"]
-            if kind != "reply":
-                continue
-        if kind == "read":
-            if '"opened"' not in r["detail"]:  # a card-opened mark (record_open) only measures time; it is not "replies seen"
-                upto = json.loads(r["detail"] or "{}").get("upto")
-                e["unread_replies"] = sum(1 for m in e["thread"] if m["kind"] == "reply" and m["seq"] > upto) if upto else 0
-            continue
-        if kind == "message" and agent:
-            continue  # only the signed-in board writes messages; anything else is not part of the chat
-        if kind == "reply" and not agent:
-            continue
-        msg = {"seq": r["seq"], "at": r["at"], "kind": kind, "by": r["actor"],
-               "text": json.loads(r["detail"]).get("text", "")}
-        if kind == "message":
-            e["unread_replies"] = 0  # they were looking at the thread when they wrote
-            msg["status"] = {"delivered": None, "seen": None, "answered": None}
-        else:
-            e["unread_replies"] += 1
-        e["thread"].append(msg)
+                    if not (old and old["how"] in FINAL_HOWS):
+                        m["status"]["delivered"] = {"at": r["at"], "how": d["how"]}
+        elif kind == "message" and not agent:   # only the signed-in board writes messages; anything else is not part of the chat
+            seen[tid] = max(seen.get(tid, 0), d.get("upto") or r["seq"])   # they were looking at the thread when they wrote
+            e["thread"].append({"seq": r["seq"], "at": r["at"], "kind": kind, "by": r["actor"], "text": d.get("text", ""),
+                                "status": {"delivered": None, "seen": None, "answered": None}})
+        elif agent and kind in ("seen", "reply", "handled"):
+            for m in e["thread"]:
+                if m["kind"] == "message":
+                    mark = m["status"]
+                    if kind == "seen":
+                        if m["seq"] <= (d.get("upto") or r["seq"]):
+                            mark["seen"] = mark["seen"] or r["at"]
+                    elif m.get("earlier") or not d.get("for"):
+                        mark["answered"] = mark["answered"] or r["at"]
+            if kind == "reply":
+                e["thread"].append({"seq": r["seq"], "at": r["at"], "kind": kind, "by": r["actor"], "text": d.get("text", "")})
+    for tid, e in out.items():
+        if e["moved_to"] and not c.execute("SELECT 1 FROM tasks WHERE id=? AND status!='cancelled'", (e["moved_to"]["ask"],)).fetchone():
+            e["moved_to"] = None                            # they cancelled that ask: the chat is the task's own again (as in Store._goes_to)
+        e["unread_replies"] = sum(1 for m in e["thread"] if m["kind"] == "reply" and m["seq"] > seen.get(tid, 0))
     return out
 
 
-_NO_THREAD = {"thread": [], "unread_replies": 0}
+_NO_THREAD = {"thread": [], "unread_replies": 0, "moved_to": None}
 
 
-def _with_wanted(c, t) -> dict:
-    """What only an ask has: who the human wants to do it (`wanted`: agent, model, effort), or None."""
-    if is_ask_key(t["key"]):
-        w = c.execute("SELECT detail FROM events WHERE task_id=? AND kind='wanted' ORDER BY seq DESC LIMIT 1", (t["id"],)).fetchone()
-        t["wanted"] = (json.loads(w["detail"]) if w else None) or None
+def _as_ask(c, t) -> dict:
+    """What only an ask has: who the human wants to do it (`wanted`: agent, model, effort), or None; and `from_task`, the task whose chat it
+    carries on: {"id", "key", "title", "status", "files": those that were on it when the chat was moved}, or None."""
+    if not is_ask_key(t["key"]):
+        return t
+    w = c.execute("SELECT detail FROM events WHERE task_id=? AND kind='wanted' ORDER BY seq DESC LIMIT 1", (t["id"],)).fetchone()
+    t["wanted"] = (json.loads(w["detail"]) if w else None) or None
+    r = c.execute("SELECT detail FROM events WHERE task_id=? AND kind='carried' ORDER BY seq DESC LIMIT 1", (t["id"],)).fetchone()
+    d = json.loads(r["detail"]) if r else {}
+    old = d and c.execute("SELECT id, key, title, status FROM tasks WHERE id=?", (d["task"],)).fetchone()
+    t["from_task"] = None
+    if old:
+        ids = {json.loads(e["detail"]).get("file_id") for e in c.execute(
+            "SELECT detail FROM events WHERE task_id=? AND seq>? AND seq<? AND kind IN ('upload','attached')", (old["id"], d["start"], d["end"]))}
+        t["from_task"] = {**dict(old), "files": [file_to_dict(f, _root(c), old["key"]) for f in c.execute(
+            "SELECT * FROM files WHERE task_id=? ORDER BY id", (old["id"],)) if f["id"] in ids]}
     return t
 
 
@@ -1718,7 +1764,7 @@ class Store:
     def get(self, ref) -> dict:
         c = self._conn()
         try:
-            return _with_wanted(c, _task(c, resolve(c, ref)))
+            return _as_ask(c, _task(c, resolve(c, ref)))
         finally:
             c.close()
 
@@ -1902,6 +1948,7 @@ class Store:
             out = []
             for r in c.execute("SELECT * FROM tasks ORDER BY updated_at DESC"):
                 t = row_to_task(r)
+                moved = _moved(c, t["id"]) if t["status"] in CLOSED and t["id"] in closed_at else None
                 has_note = bool(t["note"]) and (not since or (t["note_at"] or "") > since)
                 just_closed = t["status"] in CLOSED and t["id"] in closed_at
                 if not (has_note or just_closed or t["id"] in answered):
@@ -1926,6 +1973,7 @@ class Store:
                         "answered_at": answered.get(t["id"]),
                         "waiting_on": t["waiting_on"],
                         "updated_at": t["updated_at"],
+                        "moved_to": moved["ask"] if moved and moved["closed"] else None,
                     }
                 )
             return out
@@ -2521,25 +2569,23 @@ class Store:
             return self.add_reply(ref, line, actor=actor)
         return self.set_note(ref, (old + "\n" + line) if old else line, actor=actor, added=line)
 
-    def _chat_event(self, ref, kind, text, actor, limit, extra=None):
-        text = _str(kind, text, limit, required=True, multiline=True)
-        c = self._conn()
-        try:
-            with _Tx(c):
-                t = resolve(c, ref)
-                seq = _event(c, t["id"], actor, kind, {**(extra or {}), "text": text})
-                return {"task": _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()),
-                        "seq": seq}
-        finally:
-            c.close()
-
     def add_message(self, ref, text, actor="founder", extra=None) -> dict:
         """The human's chat message to the agent that owns the task. Recorded only as the actor `founder` (the
         signed-in web board). Does not touch the task: status, note and ticks stay as they are."""
         if actor != "founder":
             raise ValidationError("a message is written by the human on the web board; agents answer with `ftask reply`")
         _refuse_credential(text)
-        return self._chat_event(ref, "message", text, actor, LIMITS["message"], extra)
+        text = _str("message", text, LIMITS["message"], required=True, multiline=True)
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                if self._goes_to(c, t["id"]):
+                    raise ChatMoved("this chat is carried on in Ask: write there, or open the task again")
+                seq = _event(c, t["id"], actor, "message", {**(extra or {}), "text": text})
+                return {"task": _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()), "seq": seq}
+        finally:
+            c.close()
 
     def record_delivery(self, ref, how, upto=None, actor="board/push") -> dict:
         """The push hook says where the human's messages up to event `upto` went (how: pushed, opened, held, opening, busy,
@@ -2586,8 +2632,8 @@ class Store:
     def _unseen(c, task_id):
         """The seq of their newest message when no agent has read, answered or confirmed anything since, else None."""
         last = c.execute("SELECT MAX(seq) FROM events WHERE task_id=? AND actor='founder' AND kind='message'", (task_id,)).fetchone()[0]
-        return last if last and not c.execute("SELECT 1 FROM events WHERE task_id=? AND seq>? AND actor!='founder' AND kind IN "
-                                              "('seen','reply','handled') LIMIT 1", (task_id, last)).fetchone() else None
+        return last if last and not c.execute("SELECT 1 FROM events e WHERE task_id=? AND seq>? AND actor!='founder' AND kind IN "
+                                              "('seen','reply','handled') AND NOT " + FORWARDED + " LIMIT 1", (task_id, last)).fetchone() else None
 
     # ---- the Ask page (ftask/ask.py) ---------------
 
@@ -2613,15 +2659,70 @@ class Store:
         finally:
             c.close()
 
-    def ask_route(self, ref, how, actor, seat="", session="", pane="") -> dict:
-        """Where the push hook sent an ask: a `routed` event (how: pushed, held, opening, opened, busy, responder). The agent
+    @staticmethod
+    def _goes_to(c, task_id):
+        """The row of the ask that replies to this task go to, or None. Never one they have cancelled: nobody looks there."""
+        m = _moved(c, task_id)
+        return m and c.execute("SELECT * FROM tasks WHERE id=? AND status!='cancelled'", (m["ask"],)).fetchone()
+
+    def move_chat(self, ref, ask, nonce, text="", upto=None, closer="board/ask", same_s=0, actor="founder") -> dict:
+        """The chat on a task carries on in an ask made for it here, all in one transaction: the ask, the links between the two (see
+        _threads), the end of the task, and `text` (what they had typed) as the ask's first message. `ask`: the fields of the ask.
+        `nonce` stands for this one press: sent again, it finds the ask it made and changes nothing. `upto`: the last event of the chat
+        that was on their screen; a later reply is unread in the ask. `same_s`: a `text` that they already sent as the last message, at most
+        this long ago, is not sent twice.
+        The task is closed by the board, not by them: their own Done means "go ahead" to an agent, and here they approved and answered
+        nothing. A task of the agents' own stays on their list, and a closed one stays as it is.
+        Returns {"ask": its id, "task", "closed"}."""
+        if text:
+            _refuse_credential(text)
+            text = _str("message", text, LIMITS["message"], required=True, multiline=True)
+        fields = normalize_fields(ask)
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t, ts = resolve(c, ref), now()
+                moves = [{**json.loads(e["detail"]), "seq": e["seq"]} for e in
+                         c.execute("SELECT seq, detail FROM events WHERE task_id=? AND kind='moved' ORDER BY seq", (t["id"],))]
+                again = next((m for m in moves if m["nonce"] == nonce), None)
+                if again:
+                    return {"ask": again["ask"], "task": _task(c, t), "closed": False}
+                if is_ask_key(t["key"]):
+                    raise ValidationError("this is an ask already")
+                if self._goes_to(c, t["id"]):
+                    raise ChatMoved("this chat is carried on in Ask already")
+                start = moves[-1]["seq"] if moves else 0
+                said = _threads(c, [t["id"]], (start, 1 << 62)).get(t["id"], _NO_THREAD)["thread"]
+                if not said and not text:
+                    raise ValidationError("there are no messages to move" if not moves else "there is nothing new to move since the last time")
+                last = said[-1] if said else None
+                if last and last["kind"] == "message" and last["text"] == text and (datetime.now(timezone.utc) - _parse_at(last["at"])).total_seconds() < same_s:
+                    text = ""
+                a = self._create(c, fields, closer)["task"]["id"]
+                close = t["status"] not in CLOSED and not is_agent_task(dict(t))
+                end = _event(c, t["id"], closer, "moved", {"ask": a, "nonce": nonce, "closed": close}, ts)
+                upto = end if upto is None else min(end, max(0, upto))
+                _event(c, a, closer, "carried", {"task": t["id"], "title": t["title"], "start": start, "end": end, "upto": upto}, ts)
+                c.execute("INSERT INTO owners(task_id, context, at) SELECT ?, context, at FROM owners WHERE task_id=?", (a, t["id"]))
+                if close:
+                    c.execute("UPDATE tasks SET status='done', waiting_on='', done_at=?, updated_at=?, claimed_by='', claim_until=NULL WHERE id=?",
+                              (ts, ts, t["id"]))
+                    _event(c, t["id"], closer, "done", {"from": t["status"], "waiting_on": "", "moved_to": a}, ts)
+                if text:
+                    _event(c, a, actor, "message", {"text": text, "upto": upto}, ts)
+                return {"ask": a, "task": _task(c, resolve(c, t["id"])), "closed": close}
+        finally:
+            c.close()
+
+    def ask_route(self, ref, how, actor, seat="", session="", pane="", upto=None) -> dict:
+        """Where the push hook sent an ask, up to their message `upto`: a `routed` event (how: pushed, held, opening, opened, busy, responder). The agent
         window that has it becomes the task's owner, so the follow-up loop can remind it before it has answered anything."""
         c = self._conn()
         try:
             with _Tx(c):
                 t = resolve(c, ref)
                 ts = now()
-                seq = _event(c, t["id"], actor, "routed", {"how": how, "seat": seat, "session": session, "pane": pane}, ts)
+                seq = _event(c, t["id"], actor, "routed", {"how": how, "seat": seat, "session": session, "pane": pane, **({"upto": int(upto)} if upto else {})}, ts)
                 c.execute("DELETE FROM owners WHERE task_id=?", (t["id"],))
                 if session and pane:
                     c.execute("INSERT INTO owners(task_id, context, at) VALUES(?,?,?)",
@@ -2641,7 +2742,7 @@ class Store:
                 (prefix, prefix + "\U0010ffff", limit)).fetchall()
             out = []
             for r in rows:
-                t = _with_wanted(c, _task(c, r))
+                t = _as_ask(c, _task(c, r))
                 t["ask_events"] = self._ask_events(c, t["id"])
                 out.append(t)
             return out
@@ -2656,7 +2757,7 @@ class Store:
     def ask(self, ref) -> dict:
         c = self._conn()
         try:
-            t = _with_wanted(c, _task(c, resolve(c, ref)))
+            t = _as_ask(c, _task(c, resolve(c, ref)))
             t["ask_events"] = self._ask_events(c, t["id"])
             return t
         finally:
@@ -2691,10 +2792,20 @@ class Store:
             c.close()
 
     def add_reply(self, ref, text, actor="cli") -> dict:
-        """An agent's reply in the task's chat. Never changes the task's status."""
+        """An agent's reply in the task's chat. Never changes the task's status. When the human has moved the chat to an ask, the reply goes
+        there, for an agent at work on the task may not know: the result's task is then the ask, and `moved_from` the task."""
         if _actor(actor) == "founder":
             raise ValidationError("the actor 'founder' (the human) is reserved for the web board; a reply is written by an agent")
-        return self._chat_event(ref, "reply", text, actor, LIMITS["reply"])
+        text = _str("reply", text, LIMITS["reply"], required=True, multiline=True)
+        c = self._conn()
+        try:
+            with _Tx(c):                 # where the chat is now is read in the same transaction: no move can come in between
+                t = resolve(c, ref)
+                to = self._goes_to(c, t["id"])
+                seq = _event(c, (to or t)["id"], actor, "reply", {**({"for": t["id"]} if to else {}), "text": text})
+                return {"task": _task(c, to or t), "seq": seq, **({"moved_from": t["id"]} if to else {})}
+        finally:
+            c.close()
 
     # ---- who does an ask (routing.py), and who has started on it
 
@@ -2743,7 +2854,8 @@ class Store:
             with _Tx(c):
                 t = resolve(c, ref)
                 if t["status"] in CLOSED:
-                    raise ValidationError(f"this task is already {t['status']}")
+                    to = self._goes_to(c, t["id"])
+                    raise ValidationError(f"the human carries this on in the ask {to['id']}: take that one" if to else f"this task is already {t['status']}")
                 cur = _taken(c, t["id"])
                 mine = cur and _same_agent(cur["session"], cur["by"], agent_session(), who)
                 if cur and not mine and cur["age"] < TAKEN_S:
@@ -2761,6 +2873,89 @@ class Store:
         try:
             t = resolve(c, ref)
             return None if t["status"] in CLOSED else _taken_out(_taken(c, t["id"]))
+        finally:
+            c.close()
+
+    # ---- an agent that the board starts itself (starter.py)
+
+    def start_claim(self, ref, seq, agent, by="started/agent", session="") -> bool:
+        """May an agent be started for their message `seq`, and is it this caller that starts it? Looked at and written down in one
+        transaction (a `starting` event), so one message starts one agent, whoever else is looking; and the ask is taken for that agent, named `by`
+        in `session`, so no other takes it while the program starts (start_ended frees it). Yes when it is the newest message on an open ask
+        and no agent has it: none has taken the ask, read or answered that message, got it from a hook, or been started for it.
+        With `session` the caller holds the ask's lock (starter.py), as whoever starts an agent does until that agent has ended. So one started
+        earlier that still seems to have the ask is gone: its starter was ended before it could say so (a restart of the service on Windows)."""
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                newest = c.execute("SELECT MAX(seq) FROM events WHERE task_id=? AND kind='message' AND actor='founder'", (t["id"],)).fetchone()[0]
+                on = _taken(c, t["id"])
+                gone = session and on and on["session"] and c.execute(
+                    "SELECT s.detail FROM events s JOIN events k ON k.seq=s.seq+1 AND k.task_id=s.task_id WHERE s.task_id=? AND s.kind='starting' AND k.kind='taken' "
+                    "AND k.session=?", (t["id"], on["session"])).fetchone()
+                if gone:
+                    d = json.loads(gone["detail"])
+                    _event(c, t["id"], "board/start", "released", {"take": on["seq"]})
+                    if not on["replied"]:
+                        _event(c, t["id"], "board/start", "start-failed", {"text": "%s was started for this and was stopped without an answer." % d["agent"], "upto": d["upto"]})
+                    on = None
+                if t["status"] in CLOSED or not is_ask_key(t["key"]) or not seq or newest != seq or (on and on["age"] < TAKEN_S):
+                    return False
+                for e in c.execute("SELECT seq, kind, detail FROM events WHERE task_id=? AND seq>? AND actor!='founder'", (t["id"], seq)):
+                    d = json.loads(e["detail"] or "{}")
+                    got = (d.get("upto") or e["seq"]) >= seq
+                    if (e["kind"] in ("reply", "handled") and not d.get("for")) or (got and (
+                            e["kind"] in ("seen", "starting") or (e["kind"] in ("delivered", "routed") and d.get("how") in FINAL_HOWS))):
+                        return False
+                _event(c, t["id"], "board/start", "starting", {"upto": seq, "agent": agent})
+                if session:
+                    token = AGENT_SESSION.set(session)
+                    try:
+                        _event(c, t["id"], by, "taken", {"step": ""})
+                    finally:
+                        AGENT_SESSION.reset(token)
+                return True
+        finally:
+            c.close()
+
+    def start_ended(self, ref, seq, session, text="") -> None:
+        """The agent started for their message `seq` has ended: what that session had taken is free again. `text`: why it gave no answer; a
+        `start-failed` event, which is no reply: their messages stay unanswered."""
+        c = self._conn()
+        try:
+            with _Tx(c):
+                t = resolve(c, ref)
+                cur = _taken(c, t["id"])
+                if cur and session and cur["session"] == session:
+                    _event(c, t["id"], "board/start", "released", {"take": cur["seq"]})
+                if text:
+                    _event(c, t["id"], "board/start", "start-failed", {"text": text, "upto": seq})
+        finally:
+            c.close()
+
+    def answered(self, ref, seq) -> bool:
+        """Has the ask been closed, or has an agent answered or confirmed their message `seq`?"""
+        c = self._conn()
+        try:
+            t = resolve(c, ref)
+            return t["status"] in CLOSED or c.execute("SELECT 1 FROM events e WHERE task_id=? AND seq>? AND actor!='founder' AND kind IN ('reply','handled') "
+                                                      "AND NOT " + FORWARDED + " LIMIT 1", (t["id"], seq)).fetchone() is not None
+        finally:
+            c.close()
+
+    def start_failed(self, ref) -> str:
+        """Why the agent started for their newest message gave no answer, or "": nothing failed, or an agent or they have been on it since."""
+        c = self._conn()
+        try:
+            t = resolve(c, ref)
+            r = c.execute("SELECT seq, detail FROM events WHERE task_id=? AND kind='start-failed' ORDER BY seq DESC LIMIT 1", (t["id"],)).fetchone()
+            d = json.loads(r["detail"]) if r else {}
+            if not r or t["status"] in CLOSED or c.execute(
+                    "SELECT 1 FROM events e WHERE task_id=? AND ((kind='message' AND actor='founder' AND seq>?) OR (kind IN ('reply','handled','taken') "
+                    "AND actor!='founder' AND seq>? AND NOT " + FORWARDED + ")) LIMIT 1", (t["id"], d["upto"], r["seq"])).fetchone():
+                return ""
+            return d["text"]
         finally:
             c.close()
 
@@ -2793,7 +2988,7 @@ class Store:
         try:
             q = ("SELECT e.task_id AS f_task, e.seq AS f_seq, e.kind AS f_kind, e.at AS f_at, t.*, "
                  "o.context AS f_owner, EXISTS(SELECT 1 FROM events a WHERE a.task_id=e.task_id AND a.seq>e.seq "
-                 "AND a.actor!='founder' AND ((e.kind='message' AND a.kind IN ('handled','reply')) OR "
+                 "AND a.actor!='founder' AND ((e.kind='message' AND a.kind IN ('handled','reply') AND NOT " + FORWARDED.replace("e.", "a.") + ") OR "
                  "(e.kind!='message' AND a.kind='handled'))) AS has_ack "
                  "FROM events e JOIN (SELECT task_id, MAX(seq) AS seq FROM events "
                  "WHERE actor='founder' AND kind IN ('done','cancelled','message') GROUP BY task_id) m "
@@ -2806,31 +3001,73 @@ class Store:
             cutoff = (datetime.now(timezone.utc) - timedelta(seconds=older_than_s)).isoformat(
                 timespec="milliseconds").replace("+00:00", "Z")
             out = []
-            for r in c.execute(q + " ORDER BY e.seq", args).fetchall():
-                if r["f_at"] > cutoff:
-                    continue
-                if r["f_kind"] in CLOSED and r["status"] not in CLOSED:
-                    continue  # reopened since: it is an open task again, not a missed close
-                if r["has_ack"]:
-                    if not self._ask_gone_quiet(c, r, {"kind": r["f_kind"], "seq": r["f_seq"]}):
-                        continue
+
+            def add(r):
                 task = row_to_task(r)
                 out.append({"id": task["id"], "key": task["key"], "project": task["project"], "title": task["title"],
                             "status": task["status"], "created_by": task["created_by"],
                             "founder_seq": r["f_seq"], "founder_kind": r["f_kind"], "founder_at": r["f_at"],
                             "owner": json.loads(r["f_owner"]) if r["f_owner"] else {},
-                            "wanted": _with_wanted(c, dict(task)).get("wanted"), "taken": _taken_out(_taken(c, task["id"])) if task["status"] not in CLOSED else None})
-            return out
+                            "wanted": _as_ask(c, dict(task)).get("wanted"), "taken": _taken_out(_taken(c, task["id"])) if task["status"] not in CLOSED else None})
+            for r in c.execute(q + " ORDER BY e.seq", args).fetchall():
+                if r["f_at"] > cutoff:
+                    continue
+                if r["f_kind"] in CLOSED and r["status"] not in CLOSED:
+                    continue  # reopened since: it is an open task again, not a missed close
+                owed = self._owed_in_ask(c, r["f_task"], r["f_seq"], r["has_ack"]) if r["f_kind"] == "message" else None
+                if owed is False:
+                    continue
+                if owed is None and r["has_ack"]:
+                    if not self._ask_gone_quiet(c, r, {"kind": r["f_kind"], "seq": r["f_seq"]}):
+                        continue
+                add(r)
+            # a question that went along to an ask, when the task it came from has gone on without it: owed in the ask, whatever became of the task
+            for r in c.execute("SELECT t.*, o.context AS f_owner, k.detail AS carried FROM events k JOIN tasks t ON t.id=k.task_id LEFT JOIN owners o ON o.task_id=t.id "
+                               "WHERE k.kind='carried' AND t.status!='cancelled' ORDER BY k.seq").fetchall():
+                d = json.loads(r["carried"])
+                f = c.execute("SELECT seq AS f_seq, kind AS f_kind, at AS f_at FROM events WHERE task_id=? AND seq>? AND seq<? AND actor='founder' AND kind='message' "
+                              "ORDER BY seq DESC LIMIT 1", (d["task"], d["start"], d["end"])).fetchone()
+                if not f or f["f_at"] > cutoff or (since and f["f_at"] <= since) or not self._next_act(c, d["task"], f["f_seq"]):
+                    continue
+                acked = c.execute("SELECT 1 FROM events e WHERE task_id=? AND seq>? AND seq<? AND actor!='founder' AND kind IN ('handled','reply') AND NOT " + FORWARDED +
+                                  " LIMIT 1", (d["task"], f["f_seq"], d["end"])).fetchone()
+                if self._owed_in_ask(c, d["task"], f["f_seq"], acked):
+                    add({**dict(r), **dict(f)})
+            return sorted(out, key=lambda x: x["founder_seq"])
         finally:
             c.close()
+
+    @staticmethod
+    def _next_act(c, task_id, seq):
+        """The number of the next thing they wrote or closed on this task after `seq`, or None."""
+        return c.execute("SELECT MIN(seq) FROM events WHERE task_id=? AND seq>? AND actor='founder' AND kind IN ('done','cancelled','message')", (task_id, seq)).fetchone()[0]
+
+    @classmethod
+    def _owed_in_ask(cls, c, task_id, seq, acked):
+        """The chat with their message `seq` was moved to an ask: does an agent still owe them something there? By the rule for a message on an
+        ask: a reply (`acked`: one came before the move) and an end, and no silence of ASK_QUIET_S in between. None: it was not moved, or that ask is gone."""
+        m = c.execute("SELECT seq, at, detail FROM events WHERE task_id=? AND kind='moved' AND seq>? ORDER BY seq LIMIT 1", (task_id, seq)).fetchone()
+        a = m and c.execute("SELECT id, status FROM tasks WHERE id=?", (json.loads(m["detail"])["ask"],)).fetchone()
+        if not a:
+            return None
+        if a["status"] == "cancelled" or c.execute("SELECT 1 FROM events WHERE seq>? AND (task_id=? OR (task_id=? AND seq<?)) AND kind='handled' AND actor!='founder' LIMIT 1",
+                                                   (seq, a["id"], task_id, cls._next_act(c, task_id, seq) or 1 << 62)).fetchone():
+            return False
+        said = c.execute("SELECT MAX(at) FROM events WHERE task_id=? AND kind IN ('reply','taken') AND actor!='founder'", (a["id"],)).fetchone()[0]
+        if not acked and not c.execute("SELECT 1 FROM events WHERE task_id=? AND kind='reply' AND actor!='founder' LIMIT 1", (a["id"],)).fetchone():
+            return True
+        if a["status"] in CLOSED or c.execute("SELECT 1 FROM events WHERE task_id=? AND kind='message' AND actor='founder' LIMIT 1", (a["id"],)).fetchone():
+            return False                                    # with a message of its own the ask itself is chased
+        last = _parse_at(max(said or "", m["at"]))
+        return last is not None and (datetime.now(timezone.utc) - last).total_seconds() >= ASK_QUIET_S
 
     @staticmethod
     def _ask_gone_quiet(c, t, act) -> bool:
         """Is this an open ask whose agent answered something and then went silent without closing or confirming it?"""
         if act["kind"] != "message" or t["status"] in CLOSED or not (t["key"] or "").startswith(settings.ask_prefix()):
             return False
-        evs = c.execute("SELECT kind, at FROM events WHERE task_id=? AND seq>? AND actor!='founder' AND kind NOT IN ('routed','asked-of','seen','delivered') "
-                        "ORDER BY seq", (t["id"], act["seq"])).fetchall()
+        evs = c.execute("SELECT kind, at FROM events e WHERE task_id=? AND seq>? AND actor!='founder' AND kind NOT IN ('routed','asked-of','seen','delivered',"
+                        "'starting','start-failed','released') AND NOT " + FORWARDED + " ORDER BY seq", (t["id"], act["seq"])).fetchall()
         if not evs or any(e["kind"] == "handled" for e in evs):
             return False
         last = _parse_at(evs[-1]["at"])
@@ -3215,14 +3452,17 @@ class Store:
         return fs.files_root(self.path)
 
     def list_files(self, ref=None, direction=None) -> list:
+        """Of an ask that carries on a task's chat, also the files that came along: the human sees them there."""
         c = self._conn()
         try:
             root = _root(c)
             q = ("SELECT f.*, t.key AS task_key FROM files f LEFT JOIN tasks t ON t.id=f.task_id")
             where, args = [], []
             if ref is not None:
-                where.append("f.task_id=?")
-                args.append(resolve(c, ref)["id"])
+                t = resolve(c, ref)
+                came = [f["id"] for f in (_as_ask(c, dict(t)).get("from_task") or {}).get("files", [])]
+                where.append("(f.task_id=? OR f.id IN (%s))" % ",".join(str(int(i)) for i in came))
+                args.append(t["id"])
             if direction:
                 where.append("f.direction=?")
                 args.append(direction)
@@ -3258,6 +3498,12 @@ class Store:
         finally:
             c.close()
 
+    def _file_home(self, c, ref, direction, step_index):
+        """-> (the row of the task a new file goes on, {"moved_from": the task they named} when that is an ask its chat was moved to)."""
+        t = resolve(c, ref)
+        to = self._goes_to(c, t["id"]) if direction == "agent" and step_index is None else None
+        return to or t, {"moved_from": t["id"]} if to else {}
+
     def ingest(self, ref, reader, *, name, size=None, step_index=None, label="", client_mime=None,
                by="cli", direction="agent", max_size=None, dedupe=False) -> dict:
         """Stream `reader` (anything with .read(n)) into the file store and record it on the task.
@@ -3265,7 +3511,8 @@ class Store:
         Memory use is one chunk. `size`: exact number of bytes expected (HTTP uploads) or None to read to EOF.
         With dedupe=True (agent attachments) an identical file with the same name/step is a no-op and a changed
         file with the same name/step replaces the old one.
-        Returns {"file": dict, "action": "created"|"unchanged"|"replaced"}.
+        When the human has moved the chat to an ask, an agent's file goes there as its reply does (add_reply), unless it is for a step.
+        Returns {"file": dict, "action": "created"|"unchanged"|"replaced"}, and then `moved_from`: the task.
         """
         if direction not in ("founder", "agent"):
             raise ValidationError("bad direction")
@@ -3273,7 +3520,7 @@ class Store:
         name = fs.sanitize_name(name)
         c = self._conn()
         try:
-            t = resolve(c, ref)
+            t, moved = self._file_home(c, ref, direction, step_index)
             nsteps = len(json.loads(t["steps"]))
         finally:
             c.close()
@@ -3330,7 +3577,9 @@ class Store:
             c = self._conn()
             try:
                 with _Tx(c):
-                    t = resolve(c, ref)
+                    was, (t, moved) = t["id"], self._file_home(c, ref, direction, step_index)
+                    if t["id"] != was:
+                        raise ChatMoved("the human moved this chat while the file was on its way: attach it again")
                     if dedupe:
                         same = c.execute(
                             "SELECT * FROM files WHERE task_id=? AND direction=? AND name=? AND step_index IS ? "
@@ -3338,7 +3587,7 @@ class Store:
                         for old in same:
                             if old["sha256"] == sha and old["label"] == label:
                                 os.unlink(tmp)
-                                return {"file": file_to_dict(old, _root(c), t["key"]), "action": "unchanged"}
+                                return {"file": file_to_dict(old, _root(c), t["key"]), "action": "unchanged", **moved}
                         removed = list(same)
                     reuse = None  # a replaced file keeps its path, so the name the human sees never changes
                     if removed:
@@ -3382,7 +3631,7 @@ class Store:
             for old in removed:
                 if old["stored_path"] != stored:
                     fs.delete_stored(root, old["stored_path"])
-            return {"file": d, "action": "replaced" if removed else "created"}
+            return {"file": d, "action": "replaced" if removed else "created", **moved}
         except BaseException:
             for leftover in (tmp, final):
                 if leftover is not None:

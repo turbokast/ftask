@@ -88,10 +88,12 @@ html[data-stream] nav.views a.plugin-link, html[data-stream] #tab-ask { display:
 .budget-in-menu { display: none; }
 .tool { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 8px 12px; border: 0; border-radius: var(--r2);
   background: transparent; color: var(--ink-2); font-weight: 500; text-align: left; cursor: pointer; }
+.tool > span:not(.sw) { min-width: 0; overflow-wrap: break-word; }
+.stream-btn { flex-wrap: wrap; } .stream-btn > span:not(.sw) { flex: 1 1 0; min-width: min-content; }
 .tool:hover { background: var(--sunken); color: var(--ink); }
 .stream-btn .sw { width: 34px; height: 20px; border-radius: 999px; background: var(--rule-2); position: relative; flex: none; margin-left: auto; transition: background-color .2s; }
 .stream-btn .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--surface); transition: transform .2s var(--ease); }
-.stream-btn[aria-pressed="true"] { color: var(--on-air); font-weight: 700; }
+.stream-btn[aria-pressed="true"] { color: var(--hot); font-weight: 700; }
 .stream-btn[aria-pressed="true"] .sw { background: var(--on-air); }
 .stream-btn[aria-pressed="true"] .sw::after { transform: translateX(14px); }
 
@@ -100,6 +102,7 @@ html[data-stream] nav.views a.plugin-link, html[data-stream] #tab-ask { display:
   background: var(--on-air); color: #fff; padding: 8px 14px; font-weight: 700; text-align: center; letter-spacing: .02em; font-size: var(--t-sm); }
 .onair .dot { width: 10px; height: 10px; border-radius: 50%; background: #fff; flex: none; }
 .onair small { font-weight: 500; opacity: .95; font-size: var(--t-sm); }
+.onair .oa-short { display: none; }
 html[data-stream] .onair { display: flex; }
 html[data-stream] body::after { content: ""; position: fixed; inset: 0; border: 4px solid var(--on-air); pointer-events: none; z-index: var(--z-onair); }  /* the whole screen is framed while live */
 @media (prefers-reduced-motion: no-preference) { html[data-stream] .onair .dot { animation: pulse 1.6s ease-in-out infinite; } }
@@ -373,14 +376,15 @@ video.fmedia { max-height: 24rem; background: #000; border-radius: var(--r2); }
 .chat .act.working { color: var(--ink); font-weight: 600; } .chat .act.working i { background: var(--go-text); border-color: var(--go-text); }
 @media (prefers-reduced-motion: no-preference) { .chat .act.working i { animation: pulse 1.6s ease-in-out infinite; } }
 .marks { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px 10px; margin-top: 4px; font: 600 var(--t-xs)/1.4 var(--sans); color: var(--ink-3); white-space: normal; }
-.marks .mk { opacity: .55; }
+.marks .mk { color: var(--ink-2); }
 .marks .mk::before { content: "\25CB"; margin-right: 3px; }
-.marks .mk.on { opacity: 1; color: var(--go-text); }
+.marks .mk.on { color: var(--go-text); font-weight: 700; }
 .marks .mk.on::before { content: "\2713"; }
-.marks .mk.wait { opacity: 1; color: var(--ink-2); }
+.marks .mk.wait { color: var(--ink); }
 .marks .mk.wait::before { content: "\2026"; }
 .chat-row { display: flex; gap: var(--s2); align-items: flex-end; }
 .chat-row textarea { flex: 1; min-width: 0; min-height: 44px; }
+.to-ask { margin-top: var(--s2); } .to-ask .btn { padding-left: 0; } .to-ask .save-state { display: block; }
 .save-state.ok { color: var(--go-text); font-weight: 700; }
 .save-state.err { color: var(--hot); font-weight: 700; }
 .agents-read { display: inline-block; padding: 1px 7px; font: 700 .68rem/1.5 var(--sans); text-transform: uppercase; letter-spacing: .05em; color: var(--ask-text); background: var(--ask-soft); border-radius: 999px; vertical-align: middle; }
@@ -441,6 +445,9 @@ dialog.help dd { margin: 0; color: var(--ink-2); }
   dialog.help { width: 100%; max-width: 100%; margin: auto 0 0; border-radius: var(--r3) var(--r3) 0 0; padding-bottom: calc(var(--s5) + env(safe-area-inset-bottom)); max-height: 92dvh; }
 }
 
+dialog.help { overflow-wrap: anywhere; }
+dialog.help #help-close { min-height: 44px; }
+
 /* site logins, secrets */
 dialog.logins { width: min(96vw, 42rem); }
 .lf-intro, .login-note { color: var(--ink-2); font-size: var(--t-sm); margin: 4px 0 10px; }
@@ -474,17 +481,29 @@ ul.login-list li:first-child { border-top: 0; }
 .secret-uses { margin: 4px 0 0; font-size: var(--t-xs); color: var(--ink-3); }
 .secret-uses summary { cursor: pointer; }
 
+/* =========================== phone and tablet: the tools are a menu under the top-right button =========================== */
+@media (max-width: 1179px) {
+  .menu-btn { display: inline-grid !important; margin-left: auto; }
+  .tools[popover] { position: fixed; inset: auto var(--s3) auto auto; top: calc(60px + env(safe-area-inset-top)); margin: 0; padding: var(--s2); width: min(92vw, 20rem);
+    max-height: calc(100dvh - 72px); overflow-y: auto; border: 1px solid var(--rule); border-radius: var(--r3); background: var(--surface); color: var(--ink); box-shadow: var(--shadow-2); }
+  .tools:popover-open { display: flex; }
+  .onair { flex-wrap: nowrap; white-space: nowrap; font-size: min(var(--t-sm), 4vw); } .onair small { font-size: inherit; } .onair .oa-long { display: none; } .onair .oa-short { display: inline; }
+  html[data-stream] .tools[popover] { top: calc(97px + env(safe-area-inset-top)); }
+  .tools .budget-in-menu:not(:empty) { display: block; padding: var(--s3); border-top: 1px solid var(--rule); margin-top: var(--s2); }
+  .chips-top .chip-btn, .seg .chip-btn, .btn.small, p.claude-hidden .btn { min-height: 44px; }
+  .step-main label.step-text { min-height: 44px; } ol.steps > li:has(> .step-main:last-child > label) { padding-bottom: var(--s1); } .step-main:has(> label) + * { margin-top: 0; }
+}
+
 /* =========================== phone (one column) =========================== */
 @media (max-width: 759px) {
   .side { position: sticky; top: 0; z-index: var(--z-head); padding: calc(var(--s2) + env(safe-area-inset-top)) var(--s2) var(--s2) var(--s4);
     background: var(--paper); border-bottom: 1px solid var(--rule); display: flex; align-items: center; justify-content: space-between; gap: var(--s2); }
   html[data-stream] .side { top: 37px; }
   .brand h1 { font-size: 1.15rem; }
-  .menu-btn { display: inline-grid !important; }
   .conn:not(:empty) { position: fixed; top: calc(8px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: var(--z-alert); box-shadow: var(--shadow-2); white-space: nowrap; }
   html[data-focus] .side { display: block !important; position: static; height: 0; padding: 0; border: 0; overflow: visible; }
   html[data-focus] .side > :not(.brand) { display: none; }
-  html[data-focus] .side .brand > :not(.conn) { display: none; }
+  html[data-focus] .side .brand > h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   nav.views { position: fixed; left: 0; right: 0; bottom: 0; z-index: var(--z-bar); height: calc(var(--tabbar) + env(safe-area-inset-bottom)); padding: 0 4px env(safe-area-inset-bottom);
     background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: saturate(1.4) blur(14px); -webkit-backdrop-filter: saturate(1.4) blur(14px);
     border-top: 1px solid var(--rule); justify-content: space-around; }
@@ -498,20 +517,15 @@ ul.login-list li:first-child { border-top: 0; }
   nav.views a:not([aria-current]) .count:not(.hot) { display: none; }
   .projects, .budget-slot, #help-open { display: none; }
   .side-foot { display: contents; }
-  /* the tools menu: a sheet from the top-right button */
-  .tools[popover] { position: fixed; inset: auto var(--s3) auto auto; top: calc(56px + env(safe-area-inset-top)); margin: 0; padding: var(--s2); width: min(92vw, 20rem);
-    border: 1px solid var(--rule); border-radius: var(--r3); background: var(--surface); color: var(--ink); box-shadow: var(--shadow-2); }
-  .tools:popover-open { display: flex; }
-  .tools .budget-in-menu:not(:empty) { display: block; padding: var(--s3); border-top: 1px solid var(--rule); margin-top: var(--s2); }
   main { padding: var(--s3) var(--s4) calc(var(--tabbar) + env(safe-area-inset-bottom) + var(--s5)); }
   .row > a { padding: 14px 4px; margin: 0; border-radius: 0; }
-  .chips-top .chip-btn { min-height: 40px; padding: 6px 14px; }
+  .chips-top .chip-btn { padding: 6px 14px; }
   .row > a:hover { background: transparent; }
   .search .kbd, .pager .hint, .detail-empty { display: none !important; }
   /* a task is open: it is the page; the list waits behind it */
   html[data-focus] .listpane, html[data-focus] nav.views { display: none; }
   html:not([data-focus]) .detail { display: none; }
-  html[data-focus] main { padding: 0 0 calc(76px + env(safe-area-inset-bottom)); }
+  html[data-focus] main { padding: 0 0 calc(40px + 2.25rem + env(safe-area-inset-bottom)); }
   .pager { position: sticky; top: 0; z-index: var(--z-head); padding: calc(6px + env(safe-area-inset-top)) var(--s2) 6px; background: color-mix(in srgb, var(--paper) 90%, transparent);
     backdrop-filter: saturate(1.4) blur(14px); -webkit-backdrop-filter: saturate(1.4) blur(14px); border-bottom: 1px solid var(--rule); }
   html[data-stream] .pager { top: 37px; }
@@ -541,15 +555,15 @@ ul.login-list li:first-child { border-top: 0; }
   body { height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
   .onair { position: static; }
   .app { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
-  .menu-btn { display: none !important; }
-  .tools[popover] { display: flex; position: static; inset: auto; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; width: auto; height: auto; overflow: visible; }
   main { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); }
   main:focus { outline: none; }
   .listpane, .detail { min-height: 0; height: 100%; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: var(--rule-2) transparent; }
   .listpane { padding: var(--s4) var(--s3) var(--s6) var(--s4); border-right: 1px solid var(--rule); }
+  .chips-top { margin-right: calc(-1 * var(--s3)); }
   .detail { padding: 0 clamp(var(--s4), 3vw, var(--s7)) 0; }
   html[data-focus] .toast { bottom: 92px; }   /* above the open task's Mark done bar */
   .pager { position: sticky; top: 0; z-index: var(--z-sticky); background: var(--paper); padding: var(--s3) 0; margin-bottom: var(--s2); }
+  .pager { flex-wrap: wrap; }
   html:not([data-focus]) .pager { display: none; }
   html:not([data-focus]) .detail { padding-top: var(--s4); }
   .detail .card { max-width: 980px; margin: 0 auto var(--s7); padding: clamp(var(--s5), 3vw, 40px) clamp(var(--s5), 3vw, 40px) var(--s3); }
@@ -560,22 +574,22 @@ ul.login-list li:first-child { border-top: 0; }
 @media (min-width: 760px) and (max-width: 1179px) {
   .side { flex: none; display: flex; align-items: center; gap: var(--s4); padding: var(--s2) var(--s4); border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
   nav.views { gap: 2px; flex: 1 1 auto; flex-wrap: wrap; }
-  nav.views a { min-height: 40px; padding: 6px 12px; border-radius: var(--r2); }
+  nav.views a { min-height: 44px; padding: 6px 12px; border-radius: var(--r2); }
   nav.views a:hover { background: var(--sunken); }
   nav.views a[aria-current="page"] { background: var(--surface); box-shadow: var(--shadow-1), inset 0 0 0 1px var(--rule); }
   nav.views a svg.i, nav.views a.plugin-link::before { display: none; }
   .projects, .budget-slot { display: none; }
-  .tools[popover] { flex-direction: row; }
-  .tools .tool { width: auto; min-height: 40px; padding: 6px 10px; }
-  .tools .tool > span:not(.sw) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .tools .stream-btn > span#stream-label { position: static; width: auto; height: auto; clip-path: none; font-size: var(--t-sm); }
+  .side-foot { display: contents; }
   .side .brand { flex: none; }
   nav.views { flex: 1 1 auto; }
   .pager .hint, .pager .nav-lbl { display: none; }
+  .pager .pos { min-width: 0; } .pager #pg-back { min-width: 0; flex-shrink: 1; } .pager #pg-back .lbl { min-width: 0; } .pager .btn { flex: none; } .pager #pg-back.btn { flex: 0 1 auto; }
 }
 
 /* =========================== desktop: three panes =========================== */
 @media (min-width: 1180px) {
+  .menu-btn { display: none !important; }
+  .tools[popover] { display: flex; position: static; inset: auto; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; width: auto; height: auto; overflow: visible; }
   .app { display: grid; grid-template-columns: 260px minmax(0, 1fr); }
   .side { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--s5);
     padding: var(--s5) var(--s3) var(--s4); border-right: 1px solid var(--rule); background: var(--sunken); scrollbar-width: thin; scrollbar-color: var(--rule-2) transparent; }
@@ -596,7 +610,35 @@ ul.login-list li:first-child { border-top: 0; }
   .listpane .chips-top { display: none; }
   main { grid-template-columns: minmax(340px, 400px) minmax(0, 1fr); }
 }
+@media (max-width: 1319px) { .pager .hint { display: none; } }
 @media (min-width: 1600px) { .app { grid-template-columns: 280px minmax(0, 1fr); } main { grid-template-columns: 440px minmax(0, 1fr); } }
+
+/* fingers, no keyboard: no keyboard hints */
+@media (hover: none) and (pointer: coarse) {
+  .wn-desk, .search .kbd, .pager .hint, .detail-empty .keys, #help-open { display: none !important; } .wn-phone { display: inline; }
+}
+/* a very large screen: everything a size up, so the open task fills more of it */
+@media (min-width: 2200px) {
+  html { font-size: 118.75%; }
+  .app { grid-template-columns: 340px minmax(0, 1fr); } main { grid-template-columns: 560px minmax(0, 1fr); }
+  .detail .card { max-width: 1240px; }
+}
+/* a low window (a phone held sideways): the open task gets the height; Mark done waits at its end, and the tab bar is one line high */
+@media (max-height: 500px) {
+  :root { --tabbar: 48px; }
+  .whatsnew { display: none; }
+  .detail .card .actions, html[data-focus] .detail .card .actions { position: static; padding: var(--s3) 0; box-shadow: none; background: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
+  html[data-focus] main { padding-bottom: 0; }
+  html[data-focus] .toast { bottom: var(--s4); }
+  .pager { padding-top: 4px; padding-bottom: 4px; margin-bottom: 0; }
+  .detail .card { padding-top: var(--s4); margin-bottom: 0; }
+}
+@media (max-height: 500px) and (max-width: 1179px) {
+  html[data-focus] .side { position: static; height: 0; padding: 0; border: 0; overflow: visible; }
+  html[data-focus] .side > :not(.brand) { display: none !important; } html[data-focus] .side .brand > h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  html[data-focus] .conn:not(:empty) { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); z-index: var(--z-alert); }
+}
+@media (max-height: 500px) and (max-width: 759px) { nav.views a { flex-direction: row; gap: 8px; } nav.views a .count { position: static; } }
 
 /* motion: the open task arrives; nothing else moves on its own */
 @media (prefers-reduced-motion: no-preference) {
@@ -633,7 +675,7 @@ ul.login-list li:first-child { border-top: 0; }
   <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
 </svg>
-<div class="onair" id="onair" role="status"><span class="dot" aria-hidden="true"></span><b>ON AIR</b><small>Streaming mode is on: emails, keys, IDs, links, paths and notes are hidden. Alt+Shift+S switches it off.</small></div>
+<div class="onair" id="onair" role="status"><span class="dot" aria-hidden="true"></span><b>ON AIR</b><small class="oa-long">Streaming mode is on: emails, keys, IDs, links, paths and notes are hidden. Alt+Shift+S switches it off.</small><small class="oa-short">Private details are hidden</small></div>
 <a class="skip" href="#main">Skip to tasks</a>
 <div class="app">
   <header class="side" id="side">
@@ -641,7 +683,6 @@ ul.login-list li:first-child { border-top: 0; }
       <h1><span class="mark" aria-hidden="true"><svg class="i"><use href="#i-check"/></svg></span>ftask</h1>
       <span id="conn" class="conn" role="status"></span>
     </div>
-    <button type="button" class="icon-btn menu-btn" id="menu-btn" popovertarget="tools" aria-label="More: shortcuts, streaming mode, sign out"><svg class="i"><use href="#i-more"/></svg></button>
     <nav class="views" aria-label="Views">
       <a href="#view=todo" id="tab-todo"><svg class="i" aria-hidden="true"><use href="#i-todo"/></svg><span class="lbl">To do</span> <span class="count" id="cnt-todo">0</span></a>
       <a href="#view=waiting" id="tab-waiting"><svg class="i" aria-hidden="true"><use href="#i-wait"/></svg><span class="lbl">Waiting</span> <span class="count" id="cnt-waiting">0</span></a>
@@ -649,6 +690,7 @@ ul.login-list li:first-child { border-top: 0; }
       <a href="/x/ask" id="tab-ask"><svg class="i" aria-hidden="true"><use href="#i-ask"/></svg><span class="lbl">Ask</span> <span class="count hot" id="cnt-ask" hidden></span></a>
       __PLUGINS__
     </nav>
+    <button type="button" class="icon-btn menu-btn" id="menu-btn" popovertarget="tools" aria-label="More: shortcuts, streaming mode, sign out"><svg class="i"><use href="#i-more"/></svg></button>
     <section class="projects" aria-labelledby="chips-h">
       <h2 id="chips-h">Projects</h2>
       <ul class="chips" id="chips"></ul>
@@ -907,7 +949,7 @@ function stepCount(t) { const n = t.steps.length; return n && pressDone(t.steps[
 function doneCount(t) { const n = stepCount(t); return t.steps_done.filter(i => i < n).length; }
 function openDays(t) { return t.status === 'open' ? Math.floor((Date.now() - Date.parse(t.created_at)) / 86400000) : 0; }
 function structSig(t) {
-  return JSON.stringify([t.key, t.project, t.title, t.why, t.tried, t.minutes, t.priority, t.status, t.waiting_on, t.steps, t.created_by, t.created_at, t.done_at, t.upload, t.accept, t.upload_label, t.line, t.kind, t.line_group, undoAsked(t)]);
+  return JSON.stringify([t.key, t.project, t.title, t.why, t.tried, t.minutes, t.priority, t.status, t.waiting_on, t.steps, t.created_by, t.created_at, t.done_at, t.upload, t.accept, t.upload_label, t.line, t.kind, t.line_group, undoAsked(t), t.moved_to]);
 }
 
 // ---------- API ----------
@@ -1427,7 +1469,7 @@ function render() {
     ? 'the latest ' + ts.length + ' of ' + all.toLocaleString()                // the server sends recent finished tasks only
     : ts.length + (ts.length === 1 ? ' task' : ' tasks') + (mins ? ' \u00b7 about ' + fmtMin(mins) : '');
   document.getElementById('focus-start').disabled = !ts.length;
-  document.getElementById('de-start').disabled = !ts.length;
+  document.getElementById('de-start').hidden = $detailEmpty.querySelector('.keys').hidden = !ts.length;
   const hr = new Date().getHours();
   document.getElementById('de-greet').textContent = (hr < 5 ? 'Still up' : hr < 12 ? 'Good morning' : hr < 18 ? 'Good afternoon' : 'Good evening') + ', ' + new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
   const need = ts.filter(t => t.kind !== 'notice').length;       // a "Done for you" card asks for nothing
@@ -1505,7 +1547,7 @@ function buildRow(t, cur) {
   const a = h('a', { href: '#task=' + encodeURIComponent(id) },
     meta, h('span', { class: 'r-title' }, t.title), side ? h('span', { class: 'r-side' }, side) : null, tags.childNodes.length ? tags : null);
   a.addEventListener('click', e => { if (e.ctrlKey || e.metaKey || e.shiftKey || e.button) return; e.preventDefault(); openTask(id); });
-  const row = h('article', { class: 'row status-' + t.status, role: 'listitem', 'aria-label': t.title, dataset: { id, sig: rowSig(t, cur) } }, a);
+  const row = h('div', { class: 'row status-' + t.status, role: 'listitem', 'aria-label': t.title, dataset: { id, sig: rowSig(t, cur) } }, a);
   if (cur) row.setAttribute('aria-current', 'true');
   return row;
 }
@@ -1915,6 +1957,66 @@ async function sendFile(taskId, stepIdx, file, ctl, onProgress) {
   }
 }
 
+// A chat that has outgrown its task carries on in an ask: the messages go along with what they have typed,
+// and the task is done. An agent's own task stays on the agents' list.
+const moving = new Set(), chatSends = new Map();          // task ids: the chat, or a message, is on its way; the card may be drawn again meanwhile
+function lockChat(id) {                                   // what is typed or sent from here on would not go along
+  const card = liveCard(id), cta = card && card.querySelector('.chat textarea'), on = moving.has(id);
+  if (cta && cta._send) { cta.readOnly = on; cta._send.disabled = on || chatSends.has(id); }
+  const b = card && card.querySelector('.to-ask button');
+  if (b) { b.disabled = on; b.textContent = on ? 'Moving\u2026' : b.dataset.label; }
+}
+function moveChat(t, card) {
+  const id = t.id, open = !CLOSED.includes(t.status), box = h('div', { class: 'to-ask' }), ckey = draftKey(id, 'chat');
+  if (isAsk(t)) { box.hidden = true; return box; }
+  if (t.moved_to) {
+    const left = drafts.get(ckey), a = h('a', { href: '/x/ask/' + t.moved_to.ask }, 'Open it');
+    if (left && left.move === t.moved_to.nonce) keepDraft(ckey, '');        // it went along; the answer that said so was lost
+    else if (left) {                                       // typed in another tab, or after the move: it goes along with them, unsent
+      box.append(h('p', null, 'You typed this and did not send it: \u201c' + left.text + '\u201d'));
+      a.addEventListener('click', () => { try { const k = 'ftask-ask-' + t.moved_to.ask; if (!localStorage.getItem(k)) { localStorage.setItem(k, left.text); keepDraft(ckey, ''); } } catch (e) {} });
+    }
+    box.append(h('p', null, 'This chat carries on in Ask. ', a));
+    return box;
+  }
+  const closes = open && !isAgentTask(t), label = closes ? 'Move chat to Ask and mark done' : 'Move chat to Ask';
+  const b = h('button', { type: 'button', class: 'btn quiet' }, label), st = h('span', { class: 'save-state err', role: 'status' });
+  b.dataset.label = label;
+  b.setAttribute('aria-label', label + ': ' + t.title);
+  b.addEventListener('mousedown', e => { if (e.button === 0) e.preventDefault(); });      // as for Done: the box they type in lets go at the click
+  b.addEventListener('click', async () => {
+    if (moving.has(id)) return;
+    const f = document.activeElement;
+    if (f && f !== b && card.contains(f)) f.blur();
+    const say = words => { const x = (liveCard(id) || card).querySelector('.to-ask .save-state') || st; x.textContent = words; };
+    say('');
+    if (chatSends.has(id)) { say('Not moved yet: your message is still being sent. Press again in a moment.'); return; }
+    moving.add(id); lockChat(id);
+    try {
+      const left = await unsentWords(card, id, true);
+      if (left) { say('Not moved yet: ' + left[1] + '.'); if (left[0]) left[0].focus(); return; }
+      const cur = state.tasks.find(x => x.id === id) || t, blank = closes ? unanswered(cur) : [];
+      if (blank.length && !window.confirm(noAnswer(blank) + ' no answer yet. Move the chat and mark the task done anyway?')) return;
+      const cta = (liveCard(id) || card).querySelector('.chat textarea'), typed = drafts.get(ckey);
+      const text = (cta ? cta.value : typed ? typed.text : '').trim();
+      if (looksSecret(text)) { say('Not moved. ' + CRED_REFUSAL); return; }
+      // the same words pressed again are the same move (the answer to the first press may have been lost); other words are not
+      const nonce = b._move && b._move.text === text ? b._move.nonce : typed && typed.move && typed.text.trim() === text ? typed.move
+        : [...crypto.getRandomValues(new Uint8Array(6))].map(x => x.toString(16).padStart(2, '0')).join('');
+      b._move = { text, nonce };
+      if (text) keepDraft(ckey, text, { move: nonce });
+      const r = await api('/api/tasks/' + id + '/to-ask', { text, nonce, upto: (cur.thread || []).reduce((n, m) => Math.max(n, m.seq), 0) });
+      const kept = drafts.get(ckey), now_ = (liveCard(id) || card).querySelector('.chat textarea');
+      if (kept && kept.move === nonce) keepDraft(ckey, '');
+      if (now_ && now_.value.trim() === text) now_.value = '';
+      location.href = '/x/ask/' + r.ask;
+    } catch (e) { say('Not moved: ' + e.message); if (e.code === 'ChatMoved') load().catch(() => {}); }
+    finally { moving.delete(id); lockChat(id); }
+  });
+  if (moving.has(id)) { b.disabled = true; b.textContent = 'Moving\u2026'; }
+  box.append(b, st);
+  return box;
+}
 // the questions and texts on a card they have not decided, and how to name them
 function unanswered(cur) {
   return cur.steps.map((s, i) => i).filter(i => ((cur.steps[i].choices || []).length && !pickedIdx(cur, i).length && !ownText(cur, i))
@@ -1977,34 +2079,38 @@ function buildCard(t) {
       h('h4', { id: cid + '-h' }, open ? 'Message the agent' : 'Messages', t.created_by ? h('span', { class: 'who' }, ' (' + t.created_by + ')') : null, readTag()),
       h('ol', { class: 'thread', role: 'log', 'aria-label': 'Messages on this task', hidden: true }),
       h('p', { class: 'act', hidden: true }, h('i', { 'aria-hidden': 'true' }), h('span')));
-    if (open) {
+    if (open && !t.moved_to) {
       const cta = h('textarea', { id: cid, rows: '2', placeholder: 'Type a message', 'aria-label': 'Message to the agent', 'aria-describedby': cid + '-s' });
       cta.dataset.saved = '';
       const send = h('button', { type: 'button', class: 'btn primary' }, 'Send');
+      cta._send = send; cta.readOnly = moving.has(id); send.disabled = moving.has(id) || chatSends.has(id);
       const ckey = draftKey(id, 'chat'), last = () => ((state.tasks.find(x => x.id === id) || t).thread || []).reduce((n, m) => Math.max(n, m.seq), 0),
         went = d => (t.thread || []).some(m => m.kind === 'message' && m.seq > d.after && m.text.trim() === d.text.trim());   // a newer message than when they pressed Send
       if (drafts.has(ckey) && drafts.get(ckey).sending && went(drafts.get(ckey))) keepDraft(ckey, '');   // it arrived after they left this card
       const typed = drafts.get(ckey);
       if (typed) cta.value = typed.text;
       const cstate = h('span', { class: 'save-state', id: cid + '-s', role: 'status' }, !typed ? '' : typed.sending ? 'You pressed Send on this. If it is not in the messages above in a moment, press Send again.' : 'You typed this earlier; it is not sent.');
-      cta.addEventListener('input', () => keepDraft(ckey, cta.value.trim() ? cta.value : ''));
+      const changed = cut => { const s = chatSends.get(id); if (s && cut(s.raw)) s.kept = false; };        // they went into the words that are being sent: all of it is theirs then
+      cta.addEventListener('beforeinput', () => changed(raw => cta.selectionStart < raw.length));
+      cta.addEventListener('input', () => { changed(raw => !cta.value.startsWith(raw)); keepDraft(ckey, cta.value.trim() ? cta.value : ''); });
       cta._said = words => { cstate.className = 'save-state ok'; cstate.textContent = words; };
-      let sending = false;
       const sendMsg = async () => {
         const text = cta.value.trim();
-        if (!text || sending) return;
+        if (!text || chatSends.has(id) || moving.has(id)) return;
         if (looksSecret(text)) { cstate.className = 'save-state err'; cstate.textContent = 'Not sent. ' + CRED_REFUSAL; return; }
-        sending = true; send.disabled = true; cstate.className = 'save-state'; cstate.textContent = 'Sending…';
+        const sent = { raw: cta.value.trimEnd(), kept: true };
+        chatSends.set(id, sent); send.disabled = true; cstate.className = 'save-state'; cstate.textContent = 'Sending…';
         const g = gen;
         const same = () => (drafts.get(ckey) || { text: '' }).text.trim() === text;
+        const rest = v => sent.kept && v.startsWith(sent.raw) ? v.slice(sent.raw.length).trimStart() : v;   // what they typed after it while it was sending
         if (same()) keepDraft(ckey, cta.value, { sending: true, after: last() });
         try {
           const r = await api('/api/tasks/' + id + '/message', { text });
-          if (same()) keepDraft(ckey, '');
+          if (drafts.has(ckey)) keepDraft(ckey, rest(drafts.get(ckey).text));
           if (g !== gen) return;
           const box = card.isConnected ? null : (liveCard(id) || card).querySelector('.chat textarea');   // they left and came back while it was sending
-          if (box && box !== cta && box.value.trim() === text) { box.value = ''; box._said('Sent to the agent'); }
-          if (cta.value.trim() === text) cta.value = '';
+          if (box && box !== cta && rest(box.value) !== box.value) { box.value = rest(box.value); box._said('Sent to the agent'); }
+          if (rest(cta.value) !== cta.value) cta.value = rest(cta.value);
           cstate.className = 'save-state ok';
           cstate.textContent = r.notified ? 'Sent to the agent' : 'Saved. Nothing is listening yet; the agent sees it next time it looks.';
           const mine = state.tasks.find(x => x.id === id);
@@ -2014,13 +2120,15 @@ function buildCard(t) {
         } catch (e) {
           if (same()) keepDraft(ckey, drafts.get(ckey).text);
           cstate.className = 'save-state err'; cstate.textContent = 'Not sent: ' + e.message;
-        } finally { sending = false; send.disabled = false; }
+          if (e.code === 'ChatMoved') load().catch(() => {});
+        } finally { chatSends.delete(id); send.disabled = moving.has(id); lockChat(id); }
       };
       send.addEventListener('click', () => sendMsg());
       cta.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMsg(); } });
       cta.addEventListener('focus', () => { if (+(card.dataset.unread || 0)) markRead(id, true); fastUntil = Math.max(fastUntil, Date.now() + 60000); });
       chat.append(h('div', { class: 'chat-row' }, cta, send), h('div', { class: 'note-foot' }, h('span', null, 'Enter sends it to the agent at once, Shift+Enter adds a line. No need to press Done.'), cstate));
     }
+    chat.append(moveChat(t, card));
     side.append(chat);
   }
 
@@ -2179,6 +2287,12 @@ function patchChat(card, t) {
   }
   const ae = document.activeElement;                      // they are typing in this chat right now: a new reply is seen at once
   if (unread && !document.hidden && ae && ae.matches && ae.matches('.chat textarea') && card.contains(ae)) markRead(t.id, true);
+  let mv = card.querySelector('.to-ask');
+  if (mv && t.moved_to && card.querySelector('.chat-row')) {   // moved in another tab, and unsent words kept this card from being drawn again
+    card.querySelectorAll('.chat .chat-row, .chat .note-foot').forEach(x => x.remove());
+    mv.replaceWith(mv = moveChat(t, card));
+  }
+  if (mv && !isAsk(t)) mv.hidden = !th.length;            // nothing to move before the first message
   const log = card.querySelector('.thread');
   if (!log) return;
   const sig = th.map(m => m.seq + (m.kind === 'message' ? '~' + marksSig(m) : '')).join(',') + '|' + unread;
@@ -2786,7 +2900,7 @@ function redrawing(id) {
   return done;
 }
 // Waits for them, tries once more what did not get through, and returns the box that still holds unsent words with what to say about it.
-async function unsentWords(old, id) {
+async function unsentWords(old, id, moving) {             // moving: the chat box goes along to the ask
   const slow = [null, 'what you just did is still being saved. Press again in a moment'];
   if (!await savesDone(id)) return slow;
   const card = liveCard(id) || old;                       // a refused save can have drawn it again
@@ -2801,7 +2915,7 @@ async function unsentWords(old, id) {
   if (noteLeft()) return [note, 'your note is not saved'];
   const own = owns.find(ownLeft); if (own) return [own, 'your own answer is not saved'];
   const chat = card.querySelector('.chat textarea');
-  if (chat && chat.value.trim()) return [chat, 'you typed a message but did not send it. Press Send, or empty the box'];
+  if (!moving && chat && chat.value.trim()) return [chat, 'you typed a message but did not send it. Press Send, or empty the box'];
   if (+(card.dataset.uploading || 0) > 0) return [null, 'a file is still uploading'];
   // These two are said once: a second press closes without them.
   const edit = [...card.querySelectorAll('.ap-text')].find(x => !x.readOnly && x.value !== x.dataset.saved && x._said !== x.value);
@@ -2924,6 +3038,10 @@ document.getElementById('tools').addEventListener('click', e => {   // the phone
   const t = document.getElementById('tools');
   if (e.target.closest('button') && t.matches && (() => { try { return t.matches(':popover-open'); } catch (x) { return false; } })()) t.hidePopover();
 });
+document.getElementById('tools').addEventListener('beforetoggle', e => {    // under its button, however high the bars above it are
+  if (e.newState === 'open' && innerWidth < 1180) e.target.style.top = Math.round(document.getElementById('menu-btn').getBoundingClientRect().bottom + 6) + 'px';
+});
+window.addEventListener('resize', () => { const t = document.getElementById('tools'); t.style.top = ''; try { t.hidePopover(); } catch (e) {} });
 document.getElementById('pg-back').addEventListener('click', closeFocus);
 document.getElementById('pg-prev').addEventListener('click', () => stepFocus(-1));
 document.getElementById('pg-next').addEventListener('click', () => stepFocus(1));
@@ -2944,6 +3062,7 @@ document.addEventListener('keydown', e => {
   if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.code === 'KeyS' || (e.key || '').toLowerCase() === 's')) { e.preventDefault(); toggleStream(); return; }
   if (e.altKey || e.ctrlKey || e.metaKey || e.defaultPrevented || $help.open || typing(document.activeElement)) return;
   const inFocus = !!route().task, k = e.key;
+  if (k === 'Escape' && innerWidth < 1180 && document.getElementById('tools').matches(':popover-open')) return;   // it closes the menu, not the task
   if (inFocus && (k === 'ArrowRight' || k === 'j')) { e.preventDefault(); stepFocus(1); }
   else if (inFocus && (k === 'ArrowLeft' || k === 'k')) { e.preventDefault(); stepFocus(-1); }
   else if (!inFocus && (k === 'j' || k === 'k' || k === 'ArrowDown' || k === 'ArrowUp') && (k.length === 1 || $list.contains(document.activeElement))) {
@@ -2982,8 +3101,31 @@ setInterval(() => { /* keep the "x min ago" labels fresh for idle cards */
 }, 60000);
 $detailBody.addEventListener('focusout', () => { setTimeout(render, 700); });
 markTyped();
+// A link that was opened signed out (/?next=..., server.py sign_in_page) opens once they are signed in. Kept in this tab, because a
+// hosted board signs in on another page. Only the board's own links: nothing else can be put in the address to be opened.
+const WANT = 'ftask_next', CAN_OPEN = /^\/(?:x\/|api\/files\/|api\/tasks\/[^\/?#]+\/go\/\d+$)[^\\\s]*$/;
+async function openWanted() {
+  let want = '', went = '';
+  try {
+    const p = new URLSearchParams(location.search).get('next');
+    if (p !== null) {
+      history.replaceState(null, '', '/' + location.hash);
+      sessionStorage.removeItem(WANT);
+      if (CAN_OPEN.test(p)) sessionStorage.setItem(WANT, JSON.stringify([p, Date.now()]));
+    }
+    const [path, at] = JSON.parse(sessionStorage.getItem(WANT) || '["",0]');
+    if (path && Date.now() - at < 1800000) want = path;
+    went = sessionStorage.getItem('ftask_went') || '';
+  } catch (e) {}
+  if (!want) return false;
+  try { await api('/api/form-token'); } catch (e) { try { sessionStorage.removeItem(WANT); } catch (x) {} throw e; }                             // asks for the sign-in when it is needed, and sets the cookie the link needs
+  try { sessionStorage.removeItem(WANT); sessionStorage.setItem('ftask_went', JSON.stringify([want, Date.now()])); } catch (e) {}
+  try { const [p, at] = JSON.parse(went); if (p === want && Date.now() - at < 10000) { toast('That page did not open. Your browser may be blocking cookies for this board.'); return false; } } catch (e) {}
+  location.replace(want);
+  return true;
+}
 const bare = !location.hash && !location.search;           // the board's plain address: it opens where they chose (Your defaults on the Ask page)
-load().then(() => { if (bare && !location.hash && !streamOn && AGENT.open_on === 'ask') location.replace('/x/ask'); }).catch(e => { setConn(false); $empty.hidden = false; $empty.textContent = 'Could not load tasks: ' + e.message; });
+openWanted().then(gone => gone || load().then(() => { if (bare && !location.hash && !streamOn && AGENT.open_on === 'ask') location.replace('/x/ask'); })).catch(e => { setConn(false); $empty.hidden = false; $empty.textContent = 'Could not load tasks: ' + e.message; });
 })();
 </script>
 </body>

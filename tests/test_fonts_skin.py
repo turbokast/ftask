@@ -72,5 +72,5 @@ class SkinTests(TempDbCase):
 
     def test_error_and_sign_in_pages_carry_the_look(self):
         self.assertIn("Instrument Sans", pl.error_page("T", "x"))
-        self.assertIn(b"Instrument Sans", server.SIGN_IN_PAGE)
-        self.assertIn(b"Sign in", server.SIGN_IN_PAGE)
+        self.assertIn(b"Instrument Sans", server.sign_in_page("/x/ask"))
+        self.assertIn(b"Sign in", server.sign_in_page("/x/ask"))

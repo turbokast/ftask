@@ -30,7 +30,7 @@
   --display: "Mona Sans", "Instrument Sans", system-ui, sans-serif;
   --t-xs: .78rem; --t-sm: .875rem; --t-md: 1rem; --t-lg: 1.125rem;
   --ease: cubic-bezier(.22, 1, .36, 1);      /* ease-out-quint */
-  --tabbar: 64px;
+  --tabbar: calc(46px + 1.125rem);
   /* layers, lowest first */
   --z-pane: 5; --z-sticky: 20; --z-head: 30; --z-bar: 40; --z-onair: 50; --z-alert: 60; --z-toast: 70;
   color-scheme: light dark;

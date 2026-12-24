@@ -3,7 +3,7 @@
   "name": "io.github.turbokast/ftask",
   "title": "ftask",
   "description": "A task board where agents hand work to their human: questions, approvals, steps, files.",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "websiteUrl": "https://ftask.pages.dev",
   "repository": {
     "url": "https://github.com/turbokast/ftask",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "ftask",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "transport": {
         "type": "stdio"
       },

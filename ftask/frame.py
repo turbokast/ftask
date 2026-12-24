@@ -70,7 +70,7 @@ body.pf { margin: 0; background: var(--paper); color: var(--ink); font: 400 var(
 @media (min-width: 760px) and (max-width: 1179px) {
   .pf-side { position: sticky; top: 0; z-index: 30; display: flex; align-items: center; gap: var(--s5); padding: var(--s2) var(--s4); background: var(--paper); border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
   .pf-nav { gap: 2px; flex-wrap: wrap; }
-  .pf-nav a { min-height: 40px; padding: 6px 12px; border-radius: var(--r2); }
+  .pf-nav a { min-height: 44px; padding: 6px 12px; border-radius: var(--r2); }
   .pf-nav a svg.i { display: none; }
   .pf-nav a:hover { background: var(--sunken); color: var(--ink); }
   .pf-nav a[aria-current="page"] { background: var(--surface); box-shadow: var(--shadow-1), inset 0 0 0 1px var(--rule); }
@@ -89,6 +89,8 @@ body.pf { margin: 0; background: var(--paper); color: var(--ink); font: 400 var(
   .pf-nav a.pf-plugin:first-of-type { margin-top: var(--s3); }
 }
 @media (min-width: 1600px) { body.pf { grid-template-columns: 280px minmax(0, 1fr); } }
+@media (min-width: 2200px) { html { font-size: 118.75%; } body.pf { grid-template-columns: 340px minmax(0, 1fr); } .pf-in { max-width: 1400px; margin: 0; } }
+@media (max-height: 500px) and (max-width: 759px) { :root { --tabbar: 48px; } .pf-nav a { flex-direction: row; gap: 8px; } .pf-n { position: static; } }
 """
 
 # The plugin's own CSS reads these names (every plugin shares them): point them at the board's tokens.
@@ -112,17 +114,17 @@ CONTENT_CSS = r"""
 .pf-main .sub { font-size: var(--t-md); margin: 0 0 var(--s4); }
 .pf-main a { color: var(--link); text-underline-offset: 3px; text-decoration-thickness: 1px; }
 .pf-main .top { display: flex; gap: var(--s4); flex-wrap: wrap; align-items: center; min-height: 0; margin: 0 0 var(--s2); }
-.pf-main .top a { min-height: 40px; display: inline-flex; align-items: center; font-weight: 600; }
+.pf-main .top a { min-height: 44px; display: inline-flex; align-items: center; font-weight: 600; }
 /* tab rows inside a page (Overview, Website, ...): the board's filter row */
 .pf-main nav.tabs { display: flex; flex-wrap: nowrap; max-width: 100%; min-width: 0; gap: var(--s2); border: 0; margin: var(--s3) 0 var(--s4); overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
 .pf-main nav.tabs::-webkit-scrollbar { display: none; }
-.pf-main nav.tabs a { flex: none; display: inline-flex; align-items: center; min-height: 40px; padding: 6px 14px; border: 1px solid var(--rule-2); border-radius: 999px;
+.pf-main nav.tabs a { flex: none; display: inline-flex; align-items: center; min-height: 44px; padding: 6px 14px; border: 1px solid var(--rule-2); border-radius: 999px;
   color: var(--ink-2); text-decoration: none; font-weight: 600; font-size: var(--t-sm); margin: 0; white-space: nowrap; }
 .pf-main nav.tabs a:hover { background: var(--sunken); color: var(--ink); }
 .pf-main nav.tabs a[aria-current="page"] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
 /* filter rows of links (Key events, Everything, Emails...): the board's chips */
 .pf-main .chips { display: flex; flex-wrap: wrap; gap: var(--s2); }
-.pf-main .chips > a { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 6px 14px; border: 1px solid var(--rule-2); border-radius: 999px;
+.pf-main .chips > a { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 6px 14px; border: 1px solid var(--rule-2); border-radius: 999px;
   color: var(--ink-2); text-decoration: none; font-weight: 600; font-size: var(--t-sm); }
 .pf-main .chips > a:hover { background: var(--sunken); color: var(--ink); }
 .pf-main .chips > a[aria-current], .pf-main .chips > a.on, .pf-main .chips > a.current { background: var(--ink); color: var(--paper); border-color: var(--ink); }
@@ -189,7 +191,7 @@ CONTENT_CSS = r"""
 .pf-main .msg.warn { background: var(--ask-soft); color: var(--ask-text); }
 .pf-main .msg.bad { background: var(--hot-soft); color: var(--hot); }
 .pf-main .empty { color: var(--ink-2); padding: var(--s5) 0; }
-.pf-main details > summary { cursor: pointer; font-weight: 600; min-height: 40px; display: flex; align-items: center; }
+.pf-main details > summary { cursor: pointer; font-weight: 600; min-height: 44px; display: flex; align-items: center; }
 .pf-main pre, .pf-main code { font-family: var(--mono); }
 .pf-main pre { background: var(--code-bg); border: 1px solid var(--rule); border-radius: var(--r2); padding: 10px 12px; overflow-x: auto; }
 .pf-main ul, .pf-main ol { padding-left: 1.3em; }
@@ -267,6 +269,7 @@ def frame(page: str, mount: str, plugins, path: str = "", badges=None) -> str:
     theme = THEME_PATH.read_text(encoding="utf-8")
     # a link to the page you are on is noise (Hick): the plugin's own link to itself at the top of its root page
     here = path.split("?")[0].rstrip("/") or f"/x/{mount}"
+    role = "" if re.search(r"<main\b|role=.?main\b", body, re.I) else " role=\"main\""
     self_link = (f'.pf-main .top > a[href="{html.escape(here)}"], .pf-main .top > a[href="{html.escape(here)}/"] {{ display: none; }}'
                  if re.fullmatch(r"/x/[a-z0-9/_.-]*", here) else "")
     return ("<!doctype html>\n<html lang=\"en-GB\">\n<head>\n<meta charset=\"utf-8\">\n"
@@ -278,4 +281,4 @@ def frame(page: str, mount: str, plugins, path: str = "", badges=None) -> str:
             "<body class=\"pf\">\n<a class=\"pf-skip\" href=\"#pf-main\">Skip to the content</a>\n"
             "<header class=\"pf-side\"><a class=\"pf-brand\" href=\"/\"><span class=\"pf-mark\">" + _icon("check") + "</span>ftask</a>"
             f"<nav class=\"pf-nav\" aria-label=\"Views\">{nav}</nav></header>\n"
-            f"<div class=\"pf-main\" id=\"pf-main\"><div class=\"pf-in\">{body}</div></div>\n</body>\n</html>\n")
+            f"<div class=\"pf-main\" id=\"pf-main\"{role}><div class=\"pf-in\">{body}</div></div>\n</body>\n</html>\n")

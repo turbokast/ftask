@@ -200,6 +200,21 @@ def _same_form(store, t, text, form) -> bool:
     return first["form"] == form if first.get("form") else first["text"] == text        # without one: sent before ftask 0.4
 
 
+def from_task(store, ref, nonce, text="", upto=None) -> dict:
+    """The chat on a task has outgrown it: it carries on in a new ask, and the task is done (Store.move_chat). `nonce` stands for one press,
+    so that a retry finds the ask it made. `text`: what they had typed and not sent; it becomes the next message. Without it no agent
+    is woken: an answer they are still owed arrives in the ask (Store.add_reply)."""
+    if not (isinstance(nonce, str) and NONCE_RE.fullmatch(nonce)):
+        raise st.ValidationError("this page is from before an update: reload the board, then move the chat")
+    text = check_text(text) if (text or "").strip() else ""
+    t = store.get(ref)
+    p = product(products(store)["items"], t["line"])
+    own = "Ask" if st.is_agent_task({"project": t["project"]}) else t["project"]      # an ask is theirs, never on the agents' list
+    return store.move_chat(t["id"], {"key": key_prefix() + secrets.token_hex(6), "project": p["project"] if p else own, "why": WHY, "minutes": 0, "priority": 40,
+                                     "title": ("Ask: " + t["title"])[:st.LIMITS["title"]], **({"line": t["line"]} if t["line"] else {})},
+                           nonce, text, upto, ACTOR, SAME_MESSAGE_S)
+
+
 def attach(store, ref, files, have=()) -> None:
     """`have`: (name, sha256) of what an earlier try already saved; each stands for one file."""
     have = list(have)
@@ -222,7 +237,7 @@ def follow_up(store, ref, text, files=()) -> dict:
     with _SENDING:
         t = get(store, ref)
         last = t["thread"][-1] if t["thread"] else None
-        if last and last["kind"] == "message" and last["text"] == text and _age_s(last["at"]) < SAME_MESSAGE_S:
+        if last and last["kind"] == "message" and not last.get("earlier") and last["text"] == text and _age_s(last["at"]) < SAME_MESSAGE_S:
             return t                                       # the same press again
         attach(store, t["id"], files)
         if t["status"] in st.CLOSED:
@@ -376,7 +391,7 @@ def state(task, items, picking=False) -> dict:
     thread, evs = task["thread"], task.get("ask_events", [])
     last = thread[-1] if thread else None
     last_msg = max((m["seq"] for m in thread if m["kind"] == "message"), default=0)
-    route = next((e for e in reversed(evs) if e["kind"] == "routed" and e["seq"] > last_msg), None)
+    route = next((e for e in reversed(evs) if e["kind"] == "routed" and (e["detail"].get("upto") or e["seq"]) >= last_msg), None)
     routed = route["detail"] if route else None
     chosen = next((e["detail"] for e in reversed(evs) if e["kind"] == "asked-of"), None)
     how = (routed or {}).get("how")
@@ -405,7 +420,8 @@ def state(task, items, picking=False) -> dict:
             where = agent + " has read it."
         elif (got.get("delivered") or {}).get("how") in st.FINAL_HOWS:
             where = agent + " has it."
-    replied = bool(last and last["kind"] == "reply")
+    said = next((m for m in reversed(thread) if m["kind"] == "message"), None)
+    replied = bool(last and last["kind"] == "reply" and (not said or (said.get("status") or {}).get("answered")))      # not by a late reply to what was asked before
     if replied:
         kind, label = ("finished", "Finished") if task["status"] == "done" else ("replied", "Replied")
     elif task["status"] == "done":
@@ -414,6 +430,8 @@ def state(task, items, picking=False) -> dict:
         kind, label = "working", "Waiting for a reply"
         if last and _age_s(last["at"]) > CHASE_AFTER_S:
             where += " No reply after %s: ask %s to look at the board." % (ago(last["at"]).replace(" ago", ""), want or "your agent")
+    if last and last.get("earlier") and last["kind"] == "message":       # moved before it was answered: the agent that had the task still owes it
+        where = "The agent that had this on the task answers here."
     if (task.get("act") or {}).get("kind") == "working":      # a first "on it" is not the answer yet
         kind, label = "working", "Working"
     return {"kind": kind, "label": label, "where": where, "new": bool(task["unread_replies"]), "name": name if task["line"] else "",
@@ -480,11 +498,11 @@ CSS = """
 .ask .thread .agent.is-new { border-color: var(--new); }
 .ask .thread .who { display: block; font-size: var(--t-xs); font-weight: 600; color: var(--ink-2); margin-bottom: 2px; white-space: normal; }
 .ask .marks { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px 10px; margin-top: 6px; font-size: var(--t-xs); font-weight: 600; color: var(--ink-3); white-space: normal; }
-.ask .marks .mk { opacity: .55; }
+.ask .marks .mk { color: var(--ink-2); }
 .ask .marks .mk::before { content: "○"; margin-right: 3px; }
-.ask .marks .mk.on { opacity: 1; color: var(--go-text); }
+.ask .marks .mk.on { color: var(--go-text); font-weight: 700; }
 .ask .marks .mk.on::before { content: "✓"; }
-.ask .marks .mk.wait { opacity: 1; color: var(--ink-2); }
+.ask .marks .mk.wait { color: var(--ink); }
 .ask .marks .mk.wait::before { content: "…"; }
 .ask .act { display: flex; gap: 10px; align-items: baseline; margin: 0 0 var(--s4); color: var(--ink-2); font-size: var(--t-sm); overflow-wrap: anywhere; }
 .ask .act:empty { display: none; } .ask .asks .act { margin: 4px 0 0; }
@@ -499,7 +517,7 @@ CSS = """
 .ask .kind { display: flex; flex-wrap: wrap; gap: var(--s3); margin: 0; padding: var(--s4) 0; border: 0; border-top: 1px solid var(--rule); }
 .ask .tick { display: flex; gap: 12px; align-items: center; min-height: 48px; } .pf-main .ask .tick input { width: 22px; height: 22px; min-height: 0; flex: none; }
 .ask .ok { margin: 0 0 var(--s3); color: var(--go-text); font-weight: 600; }
-.pf-main .ask .files { list-style: none; padding: 0; margin: 0 0 var(--s4); font-size: var(--t-sm); } .ask .files a { display: inline-flex; min-height: 40px; align-items: center; overflow-wrap: anywhere; }
+.pf-main .ask .files { list-style: none; padding: 0; margin: 0 0 var(--s4); font-size: var(--t-sm); } .ask .files a { display: inline-flex; min-height: 44px; align-items: center; overflow-wrap: anywhere; }
 .pf-main .ask h1.small { font-size: 1.5rem; line-height: 1.25; margin: 6px 0; overflow-wrap: anywhere; }
 .pf-main .ask .up { display: inline-flex; align-items: center; min-height: 44px; font-weight: 600; text-decoration: none; }
 @media (max-width: 639px) { .pf-main .ask button.pri { flex: 1 0 100%; } .ask .reply-form .addf { flex: 0 0 auto; } .pf-main .ask .reply-form button.pri { flex: 1 1 0; } }
@@ -620,10 +638,13 @@ def act_words(a) -> str:
 
 
 def act_of(store, t) -> dict:
-    """{"kind": working|quiet, "text"} of an ask or task, or {}."""
+    """{"kind": working|quiet, "text"} of an ask or task, or {}: who is on it, else why the agent the board started for it gave no answer."""
     a = store.taken(t["id"])
     text = act_words(a)
-    return {"kind": "working" if a["age"] < st.TAKEN_S else "quiet", "text": text} if text else {}
+    if text:
+        return {"kind": "working" if a["age"] < st.TAKEN_S else "quiet", "text": text}
+    text = store.start_failed(t["id"]) if is_ask(t) else ""
+    return {"kind": "quiet", "text": text} if text else {}
 
 
 def act_line(a, tag="p") -> str:
@@ -702,7 +723,7 @@ def _row(t, items, picking=False) -> str:
     badge = '<span class="st new">New reply</span>' if s["new"] else '<span class="st %s">%s</span>' % (s["kind"], s["label"])
     return ('<li><a href="/x/ask/%s"><span class="line1">%s<b>%s</b><span class="when">%s</span></span><span class="q">%s</span><span class="a">%s</span>%s</a></li>'
             % (_esc(t["id"]), badge, _esc(s["name"] or (t.get("wanted") or {}).get("agent", "")), when,
-               _esc(msgs[0]["text"] if msgs else t["title"]), _esc(second[:400]), act_line(t.get("act"), "span")))
+               _esc(msgs[0]["text"] if msgs and not t.get("from_task") else re.sub(r"^Ask: ", "", t["title"])), _esc(second[:400]), act_line(t.get("act"), "span")))
 
 
 def home_live(store, items=None) -> str:
@@ -763,6 +784,12 @@ def marks(m) -> str:
     return '<span class="marks" role="status" aria-label="Your message: %s">%s</span>' % (_esc(", ".join(said)), "".join(parts))
 
 
+def carried_line(t) -> str:
+    o = t.get("from_task")
+    return '<p class="tip">Carried on from the task <a href="/#task=%s">%s</a>%s.</p>' % (
+        _esc(o["id"]), _esc(o["title"]), {"done": ", now done", "cancelled": ", cancelled"}.get(o["status"], "")) if o else ""
+
+
 def thread_live(t, items) -> str:
     name = line_name(items, t) or "agent"
     fresh, rows = t["unread_replies"], []
@@ -776,7 +803,7 @@ def thread_live(t, items) -> str:
             m["seq"], "you" if you else "agent", " is-new" if m["seq"] in new else "", "You" if you else _esc(name) + " agent", ago(m["at"]),
             rich(m["text"]), marks(m) if you else ""))
     files = "".join('<li><a href="/api/files/%d/download">%s%s</a></li>' % (f["id"], _esc(f["name"]), "" if f["direction"] == "founder" else " (from the agent)")
-                    for f in t["files"])
+                    for f in (t.get("from_task") or {}).get("files", []) + t["files"])
     return '<ol class="thread">%s</ol>%s' % ("".join(rows), '<ul class="files" aria-label="Files">%s</ul>' % files if files else "")
 
 
@@ -786,8 +813,8 @@ def thread(store, ref, token, script_nonce, text="", error="", sent="") -> str:
     items = products(store)["items"]
     title = re.sub(r"^Ask: ", "", t["title"])
     asks_him = any(s.get("choices") or s.get("approve") or s.get("upload") for s in t["steps"]) and t["status"] not in st.CLOSED
-    body = ('<a class="up" href="/x/ask">← All asks</a><div id="head">%s</div>%s<div id="live">%s</div><div id="act">%s</div>%s'
-            % (thread_head(t, items, token, picking(store)),
+    body = ('<a class="up" href="/x/ask">← All asks</a><div id="head">%s</div>%s%s<div id="live">%s</div><div id="act">%s</div>%s'
+            % (thread_head(t, items, token, picking(store)), carried_line(t),
                '<p class="tip"><a href="/#task=%s">The agent needs something from you: open the task</a></p>' % _esc(t["id"]) if asks_him else "",
                thread_live(t, items), act_line(t["act"]), _form("/x/ask/%s/send" % t["id"], t["id"], token, items, text, error=error)))
     return _document(title, body, {"live": "/x/ask/%s/live" % t["id"], "read": "/x/ask/%s/read" % t["id"], "sent": sent}, script_nonce)

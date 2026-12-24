@@ -6,6 +6,7 @@ exponential backoff (0.1 s .. 1 s): negligible CPU, wake-up latency at most abou
 """
 from __future__ import annotations
 
+import json
 import signal
 import time
 
@@ -14,12 +15,15 @@ from . import store as st
 
 KINDS = ("done", "note", "upload", "answer", "message", "any")
 EXIT_TIMEOUT = 124
+EXIT_MOVED = 7                  # closed because its chat moved to an ask (Store.move_chat): not their Done
 CLOSED_KINDS = ("done", "cancelled")
 
 
 def matches(ev, kind, close_only=False) -> bool:
     k = ev["kind"]
     msg = k == "message" and ev["actor"] == hooks.FOUNDER
+    if k == "moved":                # one that closed the task has a `done` event of its own; else their next message comes in the ask, never here
+        return kind in ("any", "message") and not ev["detail"].get("closed")
     if kind == "message":
         return msg
     if kind == "any" and msg:
@@ -35,8 +39,15 @@ def matches(ev, kind, close_only=False) -> bool:
     return k in CLOSED_KINDS or hooks.is_founder_event(ev)
 
 
+def moved_to(ev):
+    """The ask, when this event says that the chat of the task moved to one."""
+    return ev["detail"].get("ask" if ev["kind"] == "moved" else "moved_to")
+
+
 def wait(store: st.Store, *, ref=None, key_prefix=None, kind="any", since=None, timeout=None, sleep=time.sleep):
-    """Return {"timeout": bool, "cursor": int, "events": [...], "task": dict|None, "reason": str}."""
+    """Return {"timeout": bool, "cursor": int, "events": [...], "task": dict|None, "reason": str, "ask": id or None}. The reason `moved` (or
+    `already-moved`): the board closed the task because they carry its chat on in the ask `ask`; they answered and approved nothing by
+    that. When one of the events is a close of their own or an agent's, the reason is `event`; each event says for itself what it was. A task of the agents' own stays open when its chat moves."""
     if kind not in KINDS:
         raise st.ValidationError(f"--for must be one of {', '.join(KINDS)}")
     if bool(ref) == bool(key_prefix):
@@ -61,8 +72,12 @@ def wait(store: st.Store, *, ref=None, key_prefix=None, kind="any", since=None, 
         close_only = hooks.notify_mode(store.path) == "close"
         if task is not None and task["status"] in st.CLOSED and (
                 kind == "done" or (since is None and (kind == "any" or close_only))):
+            last = conn.execute("SELECT detail FROM events WHERE task_id=? AND kind IN ('done','cancelled') ORDER BY seq DESC LIMIT 1", (task_id,)).fetchone()
+            to = json.loads(last["detail"] or "{}").get("moved_to") if last else None
             return {"timeout": False, "cursor": max(cursor, cur_max), "events": [], "task": task,
-                    "reason": "already-" + task["status"]}
+                    "reason": "already-" + ("moved" if to else task["status"]), "ask": to}
+        if task is not None and kind == "message" and since is None and task["moved_to"]:
+            return {"timeout": False, "cursor": max(cursor, cur_max), "events": [], "task": task, "reason": "already-moved", "ask": task["moved_to"]["ask"]}
         wid = store.register_waiter(task_id, key_prefix, kind)
         deadline = None if timeout is None else time.monotonic() + timeout
         delay = 0.1
@@ -76,13 +91,16 @@ def wait(store: st.Store, *, ref=None, key_prefix=None, kind="any", since=None, 
                 scanned_to = top if len(batch) >= 1000 else max(cur_max, top)
                 hits = [e for e in batch if matches(e, kind, close_only)]
                 if hits:
-                    t = store.get(hits[0]["task_id"])
-                    return {"timeout": False, "cursor": scanned_to, "events": hits, "task": t, "reason": "event"}
+                    closes = [e for e in hits if e["kind"] in (*CLOSED_KINDS, "moved")]
+                    moved = closes and all(moved_to(e) for e in closes)
+                    said = closes[-1] if moved else hits[0]
+                    return {"timeout": False, "cursor": scanned_to, "events": hits, "task": store.get(said["task_id"]),
+                            "reason": "moved" if moved else "event", "ask": moved_to(said) if moved else None}
                 cursor = scanned_to
             if deadline is not None:
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    return {"timeout": True, "cursor": cursor, "events": [], "task": task, "reason": "timeout"}
+                    return {"timeout": True, "cursor": cursor, "events": [], "task": task, "reason": "timeout", "ask": None}
                 sleep(min(delay, left))
             else:
                 sleep(delay)

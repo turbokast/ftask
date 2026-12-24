@@ -257,6 +257,10 @@ def _full(store, t) -> dict:
     if on:
         out["taken_by"] = {"agent": on["by"], "step": on["step"], "minutes_ago": int(on["age"] // 60)}
     out["files"] = [_file(f) for f in store.list_files(t["id"])]
+    if t.get("moved_to"):
+        out["moved_to"] = {"task": t["moved_to"]["ask"], "why": "the human carries this chat on in that ask" + ("; closing this one was not their Done" if t["moved_to"]["closed"] else "")}
+    if t.get("from_task"):
+        out["from_task"] = {k: t["from_task"][k] for k in ("id", "key", "title", "status")}
     evs = store.task_events(t["id"])
     if t["note"]:
         by = [e["actor"] for e in evs if e["kind"] == "note"]
@@ -307,6 +311,9 @@ def t_wait(store, a, call):
     elif res["task"]:
         store.mark_seen(res["task"]["id"], call.actor)
         out["task"] = _full(store, store.get(res["task"]["id"]))
+        if res["reason"].endswith("moved"):
+            out["next"] = f"this is not their Done: they carry the chat on in the ask {res['ask']}, and answered nothing here. Read that one" if res[
+                "task"]["status"] in st.CLOSED else f"they carry the chat on in the ask {res['ask']}: read that one. This task itself stays open"
     return out
 
 
@@ -331,6 +338,8 @@ def t_news(store, a, call):
         row = {k: r[k] for k in ("id", "key", "project", "title", "status", "note", "closed_at")}
         row["note_by"] = "human" if r["note_by"] == "founder" else r["note_by"]
         row["answers"] = [{k: x[k] for k in ("step", "question", "chosen")} for x in r["answers"]]
+        if r["moved_to"]:
+            row["moved_to"] = f"the ask {r['moved_to']}: the human carries the chat on there; closing this one was not their Done"
         rows.append(row)
     todo = []
     for r in store.unhandled():
@@ -341,7 +350,10 @@ def t_news(store, a, call):
 
 
 def t_reply(store, a, call):
-    return _brief(store.add_reply(a["task"], a["text"], actor=call.actor)["task"])
+    r = store.add_reply(a["task"], a["text"], actor=call.actor)
+    if r.get("moved_from"):
+        return dict(_brief(r["task"]), next="the human moved that chat to this ask, and your reply went here. Read it, and answer them here from now on")
+    return _brief(r["task"])
 
 
 def t_take(store, a, call):
@@ -381,7 +393,9 @@ def t_used(store, a, call):
 def t_attach(store, a, call):
     r = store.attach_path(a["task"], a["path"], step_index=a["step"] - 1 if "step" in a else None,
                           label=a.get("label", ""), by=call.actor)
-    return dict(_file(r["file"]), size=fs.format_size(r["file"]["size"]), action=r["action"])
+    return dict(_file(r["file"]), size=fs.format_size(r["file"]["size"]), action=r["action"],
+                **({"task": r["file"]["task_id"], "next": "the human moved that chat to this ask, and your file went here. Read it, and answer them here from now on"}
+                   if r.get("moved_from") else {}))
 
 
 def t_close(store, a, call):

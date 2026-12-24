@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.1 - 2026-12-24
+
+* **Move a chat to the Ask page.** When the chat on a task has outgrown it, one press carries the messages, the files and what you had typed into
+  an ask and marks the task done. Agents are told that this was not your Done, and a late reply or file finds its way to the ask.
+* **Start an agent for an ask nobody took.** Off until you name the programs ftask may start in `settings.json`; see
+  [the reference](docs/REFERENCE.md#start-an-agent-for-an-ask).
+* **A link you open while signed out asks for the sign-in, then opens.** It used to say "sign in first, then open this link again".
+* **Every page checked at twelve sizes, light, dark and with double-size text.** On a tablet the top bar is one row and the tools are in a
+  menu; on a phone held sideways the task gets the height; buttons and filters are at least 44 px high for fingers; keyboard hints stay
+  away where there is no keyboard; a very large screen shows everything a size up; the marks under a message are easier to read.
+
 ## 0.5.0 - 2026-12-24
 
 * **ftask runs on Windows** without WSL (made for Windows 11 and 10 from version 1903; tested on Windows Server 2025): the board, the command, `ftask mcp`, hooks, files, backups and

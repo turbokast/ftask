@@ -42,7 +42,7 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from . import ask
 from . import auth
@@ -85,12 +85,19 @@ SESSION_COOKIE = "ftask_session"  # the session's separate READ-ONLY token, for 
 # Reads anyone may make.
 # The page shell carries no task text; version is a number; session, csrf and config hold nothing about the work.
 OPEN_READS = frozenset({"/", "/index.html", "/api/version", "/api/session", "/api/csrf", "/favicon.ico"})
-SIGN_IN_PAGE = pl.error_page("Sign in first", "Sign in on the board first (the link at the top), then open this link again.").encode("utf-8")
+def sign_in_page(target: str) -> bytes:
+    """A link opened while signed out: carries on to the board, which asks for the sign-in and then opens the link (ui.html, WANT)."""
+    to = "/?next=" + quote(target, safe="") if len(target) < 2000 else "/"
+    page = pl.error_page("Sign in first", "The board asks you to sign in, then opens this page. If nothing happens, use the link at the top.")
+    return page.replace("<head>", '<head><meta http-equiv="refresh" content="0;url=%s">' % to, 1).replace('href="/"', 'href="%s"' % to, 1).encode("utf-8")
+
+
 FORM_REFUSED = ("The form was too old or not from this board. Open the board in this tab (sign in if it asks), "
                 "then open this page again and retry.")
 # On every framed /x/ page: Sign out in another tab leaves a mark (ui.html, OUT_KEY), and nothing of theirs stays on this page or in
 # this tab, at once or when it wakes. It reads and removes what the browser holds and asks the board nothing.
 OUT_JS = r"""(() => {
+  try { sessionStorage.removeItem('ftask_went'); } catch (e) {}      // the page opened: no going round in circles (ui.html, openWanted)
   const mark = () => { try { return localStorage.getItem('ftask_out') || ''; } catch (e) { return ''; } }, seen = mark();
   const left = () => { if (mark() === seen) return; for (const f of document.forms) f.reset(); document.body.hidden = true;
     try { sessionStorage.removeItem('ftask_drafts'); } catch (e) {} location.replace('/'); };
@@ -420,7 +427,7 @@ class Handler(BaseHTTPRequestHandler):
         except _SessionEnded:
             self._error(401, "sign in as the human first", "login")
         except st.FtaskError as e:
-            status = {st.ValidationError: 400, st.NotFound: 404, st.Ambiguous: 409, st.StepChanged: 409, st.DatabaseBusy: 503,
+            status = {st.ValidationError: 400, st.NotFound: 404, st.Ambiguous: 409, st.StepChanged: 409, st.ChatMoved: 409, st.DatabaseBusy: 503,
                       st.StorageError: 507, st.TooLarge: 413}.get(type(e), 400)
             self._error(status, str(e), type(e).__name__)
         except sqlite3.OperationalError as e:
@@ -459,7 +466,7 @@ class Handler(BaseHTTPRequestHandler):
         # the cookie opens links only; the lists, tasks and events the page fetches itself need its session header
         if path not in OPEN_READS and not ((link or self.app.sessions.valid(self._session_token())) and self._read_ok()):
             if link:
-                return self._send(401, SIGN_IN_PAGE, "text/html; charset=utf-8")   # a link opened in the browser
+                return self._send(401, sign_in_page(self.path), "text/html; charset=utf-8")   # a link opened in the browser
             return self._error(401, "sign in as the human first", "login")
         if path in ("/", "/index.html"):
             nonce = secrets.token_urlsafe(16)
@@ -814,7 +821,7 @@ class Handler(BaseHTTPRequestHandler):
             self._body()
             f = self.app.store.remove_file(int(m.group(1)), actor=ACTOR, only_direction="founder")
             return self._json(200, {"removed": f, "version": self.app.store.version()})
-        m = re.fullmatch(r"/api/tasks/([^/]+)/(step|answer|approve|note|status|copy|message|read)", path)
+        m = re.fullmatch(r"/api/tasks/([^/]+)/(step|answer|approve|note|status|copy|message|read|to-ask)", path)
         if not m:
             self._body()  # drain
             return self._error(404, "not found", "NotFound")
@@ -871,6 +878,14 @@ class Handler(BaseHTTPRequestHandler):
             heard = s.listeners(ref, "message")  # a message is always pushed, whatever notify-on says
             r["notified"] = heard["any"]
             r["listeners"] = heard
+        elif action == "to-ask":          # the chat has outgrown its task: it carries on in an ask, and the task is done
+            text = data.get("text") or ""
+            if not isinstance(text, str):
+                raise st.ValidationError("text must be a string")
+            upto = data.get("upto")
+            if upto is not None and (isinstance(upto, bool) or not isinstance(upto, int)):
+                raise st.ValidationError("upto must be an event number")
+            r = ask.from_task(s, ref, data.get("nonce"), text, upto)
         elif action == "read":
             # {"opened": true}: they opened the task's page (one event per task per minute, for the time measure);
             # otherwise: they have seen the agent's replies

@@ -22,7 +22,7 @@ from . import store as st
 PROG = "ftask"
 
 EPILOG_MAIN = """\
-exit codes: 0 ok | 1 error | 2 usage/validation | 3 not found | 4 ambiguous id | 5 database busy | 6 disk full / file store error | 124 wait timed out
+exit codes: 0 ok | 1 error | 2 usage/validation | 3 not found | 4 ambiguous id | 5 database busy | 6 disk full / file store error | 7 wait: the chat moved to an ask | 124 wait timed out
 
 environment:
   FTASK_DB   path to the SQLite file (default: ~/.local/share/ftask/tasks.db on Linux)
@@ -331,6 +331,12 @@ def _fmt_task(t, events):
     L.append("            " + " | ".join(meta))
     if t["why"]:
         L.append(f"why:        {t['why']}")
+    if t.get("moved_to"):
+        L.append(f"chat moved: the human carries this chat on in the ask {t['moved_to']['ask']} (`ftask show {t['moved_to']['ask']}`); answer them there"
+                 + (". Moving it closed the task: they approved and answered nothing by that" if t["moved_to"]["closed"] else ""))
+    if t.get("from_task"):
+        o = t["from_task"]
+        L.append(f"carries on: the chat on the task {o['id']} ({o['title']}); the thread below starts there. Its steps and files: `ftask show {o['id']}`")
     if t.get("who"):
         L.append(f"who does it: {t['who']}")
     if t.get("taken"):
@@ -432,7 +438,7 @@ def _detail(e):
     if k == "waiting":
         return d.get("waiting_on", "")
     if k in ("done", "cancelled", "reopened"):
-        return f"(was {d.get('from')})"
+        return f"(was {d.get('from')})" + (f" their chat moved to the ask {d['moved_to']}; they approved and answered nothing by this" if d.get("moved_to") else "")
     if k in ("upload", "attached"):
         return f"#{d.get('file_id')} {d.get('name')} ({fs.format_size(d.get('size', 0))})"
     if k == "detached":
@@ -681,6 +687,9 @@ def cmd_reply(store, args):
     text = " ".join(args.text) if args.text != ["-"] else sys.stdin.read()
     r = store.add_reply(args.ref, text, actor=_actor(args))
     t = r["task"]
+    if r.get("moved_from"):
+        print(f"reply sent to {t['id']}: the human moved this chat to that ask ({t['key']}). Read it (`ftask show {t['id']}`), and answer them there from now on")
+        return 0
     print(f"{t['id']} reply sent (task stays {t['status']})")
     return 0
 
@@ -698,7 +707,8 @@ def cmd_delivered(store, args):
 
 def cmd_ask_route(store, args):
     from . import ask
-    store.ask_route(args.ref, args.how, ask.ACTOR, seat=args.seat, session=args.session, pane=args.pane)
+    seq = args.upto or os.environ.get("FTASK_SEQ") or ""          # a hook knows which message it was run for
+    store.ask_route(args.ref, args.how, ask.ACTOR, seat=args.seat, session=args.session, pane=args.pane, upto=int(seq) if str(seq).isdigit() else None)
     return 0
 
 
@@ -716,6 +726,13 @@ def cmd_take(store, args):
     who = _who(store, store.get(args.ref))
     if who:
         print(who)
+    return 0
+
+
+def cmd_start_agent(store, args):
+    from . import starter
+    t = store.get(args.ref)
+    starter.hooks._log(store.path, f"{st.now()} start-agent task={t['id']} seq={args.seq}: {starter.run(store.path, t['id'], args.seq)}")
     return 0
 
 
@@ -773,6 +790,8 @@ def cmd_notes(store, args):
         print(head)
         if r["closed_at"]:
             print(f"  {r['status']} at {r['closed_at']}  ({r['steps_done']}/{r['steps_total']} steps ticked)")
+        if r.get("moved_to"):
+            print("  " + MOVED % (r["id"], r["moved_to"], r["moved_to"]))
         for a in r.get("answers", []):
             print(f"  answered step {a['step']} ({a['question']}): {', '.join(a['chosen'])}")
         if r["note"]:
@@ -801,6 +820,11 @@ def _task_line(t):
     return f"{t['id']}  [{t['status']}]  {t['project']}: {t['title']}" + (f"  <{t['key']}>" if t["key"] else "")
 
 
+MOVED = ("moved: the human carries the chat of %s on in the ask %s, and the board closed the task. That is not their Done: they answered and "
+         "approved nothing by it. Read it with: ftask show %s")
+MOVED_OPEN = "moved: the human carries the chat of %s on in the ask %s; the task itself stays open. Read it with: ftask show %s"
+
+
 def cmd_wait(store, args):
     if args.on is not None:
         if args.for_kind or args.timeout is not None or args.since is not None or args.key_prefix:
@@ -817,7 +841,7 @@ def cmd_wait(store, args):
         raise st.ValidationError("--timeout must be a number of seconds, 0 or more")
     res = waiting.wait(store, ref=args.ref, key_prefix=args.key_prefix, kind=args.for_kind or "any",
                        since=args.since, timeout=args.timeout)
-    code = waiting.EXIT_TIMEOUT if res["timeout"] else 0
+    code = waiting.EXIT_TIMEOUT if res["timeout"] else waiting.EXIT_MOVED if res["reason"].endswith("moved") else 0
     if args.json:
         _out({"timeout": res["timeout"], "reason": res["reason"], "cursor": res["cursor"],
               "events": res["events"], "task": res["task"]})
@@ -826,6 +850,8 @@ def cmd_wait(store, args):
     if res["timeout"]:
         what = args.ref or f"key prefix {args.key_prefix}"
         print(f"timeout: nothing happened on {what} (--for {args.for_kind or 'any'})")
+    elif res["reason"] == "already-moved":
+        print((MOVED if t["status"] in st.CLOSED else MOVED_OPEN) % (t["id"], res["ask"], res["ask"]))
     elif res["reason"].startswith("already-"):
         print(f"already {t['status']}: " + _task_line(t))
         if t["done_at"]:
@@ -837,6 +863,8 @@ def cmd_wait(store, args):
                   f"{('<' + e['task_key'] + '> ') if e.get('task_key') else ''}{tt} -- {_detail(e)}")
             if e["kind"] == "upload" and e["detail"].get("path"):
                 print(f"  file: {e['detail']['path']}")
+            if waiting.moved_to(e):
+                print("  " + (MOVED_OPEN if e["kind"] == "moved" else MOVED) % (e["task_id"], waiting.moved_to(e), waiting.moved_to(e)))
             if e["kind"] == "message":
                 for ln in (e["detail"].get("text") or "").split("\n"):
                     print(f"  | {ln}")
@@ -864,6 +892,8 @@ def cmd_attach(store, args):
             "unchanged": "already attached, unchanged"}[r["action"]]
     print(f"{verb} #{f['id']} {f['name']} ({fs.format_size(f['size'])}, {f['mime']})")
     print(f"path: {f['path']}")
+    if r.get("moved_from"):
+        print(f"it is on {f['task_id']}: the human moved this chat to that ask ({f['task_key']}). Read it (`ftask show {f['task_id']}`), and answer them there from now on")
     return 0
 
 
@@ -1358,6 +1388,11 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
     p.add_argument("--step", default="", metavar="TEXT", help="what you are doing now, in a few plain words")
     p.set_defaults(func=cmd_take)
 
+    p = sub.add_parser("_start-agent", help=argparse.SUPPRESS)  # internal (starter.py): start an agent for an ask nobody took
+    p.add_argument("ref")
+    p.add_argument("--seq", type=int, required=True)
+    p.set_defaults(func=cmd_start_agent)
+
     p = sub.add_parser("handled", parents=[by], formatter_class=raw,
         help="confirm you acted on the human's close (done/cancelled) or message on a task, and say what you did",
         description="When the human closes a task or messages you on it, act on it and then record what you did with "
@@ -1396,7 +1431,7 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
                "  ftask wait k3m9xq --for any --timeout 3600 --json\n"
                "  ftask wait --key-prefix acme/ --for any --since 120\n"
                '  ftask wait k3m9xq --on "Apple review (2-3 days)"   # mark the task as waiting on a third party\n'
-               "\nexit codes: 0 event happened | 124 timeout | 3 task not found | 130 interrupted\n"
+               "\nexit codes: 0 event happened | 7 they moved the chat to an ask (not a Done) | 124 timeout | 3 task not found | 130 interrupted\n"
                "Human events are those recorded by the web board after the human signs in (stored actor 'founder', which the CLI refuses, as it refuses 'human').\n")
     p.add_argument("ref", nargs="?", metavar="ID|KEY")
     p.add_argument("--on", metavar="TEXT", help="mark the task waiting on this (instead of blocking)")
@@ -1444,6 +1479,7 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
     p.add_argument("--seat", default="")
     p.add_argument("--session", default="")
     p.add_argument("--pane", default="")
+    p.add_argument("--upto", type=int, default=None)
     p.set_defaults(func=cmd_ask_route)
     p = sub.add_parser("_delivered", help=argparse.SUPPRESS)  # internal (push hook): where the human's chat messages went
     p.add_argument("ref")

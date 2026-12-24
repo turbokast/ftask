@@ -1,6 +1,6 @@
 """Who should do an ask: the agent, model and effort the human chose for it, and their defaults per kind of work.
 
-The board never chooses an agent and starts none. It keeps what the
+The board never chooses an agent and starts none by itself (starter.py can, when somebody sets it up). It keeps what the
 human wants and says it to every agent that reads the ask:
 
   * the choice on one ask is a `wanted` event on it: {"agent", "model", "effort", "kind", "handover"}, each "" when left open;

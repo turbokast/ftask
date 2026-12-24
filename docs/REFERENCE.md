@@ -59,7 +59,7 @@ ftask snippet [--append FILE]      # CLAUDE.md / AGENTS.md instructions for agen
 ftask backup [DEST]   ftask path   ftask --version
 ```
 
-`ftask --help` and `ftask <command> --help` have examples. Exit codes: 0 ok, 1 error, 2 usage/validation, 3 not found, 6 disk full, 124 wait timed out,
+`ftask --help` and `ftask <command> --help` have examples. Exit codes: 0 ok, 1 error, 2 usage/validation, 3 not found, 6 disk full, 7 wait: the chat moved to an ask, 124 wait timed out,
 4 ambiguous id, 5 database busy. Environment: `FTASK_DB` (database path), `FTASK_BY` (default actor label).
 
 Semantics worth knowing:
@@ -282,10 +282,13 @@ passphrase attempts and sends a strict CSP. At most 128 connections are open at 
 those without the session header give way first), and a client that is not signed in has 60 seconds for a whole request. Reach it from a phone through a private network such as Tailscale
 (`tailscale serve`), never the public internet (a non-loopback `--host` prints a warning).
 
+A link to a plugin page opened from anywhere, also another site, opens once the human is signed in. So `board_page` (GET) must never
+change anything: put every change in `board_post`, behind a form with the token.
+
 JSON API (used by the UI): `GET /api/version`, `GET /api/session`, `GET /api/csrf`, `GET /api/form-token` (session header only), `GET /api/tasks`, `GET /api/tasks/ID`,
 `GET /api/tasks/ID/go/N` (opens step N's link), `GET /api/events`, `GET /api/config`, `GET /api/budget`,
 `GET /api/files/N/download`, `GET /api/files/N/view`, `POST /api/login`, `POST /api/logout`,
-`POST /api/tasks/ID/{step,answer,approve,note,status,copy,message,read}`, `GET /api/tasks/ID/activity` (who is on it),
+`POST /api/tasks/ID/{step,answer,approve,note,status,copy,message,read}`, `POST /api/tasks/ID/to-ask` (moves the chat to an ask), `GET /api/tasks/ID/activity` (who is on it),
 `POST /api/tasks/ID/upload?name=..&step=..` (raw body),
 `POST /api/files/N/remove`; `answer` and `approve` (except `clear`) need `"seen"`: the step's `text`, `value`, `link`, `to`, `subject`, `not_before`
 and `choices` as the page showed them, or `{"rev": ...}` from the masked step in streaming mode. A step that has changed since
@@ -358,6 +361,38 @@ them added up, each gap counted as at most five minutes. It is an estimate of at
   name. In a shell without a session, `ftask take` needs a name (`--by` or `FTASK_BY`), and the same name is the same agent. On a hosted board the
   name is that of the agent key. ftask does not read what
   your agents do: the line is what they say themselves.
+* **Moving a chat.** "Move chat to Ask and mark done" on a task carries its messages, its files and what you had typed into a new ask. A late
+  `ftask reply` or `ftask attach` (not for a step) to the old task lands in the ask. The board closes the task; that is not your Done, and `ftask wait` says so (exit code 7).
+  Open the task again and it has a chat of its own again: the ask keeps what it had, and the next move makes another ask.
+
+### Start an agent for an ask
+
+Off by default, and only for the per-user database of a local board. When you name programs in `settings.json` in the config folder, ftask starts one for
+an ask that no agent has read, taken or answered 20 seconds after you sent it:
+
+```json
+{"start_agents": {
+    "Claude Code": {"folder": "~/work/website", "command": ["claude", "-p", "{prompt}", ["--model", "{model}"], ["--effort", "{effort}"],
+                    "--allowedTools", "Bash(ftask *)"]},
+    "Codex": {"folder": "~/work/website", "command": ["codex", "exec", "--sandbox", "workspace-write", "--add-dir", "/home/me/.local/share/ftask",
+              ["-m", "{model}"], ["-c", "model_reasoning_effort={effort}"], "{prompt}"]},
+    "Antigravity (AGY)": {"folder": "~/work/website", "command": ["agy", "--no-server", "--mode", "accept-edits",
+              "--settings", "{\"permissions\":{\"allow\":[\"command(ftask)\"]}}", ["--model", "{model}"], ["--effort", "{effort}"], "-p", "{prompt}"]}},
+ "start_default": "Codex"}
+```
+
+* The names are the ones on the Ask page. `start_default` is started for an ask that names no agent; without it those wait.
+* A list inside `command` is left out when that choice was left open. Values are passed as arguments, never through a shell, and your words are not
+  among them: the agent reads the ask on the board.
+* **The agent gets the permissions you write here, and nobody is there to say no.** None of the examples is a sandbox: `ftask` itself can put any
+  file you can read on your board and store a command to run when you close a task (`--notify-cmd`), and the Codex and AGY examples can also change files in
+  that folder. For less, name a script of your own that passes on only the `ftask` commands you allow, or start the agent as another user or in a container (hand on `FTASK_DB`, `FTASK_BY` and `FTASK_SESSION`: by those the board knows it). It uses your own plan or API key.
+* Codex refuses a folder that is not a git repository unless you add `"--skip-git-repo-check"`, and `--add-dir` must be the folder of your board's
+  database ([where things live](../README.md#where-things-live)).
+* One message starts one agent, once. If it ends without an answer the ask says so, and your next message can start another.
+* On Windows an agent installed as a `.cmd` file cannot be given a double quote or any of `& | < > ^ % !`: ftask then says so on the ask and starts nothing.
+* `minutes` (60) is how long one may run; two run at once. Its output is in `agents/` beside the database.
+* Nothing on the board, in a task or in an agent's tools can switch this on or change the command.
 
 ## Backup
 

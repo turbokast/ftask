@@ -11,7 +11,7 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest import mock
 
-from helpers import ROOT, TempDbCase
+from helpers import ROOT, TempDbCase, WINDOWS, config_env
 from ftask import settings
 
 VARS = tuple(settings.ENV.values())
@@ -20,7 +20,7 @@ VARS = tuple(settings.ENV.values())
 class SettingsTests(TempDbCase):
     def setUp(self):
         super().setUp()
-        self.env = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.tmp / "cfg")})
+        self.env = mock.patch.dict(os.environ, config_env(self.tmp / "cfg"))
         self.env.start()
         self.addCleanup(self.env.stop)
         for v in VARS:
@@ -147,7 +147,8 @@ class PushHookTests(unittest.TestCase):
                 self.assertFalse(mod.push({}, "x"))                        # owner has no pane: inbox instead
             with mock.patch.dict(os.environ, {"FTASK_PUSH_CMD": ""}):
                 self.assertFalse(mod.push({"pane": "%3"}, "x"))
-        self.assertTrue(os.stat(ROOT / "docs" / "hooks" / "on-any.push.example").st_mode & stat.S_IXUSR)
+        if not WINDOWS:
+            self.assertTrue(os.stat(ROOT / "docs" / "hooks" / "on-any.push.example").st_mode & stat.S_IXUSR)
 
 
 if __name__ == "__main__":

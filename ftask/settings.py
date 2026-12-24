@@ -10,7 +10,7 @@ FTASK_* environment variable, and otherwise from the neutral defaults below.
      "ask_key_prefix": "ask/",               the key prefix of tasks made on the Ask page
      "unattended_actors": "",                 actor prefixes of runs nobody sits at: never a task's owner for replies
      "timezone": ""}                         IANA zone for call windows, quiet hours and the budget week
-                                             ('' = this machine's zone, from TZ, /etc/timezone or /etc/localtime)
+                                             ('' = this machine's zone, from TZ, the system's own files, or Windows)
 
 The board hides the agents' own open tasks from To do and Waiting; `ftask agent ...` works only on them.
 """
@@ -20,7 +20,7 @@ import json
 import os
 import re
 
-from . import paths
+from . import osdep, paths
 
 DEFAULTS = {
     "agent_project": "Agents",
@@ -54,7 +54,7 @@ def get() -> dict:
     out = dict(DEFAULTS)
     if mtime is not None:
         try:
-            data = json.loads(f.read_text(encoding="utf-8"))
+            data = json.loads(osdep.read_text(f))
         except (OSError, ValueError):
             data = {}
         if isinstance(data, dict):
@@ -107,6 +107,8 @@ def _system_zone() -> str:
     tz = (os.environ.get("TZ") or "").strip().lstrip(":")
     if tz and "/" in tz and not tz.startswith("/"):
         return tz
+    if osdep.WINDOWS:
+        return osdep.windows_time_zone() or "UTC"
     try:
         name = open("/etc/timezone", encoding="utf-8").read().strip()
         if name:

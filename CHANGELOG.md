@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 - 2026-12-24
+
+* **ftask runs on Windows** without WSL (made for Windows 11 and 10 from version 1903; tested on Windows Server 2025): the board, the command, `ftask mcp`, hooks, files, backups and
+  `ftask service install`, which adds it to your start-up apps. What differs is in the reference under *Windows*.
+* `ftask snippet --append FILE` adds the agent instructions to a file, the same way in every shell.
+* Settings files saved by Notepad or PowerShell (with a mark in front, or in UTF-16) are read on every system.
+
 ## 0.4.0 - 2026-12-24
 
 * **Choose who does an ask.** The Ask page can name an agent, a model and an effort, and *Your defaults* sets them once for each kind of

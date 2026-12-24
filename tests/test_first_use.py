@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from helpers import FTASK, ROOT, TempDbCase
+from helpers import FTASK, ROOT, TempDbCase, WINDOWS
 from ftask import ask, auth, store as st
 
 
@@ -100,15 +100,18 @@ class Asks(TempDbCase):
         """An ask with the example on-any hook installed as the manual says; waits until it is in the inbox."""
         bindir = self.tmp / "bin"
         bindir.mkdir()
-        (bindir / "ftask").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FTASK}" "$@"\n')
-        (bindir / "ftask").chmod(0o755)
-        env = {"PATH": f"{bindir}:/usr/bin:/bin", "FTASK_PUSH_SETTLE": "0", "HOME": str(self.tmp)}
+        if WINDOWS:
+            (bindir / "ftask.cmd").write_text(f'@"{sys.executable}" "{FTASK}" %*\n')
+        else:
+            (bindir / "ftask").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FTASK}" "$@"\n')
+            (bindir / "ftask").chmod(0o755)
+        env = {"PATH": str(bindir) + os.pathsep + (os.environ["PATH"] if WINDOWS else "/usr/bin:/bin"), "FTASK_PUSH_SETTLE": "0", "HOME": str(self.tmp)}
         for k, v in env.items():
             old = os.environ.get(k)
             os.environ[k] = v
             self.addCleanup(lambda k=k, old=old: os.environ.__setitem__(k, old) if old is not None else os.environ.pop(k, None))
-        shutil.copy(ROOT / "docs/hooks/on-any.push.example", self.hooks_dir / "on-any")
-        (self.hooks_dir / "on-any").chmod(0o755)
+        shutil.copy(ROOT / "docs/hooks/on-any.push.example", self.hooks_dir / ("on-any.py" if WINDOWS else "on-any"))
+        (self.hooks_dir / ("on-any.py" if WINDOWS else "on-any")).chmod(0o755)
         t = ask.create(self.s, "Why does the form send two copies?", line)
         inbox = self.data_dir / "inbox.jsonl"
         end = time.time() + 40

@@ -4,7 +4,6 @@ import http.server
 import json
 import os
 import shutil
-import signal
 import socket
 import subprocess
 import tempfile
@@ -15,10 +14,12 @@ import urllib.request
 from pathlib import Path
 
 from helpers import TempDbCase
-from ftask import auth, server
+from ftask import auth, osdep, server
 import wsclient
 
 CHROME = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
+if os.name == "nt" and not CHROME:
+    CHROME = next((p for p in (os.path.join(os.environ.get(v, ""), r"Google\Chrome\Application\chrome.exe") for v in ("ProgramFiles", "ProgramFiles(x86)")) if os.path.isfile(p)), None)
 
 
 def free_port():
@@ -64,7 +65,7 @@ class ChromeCase(TempDbCase):
         self.proc = subprocess.Popen(
             [CHROME, "--headless=new", "--no-first-run", "--disable-gpu", "--no-sandbox", f"--user-data-dir={self.tmp / 'chrome'}",
              f"--remote-debugging-port={self.port}", "--remote-debugging-address=127.0.0.1", "about:blank"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **osdep.own_group())
         self.addCleanup(self.stop_chrome)
         deadline = time.time() + 30
         while time.time() < deadline:
@@ -79,14 +80,7 @@ class ChromeCase(TempDbCase):
         self.addCleanup(lambda: [t.close() for t in self.tabs])
 
     def stop_chrome(self):
-        try:
-            os.killpg(self.proc.pid, signal.SIGTERM)  # only the group this test started
-        except ProcessLookupError:
-            pass
-        try:
-            self.proc.wait(10)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.proc.pid, signal.SIGKILL)
+        osdep.end_group(self.proc, grace=10)      # only the group this test started
 
     def new_tab(self, url):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/json/new?{url}", method="PUT")

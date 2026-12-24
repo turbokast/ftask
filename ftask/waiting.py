@@ -49,7 +49,7 @@ def wait(store: st.Store, *, ref=None, key_prefix=None, kind="any", since=None, 
     try:
         def on_term(signum, frame):
             raise KeyboardInterrupt
-        for sig in (signal.SIGTERM, signal.SIGHUP):
+        for sig in [getattr(signal, n) for n in ("SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, n)]:
             try:
                 old[sig] = signal.signal(sig, on_term)
             except ValueError:  # not the main thread (tests): leave the default handlers

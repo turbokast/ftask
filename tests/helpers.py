@@ -1,5 +1,6 @@
 import http.client
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -7,6 +8,11 @@ import time
 import unittest
 from pathlib import Path
 
+WINDOWS = os.name == "nt"
+if WINDOWS:          # tests read and write UTF-8, as ftask does
+    os.environ.setdefault("PYTHONUTF8", "1")
+PRIVATE = 0o666 if WINDOWS else 0o600      # there the folder keeps others out, and a mode says only "may be written"
+GIT_SH = r"C:\Program Files\Git\bin\bash.exe"       # the hooks in these tests are shell scripts; Windows runs them through Git's
 ROOT = Path(__file__).resolve().parent.parent
 FTASK = str(ROOT / "bin" / "ftask")
 sys.path.insert(0, str(ROOT))
@@ -34,10 +40,29 @@ def eventually(fn, timeout=10.0, interval=0.05):
     raise AssertionError("condition not met within %.1fs" % timeout)
 
 
+def config_env(config, data=None):
+    """The variables that move ftask's folders, on every system."""
+    e = {"XDG_CONFIG_HOME": str(config), "APPDATA": str(config)}
+    return {**e, "XDG_DATA_HOME": str(data), "LOCALAPPDATA": str(data)} if data else e
+
+
+def shell_script(p, body, tmp):
+    """An executable shell script at `p`; on Windows a .cmd there that hands it to Git's shell."""
+    if WINDOWS:
+        real = p.with_name(p.name + ".script")
+        real.write_text(re.sub(re.escape(str(tmp)) + r"[^\s\"';]*", lambda m: m[0].replace("\\", "/"), body), encoding="utf-8", newline="\n")
+        p = p.with_name(p.name + ".cmd")
+        p.write_text(f'@"{GIT_SH}" "{real.as_posix()}" %*\r\n', encoding="utf-8", newline="")
+        return p
+    p.write_text("#!/bin/sh\n" + body)
+    p.chmod(0o755)
+    return p
+
+
 class TempDbCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(self._clean)
         self.tmp = Path(self._tmp.name)
         self.db = os.path.join(self._tmp.name, "sub", "tasks.db")  # parent dir does not exist yet
         self.data_dir = Path(self.db).parent
@@ -56,6 +81,13 @@ class TempDbCase(unittest.TestCase):
                 else:
                     os.environ[k] = v
         self.addCleanup(restore)
+
+    def _clean(self):
+        try:
+            self._tmp.cleanup()
+        except OSError:
+            if not WINDOWS:         # there Chrome, or a database a test left open, lets go of its files late
+                raise
 
     def sign_in(self):
         """Every http.client request this test makes carries a human session for `self.srv`, as the board's
@@ -102,6 +134,4 @@ class TempDbCase(unittest.TestCase):
 
     def write_hook(self, name, body):
         p = self.hooks_dir / name
-        p.write_text("#!/bin/sh\n" + body)
-        p.chmod(0o755)
-        return p
+        return shell_script(p, body, self.tmp)

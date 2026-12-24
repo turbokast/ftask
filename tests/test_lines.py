@@ -4,7 +4,7 @@ import os
 import sqlite3
 import unittest
 
-from helpers import TempDbCase
+from helpers import TempDbCase, config_env
 from ftask import store as st
 
 LINES = {"roles": ["earn", "shelf"], "lines": {
@@ -196,11 +196,10 @@ class LineKindTests(TempDbCase):
         cfg = self.tmp / "cfg" / "ftask"
         cfg.mkdir(parents=True)
         (cfg / "lines-file").write_text("\n" + self.lines_file() + "\n")
-        saved = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "FTASK_LINES")}
+        saved = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA", "FTASK_LINES")}
         self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
                                  for k, v in saved.items()])
-        os.environ["XDG_CONFIG_HOME"] = str(self.tmp / "cfg")
-        os.environ["XDG_DATA_HOME"] = str(self.tmp / "data")
+        os.environ.update(config_env(self.tmp / "cfg", self.tmp / "data"))
         os.environ.pop("FTASK_LINES", None)
         self.assertIsNone(lines.load(self.db))  # a scratch database never reads the pointer
         real = self.tmp / "data" / "ftask" / "tasks.db"

@@ -38,14 +38,13 @@ import hashlib
 import hmac
 import json
 import os
-import pwd
 import secrets
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
-from . import paths
+from . import osdep, paths
 
 FOUNDER = "founder"
 SESSION_TTL = 24 * 3600         # without use
@@ -73,10 +72,13 @@ PATH_OVERRIDE: Path | None = None  # tests only; there is deliberately no enviro
 
 
 def auth_path() -> Path:
-    """The account's own file: the home directory comes from the password database, not $HOME, so a process cannot
+    """The account's own file: the home directory comes from the password database (from Windows itself there), not $HOME, so a process cannot
     point a board it starts at an auth file of its own with an environment variable."""
     if PATH_OVERRIDE is not None:
         return PATH_OVERRIDE
+    if osdep.WINDOWS:
+        return paths.app_dir_in(osdep.windows_config_base()) / "founder-auth.json"
+    import pwd
     return paths.config_dir_at(Path(pwd.getpwuid(os.getuid()).pw_dir)) / "founder-auth.json"
 
 
@@ -130,7 +132,7 @@ def store_passphrase(passphrase: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f)
         os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        osdep.replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -231,7 +233,7 @@ class Sessions:
             fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".sessions-")      # 0600
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"v": 1, "sessions": self._rows}, f)
-            os.replace(tmp, self.path)
+            osdep.replace(tmp, self.path)
         except OSError as e:
             print(f"ftask: the sign-ins could not be saved ({type(e).__name__})", file=sys.stderr, flush=True)
             for p in (tmp, self.path if ended else None):

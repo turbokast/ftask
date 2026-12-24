@@ -16,21 +16,20 @@ from __future__ import annotations
 import json
 import sqlite3
 import os
-import pwd
-import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
-from . import paths, settings
+from . import osdep, paths, settings
 
 FOUNDER = "founder"
 FOUNDER_KINDS = ("done", "cancelled", "reopened", "note", "step", "upload", "answer", "message")
 HOOK_FOR_KIND = {"done": "on-done", "note": "on-note", "upload": "on-upload", "answer": "on-answer",
                  "message": "on-message"}
 DEFAULT_TIMEOUT = 30.0
+WIN_HOOK_TYPES = (".exe", ".cmd", ".bat", ".ps1", ".py")     # Windows has no "executable" mark: the ending says it
 LOG_MAX = 1_000_000
 OUTPUT_KEEP = 2000
 
@@ -71,8 +70,8 @@ def notify_mode(db_path=None) -> str:
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     f = paths.config_dir() / "notify-on"
     try:
-        words = f.read_text().split()
-    except OSError:
+        words = osdep.read_text(f).split()
+    except (OSError, ValueError):
         return "all"
     return "close" if words and words[0].lower() == "close" else "all"
 
@@ -99,8 +98,7 @@ def hook_files(db_path, kind) -> list:
     if kind in FOUNDER_KINDS:
         names.append("on-any")
     out = []
-    for n in names:
-        p = d / n
+    for p in ([d / (n + ext) for n in names for ext in WIN_HOOK_TYPES] if osdep.WINDOWS else [d / n for n in names]):
         try:
             if p.is_file() and os.access(p, os.X_OK):
                 out.append(p)
@@ -203,7 +201,7 @@ def spawn_runner(db_path, seqs) -> None:
         [sys.executable, "-m", "ftask", "--db", str(db_path), "_hook-run", "--seq",
          ",".join(str(s) for s in seqs)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True, close_fds=True, env=env, cwd=str(Path.home()))
+        close_fds=True, env=env, cwd=str(Path.home()), **osdep.own_group())
     # reap the child if this process lives on (the web server); a CLI process just exits and init adopts it
     threading.Thread(target=proc.wait, daemon=True).start()
 
@@ -221,7 +219,7 @@ def _log(db_path, line: str) -> None:
                 os.replace(p, str(p) + ".1")
         except OSError:
             pass
-        fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | osdep.O_BINARY, 0o600)
         try:
             os.write(fd, (line.rstrip("\n") + "\n").encode("utf-8", "replace"))
         finally:
@@ -231,6 +229,7 @@ def _log(db_path, line: str) -> None:
 
 
 def _shell() -> str:
+    import pwd
     cands = [os.environ.get("SHELL")]
     try:
         cands.append(pwd.getpwuid(os.getuid()).pw_shell)
@@ -240,6 +239,24 @@ def _shell() -> str:
         if c and os.path.basename(c) in ("sh", "bash", "zsh", "dash", "ksh") and os.access(c, os.X_OK):
             return c
     return "/bin/sh"
+
+
+def hook_argv(hook: Path) -> list:
+    """How to start a hook file."""
+    if osdep.WINDOWS and hook.suffix.lower() == ".py":
+        return [sys.executable, str(hook)]
+    if osdep.WINDOWS and hook.suffix.lower() == ".ps1":
+        shell = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        return [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(hook)]
+    osdep.check_batch_args([hook])
+    return [str(hook)]
+
+
+def command_argv(cmd: str):
+    """How to run a task's notify command: the person's shell, or cmd.exe on Windows (as one string: it does its own reading of quotes)."""
+    if osdep.WINDOWS:
+        return f'"{os.environ.get("COMSPEC") or "cmd.exe"}" /d /s /c "{cmd}"'
+    return [_shell(), "-c", cmd]
 
 
 def _child_env(db_path, ev) -> dict:
@@ -259,6 +276,8 @@ def _child_env(db_path, ev) -> dict:
     local_bin = str(Path.home() / ".local" / "bin")
     if local_bin not in env.get("PATH", "").split(os.pathsep):
         env["PATH"] = local_bin + os.pathsep + env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    if osdep.WINDOWS:
+        return env
     # a systemd user service has no desktop session variables; notify-send needs the session bus
     runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     if "XDG_RUNTIME_DIR" not in env and os.path.isdir(runtime):
@@ -269,27 +288,19 @@ def _child_env(db_path, ev) -> dict:
     return env
 
 
-def _run_one(db_path, label, argv, payload: bytes, env, timeout) -> dict:
+def _run_one(db_path, label, what, payload: bytes, env, timeout) -> dict:
     t0 = time.monotonic()
     out = tempfile.TemporaryFile()
     status = None
     try:
+        argv = hook_argv(what) if isinstance(what, Path) else command_argv(what)
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, env=env,
-                                cwd=str(Path.home()), start_new_session=True, close_fds=True)
+                                cwd=str(Path.home()), close_fds=True, **osdep.own_group())
         try:
             proc.communicate(payload, timeout=timeout)
             status = f"rc={proc.returncode}"
         except subprocess.TimeoutExpired:
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                try:
-                    os.killpg(proc.pid, sig)
-                except ProcessLookupError:
-                    break
-                try:
-                    proc.wait(timeout=3)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
+            osdep.end_group(proc)
             status = f"TIMEOUT after {timeout:g}s (killed)"
         except BrokenPipeError:
             proc.wait()
@@ -338,8 +349,8 @@ def run_events(db_path, seqs) -> int:
         env = _child_env(db_path, ev)
         env["FTASK_OWNER"] = owner or "{}"
         for hook in hook_files(db_path, ev["kind"]):
-            _run_one(db_path, hook.name, [str(hook)], payload, env, timeout)
+            _run_one(db_path, hook.name, hook, payload, env, timeout)
         cmd = notify.get(ev["seq"])
         if cmd:
-            _run_one(db_path, "notify_cmd", [_shell(), "-c", cmd], payload, env, timeout)
+            _run_one(db_path, "notify_cmd", cmd, payload, env, timeout)
     return 0

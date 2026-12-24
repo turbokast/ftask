@@ -23,7 +23,7 @@ import re
 import secrets
 from pathlib import Path
 from urllib.parse import urlsplit
-from . import paths
+from . import osdep, paths
 
 MASK = "•••• hidden on stream"
 _B = "•"  # the mask starts with this; patterns refuse to match a value that already starts with it
@@ -311,7 +311,7 @@ def _hide_re():
         terms = []
         if key[1] is not None:
             try:
-                for line in p.read_text(encoding="utf-8").splitlines():
+                for line in osdep.read_text(p).splitlines():
                     line = line.strip()
                     if line and not line.startswith("#"):
                         terms.append(line)

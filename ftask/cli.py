@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import difflib
 import json
 import os
@@ -15,7 +16,7 @@ from . import auth
 from . import budget as bg
 from . import files as fs
 from . import lines as ln
-from . import routing, settings
+from . import osdep, routing, settings
 from . import store as st
 
 PROG = "ftask"
@@ -124,7 +125,7 @@ def _out(obj):
 
 def _load_json(spec):
     try:
-        text = sys.stdin.read() if spec == "-" else open(spec, encoding="utf-8").read()
+        text = sys.stdin.read() if spec == "-" else osdep.read_text(spec)
     except OSError as e:
         raise st.ValidationError(f"cannot read {spec}: {e}")
     try:
@@ -510,7 +511,7 @@ def _transcript_tokens(path):
     tin = tout = 0
     seen = set()
     try:
-        with open(path, errors="replace") as fh:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             for ln in fh:
                 if '"output_tokens"' not in ln:
                     continue
@@ -1074,7 +1075,30 @@ def cmd_serve(store, args):
 
 def cmd_snippet(store, args):
     from importlib import resources
-    sys.stdout.write(resources.files(__package__).joinpath("AGENTS-SNIPPET.md").read_text(encoding="utf-8"))
+    text = resources.files(__package__).joinpath("AGENTS-SNIPPET.md").read_text(encoding="utf-8")
+    if not args.append:
+        sys.stdout.write(text)
+        return 0
+    path = os.path.expanduser(args.append)
+    try:
+        with open(path, "ab+", buffering=0) as f:
+            f.seek(0)
+            old = f.read()
+            if old[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                raise st.ValidationError(f"{args.append} is saved as UTF-16: save it as UTF-8 first (agents read it that way)")
+            if text.split("\n", 1)[0].encode("utf-8") in old:
+                print(f"{args.append} has the ftask instructions already: nothing added (to renew them, take the old ones out first)")
+                return 0
+            new = (b"" if not old else b"\n" if old.endswith(b"\n") else b"\n\n") + text.encode("utf-8")
+            try:
+                while new:
+                    new = new[f.write(new):]
+            except BaseException:
+                f.truncate(len(old))                       # a full disk: no half of it stays, which would look like all of it
+                raise
+    except OSError as e:
+        raise st.ValidationError(f"cannot write {args.append}: {e.strerror or e}")
+    print(f"added the ftask instructions to {args.append}")
     return 0
 
 
@@ -1092,6 +1116,11 @@ def cmd_service(store, args):
     if args.action == "uninstall":
         return service.uninstall(manager)
     return service.status(manager)
+
+
+def cmd_background(store, args):
+    from . import service
+    return service.run_background()
 
 
 def _by_parent():
@@ -1543,7 +1572,8 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("snippet", help="print the CLAUDE.md / AGENTS.md instructions that teach an agent to use ftask",
-        epilog="example:\n  ftask snippet >> AGENTS.md\n  ftask snippet >> CLAUDE.md\n")
+        epilog="example:\n  ftask snippet --append AGENTS.md\n  ftask snippet --append CLAUDE.md\n  ftask snippet > instructions.md\n")
+    p.add_argument("--append", metavar="FILE", help="add them to the end of FILE (made if missing) instead of printing them; works the same in every shell")
     p.set_defaults(func=cmd_snippet, no_store=True)
 
     p = sub.add_parser("mcp", formatter_class=raw, help="run as an MCP server on stdin/stdout (Codex, Cursor and other MCP clients)",
@@ -1553,29 +1583,41 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
                "attach, close. Set FTASK_BY in the client's settings to choose the name the board shows.\n")
     p.set_defaults(func=cmd_mcp)
 
-    p = sub.add_parser("service", formatter_class=raw, help="optional: keep `ftask serve` running (systemd user unit / launchd agent)",
+    p = sub.add_parser("service", formatter_class=raw, help="optional: keep `ftask serve` running (systemd user unit / launchd agent / Windows sign-in)",
         description="Install, remove or inspect a background service that runs `ftask serve` at login. "
-                    "Linux: a systemd user unit. macOS: a launchd agent. Not needed to use ftask.",
+                    "Linux: a systemd user unit. macOS: a launchd agent. Windows: an entry in your own start-up apps. Not needed to use ftask.",
         epilog="examples:\n  ftask service install --print     # show what would be written, change nothing\n"
                "  ftask service install\n"
                "  ftask service install --allow-host mybox.tailnet-name.ts.net   # phone over Tailscale\n"
                "  ftask service status\n  ftask service uninstall\n")
     p.add_argument("action", choices=["install", "uninstall", "status"])
-    p.add_argument("--manager", choices=["systemd", "launchd"], help="default: systemd on Linux, launchd on macOS")
+    p.add_argument("--manager", choices=["systemd", "launchd", "windows"], help="default: the one of this system")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=4747)
     p.add_argument("--allow-host", action="append", default=[], metavar="NAME",
                    help="install: extra Host name the service accepts, passed to `ftask serve --allow-host` (repeatable), "
                         "e.g. the Tailscale name your phone uses")
-    p.add_argument("--print", action="store_true", help="install: print the unit/plist instead of writing it")
-    p.add_argument("--no-start", action="store_true", help="install: write the file but do not start the service")
+    p.add_argument("--print", action="store_true", help="install: print what would be written (unit, plist or start-up entry) and change nothing")
+    p.add_argument("--no-start", action="store_true", help="install: set it up but do not start the board now")
     p.set_defaults(func=cmd_service, no_store=True)
+    p = sub.add_parser("_background", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_background, no_store=True)
     # internal commands stay callable but out of `ftask --help` (argparse would list them as ==SUPPRESS==)
     sub._choices_actions = [a for a in sub._choices_actions if a.help != argparse.SUPPRESS]
     return ap
 
 
+def _output_closed() -> bool:
+    """Whether what is still to be printed cannot be, because nobody reads it any more."""
+    try:
+        sys.stdout.flush()
+        return False
+    except (OSError, ValueError):
+        return True
+
+
 def main(argv=None):
+    osdep.utf8_streams()
     ap = build_parser()
     args = ap.parse_args(argv)
     if not args.cmd:                               # just `ftask`: somebody having a first look
@@ -1604,6 +1646,10 @@ def main(argv=None):
         except Exception:
             pass
         return 0
+    except OSError as e:
+        if osdep.WINDOWS and e.errno == errno.EINVAL and _output_closed():      # what a closed pipe looks like there
+            return 0
+        raise
     except KeyboardInterrupt:
         return 130
 

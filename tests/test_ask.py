@@ -14,7 +14,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
-from helpers import FTASK, TempDbCase
+from helpers import FTASK, TempDbCase, shell_script
 from ftask import ask, multipart, server
 from ftask import store as st
 
@@ -43,8 +43,7 @@ class AskCase(TempDbCase):
 
     def picker(self, body):
         p = self.tmp / "picker"
-        p.write_text("#!/bin/sh\n" + body)
-        p.chmod(p.stat().st_mode | stat.S_IXUSR)
+        p = shell_script(p, body, self.tmp)
         self.setenv(FTASK_ASK_PICKER=str(p))
 
     def ask(self, text="has the hotel replied", line="", **kw):

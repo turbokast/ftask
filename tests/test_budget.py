@@ -7,7 +7,7 @@ import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from helpers import TempDbCase
+from helpers import TempDbCase, config_env
 from ftask import budget as bg
 from ftask import server
 from ftask import store as st
@@ -39,7 +39,7 @@ def utc(*a):
 class Base(TempDbCase):
     def setUp(self):
         super().setUp()
-        saved = {k: os.environ.get(k) for k in ("FTASK_BUDGET", "FTASK_LINES", "XDG_CONFIG_HOME", "XDG_DATA_HOME")}
+        saved = {k: os.environ.get(k) for k in ("FTASK_BUDGET", "FTASK_LINES", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA")}
         self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
                                  for k, v in saved.items()])
         for k in saved:
@@ -143,8 +143,7 @@ class BudgetFileTests(Base):
         cfg = self.tmp / "cfg" / "ftask"
         cfg.mkdir(parents=True)
         (cfg / "budget-file").write_text("\n" + str(p) + "\n")
-        os.environ["XDG_CONFIG_HOME"] = str(self.tmp / "cfg")
-        os.environ["XDG_DATA_HOME"] = str(self.tmp / "data")
+        os.environ.update(config_env(self.tmp / "cfg", self.tmp / "data"))
         self.assertIsNone(bg.load(self.db))  # a scratch database never reads the pointer
         real = self.tmp / "data" / "ftask" / "tasks.db"
         self.assertEqual(list(bg.load(real)["buckets"]), ["earn", "bets", "launch_own"])

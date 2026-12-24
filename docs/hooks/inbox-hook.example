@@ -14,13 +14,35 @@ then register it for SessionStart and UserPromptSubmit (snippets in README.md, "
 The inbox directory is the one that holds your database (`ftask path`), or $FTASK_INBOX_DIR / $FTASK_INBOX if set (set
 the same value for the on-any hook). Hook stdin is the agent's hook JSON; "cwd" and "session_id" are used when present.
 """
-import fcntl
+try:
+    import fcntl
+except ImportError:      # Windows
+    fcntl = None
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+
+def lock(f):
+    """One writer at a time; let go when the file is closed."""
+    if fcntl:
+        return fcntl.flock(f, fcntl.LOCK_EX)
+    import msvcrt
+    at, end = f.tell(), time.monotonic() + 10
+    f.seek(1 << 30)                      # a byte far past the end stands for the whole file
+    while True:
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            break
+        except OSError:
+            if time.monotonic() > end:
+                raise
+            time.sleep(0.05)
+    f.seek(at)
 
 
 def state_dir() -> Path:
@@ -38,6 +60,8 @@ def state_dir() -> Path:
             pass
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/ftask"
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "ftask"
     return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "ftask"
 
 
@@ -46,36 +70,41 @@ INBOX = Path(os.environ.get("FTASK_INBOX") or STATE / "inbox.jsonl")
 DONE = INBOX.with_name("inbox.done.jsonl")
 
 
+def plain(folder):
+    """A folder's path as it can be compared: on Windows \\ is / and capitals do not count."""
+    return (os.path.normcase(folder).replace("\\", "/") if os.name == "nt" else folder).rstrip("/")
+
+
 def mine(rec, cwd, sid, starting):
     if sid and sid in (rec.get("claude_session"), rec.get("codex_thread")):
         return True
     if not (rec.get("cwd") or rec.get("claude_session") or rec.get("codex_thread")):
         return starting                                    # nobody's: for a session that starts, never one busy with something else
-    oc = (rec.get("cwd") or "").rstrip("/")
-    return bool(oc) and (cwd == oc or cwd.startswith(oc + "/") or oc.startswith(cwd.rstrip("/") + "/"))
+    oc, cwd = plain(rec.get("cwd") or ""), plain(cwd)
+    return bool(oc) and (cwd == oc or cwd.startswith(oc + "/") or oc.startswith(cwd + "/"))
 
 
 def main():
     try:
-        hook = json.load(sys.stdin)
+        hook = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
     except ValueError:
         hook = {}
     cwd = (hook.get("cwd") or os.getcwd()).rstrip("/")
     sid = hook.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
     if not INBOX.exists():
         return
-    with INBOX.open("r+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+    with INBOX.open("r+", encoding="utf-8") as f:
+        lock(f)
         recs = [json.loads(line) for line in f if line.strip()]
         take = [r for r in recs if mine(r, cwd, sid, (hook.get("hook_event_name") or "SessionStart") == "SessionStart")]
         if not take:
             return
         keep = [r for r in recs if r not in take]
+        with DONE.open("a", encoding="utf-8") as d:       # kept there first: an entry is never in neither file
+            d.writelines(json.dumps({**r, "shown_to": sid or cwd}, ensure_ascii=False) + "\n" for r in take)
         f.seek(0)
         f.truncate()
         f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in keep)
-    with DONE.open("a") as d:
-        d.writelines(json.dumps({**r, "shown_to": sid or cwd}, ensure_ascii=False) + "\n" for r in take)
     exe = shutil.which("ftask")
     for r in take if exe else []:                              # the board shows "Delivered" under their message
         try:

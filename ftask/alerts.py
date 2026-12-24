@@ -21,7 +21,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
-from . import paths
+from . import osdep, paths
 
 try:
     from zoneinfo import ZoneInfo
@@ -45,7 +45,7 @@ def load(db_path=None):
     if not (os.environ.get("FTASK_ALERTS") or "").strip() and not ln._real_db(db_path):
         return None
     try:
-        cfg = json.loads(config_path().read_text(encoding="utf-8"))
+        cfg = json.loads(osdep.read_text(config_path()))
     except (OSError, ValueError):
         return None
     if not isinstance(cfg, dict) or not isinstance(cfg.get("ntfy_topic"), str) or len(cfg["ntfy_topic"]) < 12:

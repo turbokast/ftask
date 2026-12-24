@@ -30,6 +30,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import osdep
 from . import lines as ln
 from . import paths
 
@@ -49,7 +50,7 @@ def budget_path(db_path=None):
         return None
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     try:
-        text = (paths.config_dir() / "budget-file").read_text(encoding="utf-8")
+        text = osdep.read_text(paths.config_dir() / "budget-file")
     except OSError:
         return None
     for line in text.splitlines():
@@ -97,7 +98,7 @@ def parse(data):
 
 def _parse_file(path: Path):
     try:
-        return parse(json.loads(path.read_text(encoding="utf-8")))
+        return parse(json.loads(osdep.read_text(path)))
     except (OSError, ValueError):
         return None
 

@@ -1,4 +1,5 @@
 """Streaming mode over HTTP: nothing planted in a task may appear anywhere in what the server sends while on air."""
+import os
 import http.client
 import json
 import threading
@@ -182,7 +183,7 @@ class StreamTests(TempDbCase):
         fid = self.store.get(tid)["files"][0]["id"]
         s, _, raw = self.post(f"/api/tasks/{tid}/copy", {"what": "path", "file": fid})
         self.assertTrue(json.loads(raw)["text"].endswith("statement-9988776.pdf"))
-        self.assertTrue(json.loads(raw)["text"].startswith("/"))
+        self.assertTrue(os.path.isabs(json.loads(raw)["text"]))
         self.assertEqual(self.post(f"/api/tasks/{tid}/copy", {"what": "value", "index": 3})[0], 404)
         self.assertEqual(self.post(f"/api/tasks/{tid}/copy", {"what": "nope"})[0], 400)
         self.assertEqual(self.post(f"/api/tasks/{tid}/copy", {"what": "path", "file": 99999})[0], 404)

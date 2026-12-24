@@ -14,12 +14,16 @@ import stat
 import unicodedata
 from pathlib import Path
 
+from . import osdep
+
 CHUNK = 1024 * 1024
-MAX_NAME_BYTES = 200
+MAX_NAME_BYTES = 120 if osdep.WINDOWS else 200       # a whole Windows path has 260 characters at most
 SPACE_RESERVE = 128 * 1024 * 1024  # always leave this much free on the disk
 
 # C0/C1 controls, DEL, bidi overrides/isolates, zero-width and BOM characters
 _BAD_CHARS = re.compile("[\x00-\x1f\x7f-\x9f​-‏‪-‮⁦-⁩﻿]")
+_WIN_CHARS = re.compile(r'[<>:"|?*]')      # "a:b" would even be a hidden part of a file called "a"
+_WIN_DEVICES = re.compile(r"(?i)(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(\.|$)")
 _MIME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$")
 
 
@@ -34,9 +38,13 @@ def sanitize_name(name) -> str:
     name = unicodedata.normalize("NFC", name)
     name = _BAD_CHARS.sub("_", name)
     name = re.split(r"[\\/]", name)[-1]  # keep only the last path component, for both separators
+    if osdep.WINDOWS:
+        name = _WIN_CHARS.sub("_", name)
     name = name.strip().lstrip(".").rstrip(". ")
     if not name:
         return "file"
+    if osdep.WINDOWS and _WIN_DEVICES.match(name):
+        name = "_" + name
     raw = name.encode("utf-8")
     if len(raw) > MAX_NAME_BYTES:
         stem, ext = os.path.splitext(name)
@@ -87,7 +95,7 @@ def ensure_task_dir(root: Path, task_id: str) -> Path:
     except FileExistsError:
         pass
     st = os.lstat(d)
-    if not stat.S_ISDIR(st.st_mode):
+    if not stat.S_ISDIR(st.st_mode) or osdep.is_link(st):
         raise PermissionError(f"{d} is not a plain directory (symlink?); refusing to use it")
     return d
 
@@ -101,12 +109,12 @@ def reserve_name(directory: Path, name: str, tmp_path: Path) -> Path:
             cand = f"{stem[:80]} ({n}){ext}"
         target = directory / cand
         try:
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            fd = osdep.open_nofollow(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
         except FileExistsError:
             continue
         os.close(fd)
         try:
-            os.replace(tmp_path, target)
+            osdep.replace(tmp_path, target)
         except BaseException:
             try:
                 os.unlink(target)
@@ -120,7 +128,7 @@ def reserve_name(directory: Path, name: str, tmp_path: Path) -> Path:
 def resolve_stored(root: Path, rel: str) -> Path:
     """Absolute path for a stored relative path, validated: exactly <task-id>/<name>, no tricks."""
     parts = rel.split("/")
-    if len(parts) != 2 or any(p in ("", ".", "..") or "\\" in p or "\x00" in p for p in parts):
+    if len(parts) != 2 or any(p in ("", ".", "..") or "\\" in p or "\x00" in p or (osdep.WINDOWS and ":" in p) for p in parts):
         raise PermissionError("bad stored path")
     return root / parts[0] / parts[1]
 
@@ -129,9 +137,9 @@ def open_stored(root: Path, rel: str):
     """Open a stored file for reading, refusing symlinks and non-regular files. Returns (file object, size)."""
     path = resolve_stored(root, rel)
     dst = os.lstat(path.parent)
-    if not stat.S_ISDIR(dst.st_mode):
+    if not stat.S_ISDIR(dst.st_mode) or osdep.is_link(dst):
         raise PermissionError("task directory is not a plain directory")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = osdep.open_nofollow(path, os.O_RDONLY)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -157,6 +165,22 @@ def delete_stored(root: Path, rel: str) -> bool:
     except OSError:
         pass
     return True
+
+
+def hold_stored(root: Path, rel: str):
+    """Windows, before a file's record is removed: hold the file, which fails while a program has it open. None when there is none."""
+    try:
+        return osdep.Removal(resolve_stored(root, rel))
+    except FileNotFoundError:
+        return None
+
+
+def finish_removal(root: Path, rel: str, held) -> None:
+    held.finish()
+    try:
+        os.rmdir(resolve_stored(root, rel).parent)
+    except OSError:
+        pass
 
 
 def content_disposition(name: str, inline: bool = False) -> str:

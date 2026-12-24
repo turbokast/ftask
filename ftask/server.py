@@ -49,6 +49,7 @@ from . import auth
 from . import files as fs
 from . import frame as frame_mod
 from . import multipart as mp
+from . import osdep
 from . import plugins as pl
 from . import redact
 from . import routing
@@ -276,7 +277,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True  # request body may be unread
         try:
             self._json(status, {"error": msg, "code": code or "error"})
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (ConnectionError, TimeoutError):
             self.close_connection = True  # the client already went away
 
     def _drain(self):
@@ -429,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(500, f"the database is damaged: {e}", "damaged")
             traceback.print_exc()                       # a broken rule is a fault of ours, not damage
             self._error(500, "internal error", "internal")
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (ConnectionError, TimeoutError):
             self.close_connection = True
         except Exception:
             traceback.print_exc()
@@ -1007,7 +1008,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = not osdep.WINDOWS      # there it would let two boards share one port
     request_queue_size = 64
 
     def __init__(self, *args, **kw):
@@ -1016,6 +1017,11 @@ class Server(ThreadingHTTPServer):
         self._closing = threading.Event()
         self._reaper = None
         super().__init__(*args, **kw)
+
+    def server_bind(self):
+        if osdep.WINDOWS:       # and without this another program could take the port over, passphrase and all
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def process_request(self, request, client_address):
         """At most MAX_CONNECTIONS threads. When full, one gives way to the new one: strangers before signed-in browsers, idle before
@@ -1062,6 +1068,10 @@ class Server(ThreadingHTTPServer):
             self.live.pop(request, None)
         super().shutdown_request(request)
 
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):       # a browser that went away is no fault
+            super().handle_error(request, client_address)
+
     def server_close(self):
         self._closing.set()
         super().server_close()
@@ -1080,7 +1090,7 @@ def serve(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload=None)
         srv = make_server(db_path, host, port, allow_hosts, max_upload, auth.sessions_path(db_path, port, host))
     except OSError as e:
         print(f"ftask: cannot listen on {host}:{port}: {e}", file=sys.stderr)
-        if e.errno == errno.EADDRINUSE:
+        if e.errno == errno.EADDRINUSE or (osdep.WINDOWS and e.errno == errno.EACCES):
             print(f"ftask: is a board already running there? Open http://localhost:{port}, or choose another port: ftask serve --port {port + 1 if port < 65535 else port - 1}", file=sys.stderr)
         return 1
     if host not in ("127.0.0.1", "localhost", "::1"):

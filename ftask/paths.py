@@ -3,7 +3,7 @@
 Linux / BSD  data    $XDG_DATA_HOME/ftask   (default ~/.local/share/ftask)
              config  $XDG_CONFIG_HOME/ftask (default ~/.config/ftask)
 macOS        data and config  ~/Library/Application Support/ftask
-Windows      (not supported yet; paths below are a best effort)  %LOCALAPPDATA%\\ftask, %APPDATA%\\ftask
+Windows      data  %LOCALAPPDATA%\\ftask   config  %APPDATA%\\ftask
 
 Databases created by pre-release builds lived in a directory called `founder-tasks`. If that database exists and the
 new one does not, it is used in place, so an existing board keeps working with no migration step.
@@ -23,7 +23,7 @@ def _base(kind: str) -> Path:
     home = Path.home()
     if sys.platform == "darwin":
         return home / "Library" / "Application Support"
-    if os.name == "nt":
+    if sys.platform == "win32":
         var, fallback = ("LOCALAPPDATA", "AppData/Local") if kind == "data" else ("APPDATA", "AppData/Roaming")
         return Path(os.environ.get(var) or home / fallback)
     if kind == "data":
@@ -63,5 +63,9 @@ def config_dir_at(home: Path) -> Path:
         base = home / "Library" / "Application Support"
     else:
         base = home / ".config"
+    return app_dir_in(base)
+
+
+def app_dir_in(base: Path) -> Path:
     new, old = base / APP, base / LEGACY_APP
     return old if old.is_dir() and not new.is_dir() else new

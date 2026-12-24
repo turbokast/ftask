@@ -53,9 +53,9 @@ ftask backfill-lines --map FILE [--dry-run]
 # the board
 ftask passphrase                   # the human sets the board passphrase, in their own terminal
 ftask serve [--host 127.0.0.1] [--port 4747] [--allow-host NAME]... [--max-upload-gb GB]
-ftask service install|uninstall|status [--allow-host NAME]... [--print] [--no-start] [--manager systemd|launchd]
+ftask service install|uninstall|status [--allow-host NAME]... [--print] [--no-start] [--manager systemd|launchd|windows]
 ftask mcp          # the board as an MCP server on stdin/stdout, started by the client
-ftask snippet      # CLAUDE.md / AGENTS.md instructions for agents
+ftask snippet [--append FILE]      # CLAUDE.md / AGENTS.md instructions for agents
 ftask backup [DEST]   ftask path   ftask --version
 ```
 
@@ -213,6 +213,43 @@ your home directory instead of `/home/you`):
 
 The pushed message tells the agent to run `ftask show <id>` and act on the reply.
 
+## Windows
+
+ftask runs on Windows itself (10 version 1903 or later, and 11); WSL is not needed. What differs:
+
+* **Hooks.** Windows has no "executable" mark, so the ending says how a hook runs: `on-any.exe`, `.cmd`, `.bat`, `.ps1` or `.py` in
+  `%APPDATA%\ftask\hooks` (also `on-done`, `on-note`, `on-upload`, `on-answer`, `on-message`). A file without one of these is ignored.
+  Read the event from stdin or from the environment inside Python or PowerShell. Do not write `%FTASK_TITLE%` in a `.cmd`: cmd.exe
+  would run parts of a title as commands. A task's `--notify-cmd` runs through `cmd.exe`.
+* **The example hooks** `on-any.push.example` and `inbox-hook.example` work; `on-any.example` (desktop notifications) does not. In PowerShell:
+
+  ```powershell
+  $at = "https://raw.githubusercontent.com/turbokast/ftask/main/docs/hooks"
+  New-Item -ItemType Directory -Force "$env:APPDATA\ftask\hooks" | Out-Null
+  Invoke-WebRequest "$at/on-any.push.example" -OutFile "$env:APPDATA\ftask\hooks\on-any.py"
+  Invoke-WebRequest "$at/inbox-hook.example" -OutFile "$env:APPDATA\ftask\inbox-hook.py"
+  ```
+
+  In the hook block above the command is then `"python \"C:/Users/you/AppData/Roaming/ftask/inbox-hook.py\""`, with your own folder.
+* **`ftask service install`** adds ftask to your own start-up apps (Task Manager shows it there), starts the board without a window and
+  starts it again if it falls over. No administrator is needed. Its log is `%LOCALAPPDATA%\ftask\serve.log`.
+* **Updating.** Windows does not replace a program that runs. Close every `ftask serve` window and the agents that use ftask (`ftask mcp`, or a
+  waiting `ftask wait`), then run `ftask service uninstall`,
+  `pipx upgrade ftask` and `ftask service install` (with the options you use, such as `--port`).
+* **Who can read your files.** They are in your own profile folder, which other ordinary users of the computer cannot open. A database you
+  put elsewhere (`FTASK_DB`, `--db`) or a backup outside your profile has the access of the folder you choose.
+* **File names** Windows cannot hold (`a:b.txt`, `CON`) are changed when a file is stored, and long ones are cut at 120 bytes.
+* **An attachment open in another program** cannot be replaced: ftask says so and keeps the old one.
+* **Text through a pipe** is UTF-8. The PowerShell that comes with Windows (5.1) sends plain ASCII unless you first set
+  `$OutputEncoding = [Text.UTF8Encoding]::new()`; `ftask add --json task.json` avoids the question.
+* **The time zone** is the one Windows is set to. The `tzdata` package, installed with ftask on Windows only, holds the clock changes.
+
+* **Microsoft Store Python** keeps its programs' files and settings to itself: `ftask service install` refuses it. Use Python from python.org.
+
+Not on Windows yet: the part of the [Claude Code plugin](https://github.com/turbokast/ftask-plugin) that wakes a session when you act on the
+board; `ftask wait` does that. ftask was tested on Windows Server 2025, which shares its base with Windows 11; tell us in an issue if something
+is wrong on yours.
+
 ## Web UI
 
 `ftask serve` (optionally kept running by `ftask service install`). Views **To do** (by priority), **Waiting**, **Done**; project chips with counts;
@@ -343,6 +380,19 @@ cp "$COPY" restored.db && mkdir "$OLD" && find . -maxdepth 1 -name 'tasks.db*' -
 `tasks.db*` takes the `-wal` file along: one left by a board that was killed would undo the restore. Delete the `before-restore-...` folder
 once the board looks right.
 
+On Windows, in PowerShell:
+
+```powershell
+$copy = "$HOME\backups\tasks.db"
+$old = "before-restore-$(Get-Date -Format yyyyMMdd-HHmmss)"
+$ErrorActionPreference = "Stop"      # the first thing that goes wrong ends it
+Copy-Item $copy restored.db
+New-Item -ItemType Directory $old | Out-Null
+Get-ChildItem tasks.db* | Move-Item -Destination $old
+Move-Item restored.db tasks.db
+Copy-Item "$HOME\backups\files" . -Recurse -Force
+```
+
 ## Tests
 
 ```
@@ -357,4 +407,4 @@ symlink attempts, attach/detach, `ftask wait` for every event type, hooks and no
 
 ## For agents
 
-`ftask snippet >> AGENTS.md` (or `CLAUDE.md`) appends the instructions that teach an agent to use ftask. The source is `ftask/AGENTS-SNIPPET.md`.
+`ftask snippet --append AGENTS.md` (or `CLAUDE.md`) appends the instructions that teach an agent to use ftask. The source is `ftask/AGENTS-SNIPPET.md`.

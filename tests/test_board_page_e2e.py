@@ -383,7 +383,7 @@ class CopyAndFilesTests(CardCase):
         self.tab.call("Page.bringToFront")
         self.press("document.querySelector('.value .btn.copy, .value button')")
         self.until(self.tab, "/Copied/.test(document.querySelector('.value button').textContent)")
-        self.assertEqual(self.js("navigator.clipboard.readText()"), VALUE)
+        self.assertEqual(self.js("navigator.clipboard.readText()").replace("\r\n", "\n"), VALUE)     # Windows keeps its own line ends there
         self.assertEqual(self.js("[...document.querySelectorAll('.value a')].map(a => a.getAttribute('href'))"), ["tel:02079460000"])
 
     def test_a_chosen_file_arrives_whole_on_its_step_and_can_be_taken_back(self):

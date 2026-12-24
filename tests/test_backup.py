@@ -1,11 +1,12 @@
 """The nightly backup: `ftask backup --rotate DIR --keep N`."""
+import unittest
 import os
 import sqlite3
 import time
 from pathlib import Path
 from unittest import mock
 
-from helpers import TempDbCase
+from helpers import TempDbCase, PRIVATE, WINDOWS
 from ftask import store as st
 
 
@@ -18,7 +19,7 @@ class PlainBackupTests(TempDbCase):
             p = s.backup(self.tmp / "copy.db")
         finally:
             os.umask(old)
-        self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(p).st_mode & 0o777, PRIVATE)
         c = sqlite3.connect(p)
         self.assertEqual(c.execute("SELECT title FROM tasks").fetchone()[0], "keep me")
         c.close()
@@ -28,6 +29,7 @@ class PlainBackupTests(TempDbCase):
                 s.backup(self.tmp / dest)
         self.assertFalse((self.tmp / "elsewhere.db").exists())
 
+    @unittest.skipIf(WINDOWS, "an open file cannot be swapped there")
     def test_a_file_swapped_in_while_it_is_written_gets_nothing(self):
         s = st.Store(self.db)
         s.upsert({"project": "P", "title": "private-words", "key": "k"}, actor="agent")
@@ -53,6 +55,7 @@ class PlainBackupTests(TempDbCase):
         self.assertFalse((self.tmp / "copy.db").exists())
         self.assertEqual([p.name for p in self.db_dir().iterdir() if "backup" in p.name], [])
 
+    @unittest.skipIf(WINDOWS, "folders have no such modes there")
     def test_it_is_not_put_together_where_others_can_write(self):
         s = st.Store(self.db)
         s.upsert({"project": "P", "title": "T", "key": "k"}, actor="agent")
@@ -96,8 +99,8 @@ class BackupRotateTests(TempDbCase):
             self.assertEqual(c.execute("SELECT title FROM tasks").fetchone()[0], "keep me")
         finally:
             c.close()
-        self.assertEqual(os.stat(r["path"]).st_mode & 0o777, 0o600)
-        self.assertEqual(os.stat(self.dir).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(r["path"]).st_mode & 0o777, PRIVATE)
+        self.assertEqual(os.stat(self.dir).st_mode & 0o777, 0o777 if WINDOWS else 0o700)
         self.assertEqual(r["removed"], [])
 
     def test_keeps_only_the_newest_and_never_touches_other_files(self):

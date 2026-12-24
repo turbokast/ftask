@@ -1,13 +1,12 @@
 import json
 import os
-import resource
 import subprocess
 import sys
 import threading
 import time
 import unittest
 
-from helpers import FTASK, TempDbCase, eventually
+from helpers import FTASK, TempDbCase, eventually, WINDOWS
 from ftask import store as st
 
 
@@ -154,6 +153,7 @@ class WaitTests(TempDbCase):
         self.ftask("wait", "--for", "done", check=2)
         self.ftask("wait", "acme/p/t", "--timeout", "-1", check=2)
 
+    @unittest.skipIf(WINDOWS, "os.wait4 is not there")
     def test_polling_is_cheap(self):
         p = subprocess.Popen([sys.executable, FTASK, "wait", "acme/p/t", "--for", "any", "--timeout", "4"],
                              env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)

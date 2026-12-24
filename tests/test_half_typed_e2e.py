@@ -225,8 +225,8 @@ class HalfTypedTests(ApproveUiCase):
         self.store.upsert({"key": "t/q", "project": "Studio", "title": "Q", "steps": ["Pay it", {"text": "Which day?", "value": "100", "choices": ["Mon", "Tue"]}]}, actor="agent")
         self.js("(() => { const c = document.querySelector('input[data-index=\"0\"]'); c.focus(); c.click(); return true; })()")
         self.until(self.tab, "document.querySelector('.card').textContent.includes('Pay it')")
+        self.until(self.tab, "document.getElementById('toast').textContent.includes('changed step 1')")
         self.assertEqual(self.store.get("t/q")["steps_done"], [])
-        self.assertIn("changed step 1", self.js("document.getElementById('toast').textContent"))
 
     def tick(self):
         self.js("document.querySelector('input[data-index]').click(); true")

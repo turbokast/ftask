@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from . import paths
+from . import osdep, paths
 
 _CACHE: dict = {}  # path -> (mtime_ns, size, parsed or None)
 
@@ -45,7 +45,7 @@ def lines_path(db_path=None):
         return None
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     try:
-        text = (paths.config_dir() / "lines-file").read_text(encoding="utf-8")
+        text = osdep.read_text(paths.config_dir() / "lines-file")
     except OSError:
         return None
     for ln in text.splitlines():
@@ -58,7 +58,7 @@ def lines_path(db_path=None):
 
 def _parse(path: Path):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(osdep.read_text(path))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("lines"), dict):

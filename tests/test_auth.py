@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import FTASK, TempDbCase
+from helpers import FTASK, TempDbCase, PRIVATE, WINDOWS
 from ftask import paths
 from ftask import auth, server
 from ftask import store as st
@@ -32,7 +32,7 @@ class PassphraseStoreTests(AuthFileCase):
         auth.store_passphrase(PASSPHRASE)
         raw = self.auth_file.read_text()
         self.assertNotIn(PASSPHRASE, raw)
-        self.assertEqual(oct(self.auth_file.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(oct(self.auth_file.stat().st_mode & 0o777), oct(PRIVATE))
         self.assertTrue(auth.verify(PASSPHRASE))
         self.assertFalse(auth.verify(PASSPHRASE + "x"))
         self.assertFalse(auth.verify(""))
@@ -177,7 +177,7 @@ class SessionTests(unittest.TestCase):
         a = self.kept(now)
         token = a.create()
         cookie = a.cookie_for(token)
-        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.file.stat().st_mode & 0o777, PRIVATE)
         text = self.file.read_text()
         self.assertNotIn(token, text)
         self.assertNotIn(cookie, text)
@@ -284,6 +284,7 @@ class SessionTests(unittest.TestCase):
         s.create()
         self.assertEqual([s.begin_attempt(), s.begin_attempt(), s.begin_attempt()], [True, True, False])
 
+    @unittest.skipIf(WINDOWS, "test_windows.py has its own")
     def test_the_auth_file_is_the_accounts_own_and_has_no_environment_override(self):
         auth.PATH_OVERRIDE = None
         import pwd

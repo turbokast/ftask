@@ -44,7 +44,7 @@ you:    http://localhost:4747  ->  copy, click, pay, "Mark done"
 agent:  wakes up, reads your note, continues
 ```
 
-Local first: one SQLite file, Python standard library only (no dependencies), no account, no cloud, no telemetry.
+Local first: one SQLite file, Python standard library only (no dependencies; on Windows one, `tzdata`), no account, no cloud, no telemetry.
 
 ## 60-second quickstart
 
@@ -52,7 +52,7 @@ Local first: one SQLite file, Python standard library only (no dependencies), no
 pipx install ftask            # or: uv tool install ftask
 ftask passphrase              # in your own terminal: the passphrase (12+ characters) you sign in to the board with
 ftask serve                   # the board, at http://localhost:4747 (leave it running)
-ftask snippet >> AGENTS.md    # teach your agent to use it (use CLAUDE.md for Claude Code)
+ftask snippet --append AGENTS.md    # teach your agent to use it (use CLAUDE.md for Claude Code)
 ```
 
 Open http://localhost:4747 and sign in with your passphrase.
@@ -60,12 +60,17 @@ Open http://localhost:4747 and sign in with your passphrase.
 Try it without an agent:
 
 ```sh
-ftask add --project Demo --title "Say hello" --minutes 1 --key demo/hello \
-  --step "Copy this" --value "hello from the human" --step "Press Mark done"
+ftask add --project Demo --title "Say hello" --key demo/hello --step "Copy this" --value "hello from the human"
 ftask wait demo/hello --for done      # blocks here; now click "Mark done" in the browser
 ```
 
-Requires Python 3.9+ on Linux or macOS. (Windows is not supported yet.)
+Requires Python 3.9+ on Linux, macOS or Windows (made for Windows 11 and 10 from version 1903; tested on Windows Server 2025).
+
+On Windows, use PowerShell or Windows Terminal for `ftask passphrase` (Git Bash's own window hides what you type from it, so ftask
+refuses). Use Python from python.org, not the one from the Microsoft Store: the Store's keeps its programs' files where other programs do
+not find them. If `ftask` is not found after the install, run `python -m pipx ensurepath` and open a new window. A `\` at the end of a line in
+these examples is for sh: in PowerShell write the command on one line. More, also how to update, in
+[docs/REFERENCE.md, Windows](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#windows).
 
 ## What an agent can do
 
@@ -89,17 +94,17 @@ Everything is also available as JSON (`--json`) and every command works from a s
 
 ## Set up your agent
 
-`ftask snippet` prints ready-made instructions (also in [`ftask/AGENTS-SNIPPET.md`](https://github.com/turbokast/ftask/blob/main/ftask/AGENTS-SNIPPET.md)). Append them to the
+`ftask snippet` prints ready-made instructions (also in [`ftask/AGENTS-SNIPPET.md`](https://github.com/turbokast/ftask/blob/main/ftask/AGENTS-SNIPPET.md)). `ftask snippet --append FILE` adds them to the
 `AGENTS.md` (Codex and most other agents) or `CLAUDE.md` (Claude Code) of any project, or to your global
 `~/.claude/CLAUDE.md`.
 
 For Claude Code, let it run the CLI without asking each time, in `.claude/settings.json`:
 
 ```json
-{ "permissions": { "allow": ["Bash(ftask *)"] } }
+{ "permissions": { "allow": ["Bash(ftask *)", "PowerShell(ftask *)"] } }
 ```
 
-The agent should start `ftask wait` with the Bash tool's `run_in_background` option; Claude Code then notifies the session
+The agent should start `ftask wait` with the Bash (on Windows also PowerShell) tool's `run_in_background` option; Claude Code then notifies the session
 when the command exits, which is when you click Done.
 
 ### Codex, Cursor and other MCP clients
@@ -119,7 +124,7 @@ For Cursor (`~/.cursor/mcp.json`) and most other clients:
 ```
 
 The rules an agent should follow come with the server, so no snippet is needed. An app that does not start from your shell
-may not find `ftask`: give it the full path (`which ftask`). The tools cover the agent's side only: no tool can answer,
+may not find `ftask`: give it the full path (`which ftask`, or `where.exe ftask` on Windows). The tools cover the agent's side only: no tool can answer,
 approve, tick or press Done as you, and none can set a shell command. See
 [docs/REFERENCE.md, MCP server](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#mcp-server).
 
@@ -178,7 +183,8 @@ Formats in [docs/REFERENCE.md, Optional files](https://github.com/turbokast/ftas
 * **Agent side**: `ftask wait` (above). Exit code 124 on `--timeout`; it prints a `cursor:` so the next wait misses nothing.
 * **Human side**: drop executables in `on-done`, `on-note`, `on-upload` or `on-any` in the hooks directory (below) to get a
   desktop notification, a message to a webhook, anything. A ready example for Linux `notify-send` and macOS is in
-  [`docs/hooks/on-any.example`](https://github.com/turbokast/ftask/blob/main/docs/hooks/on-any.example).
+  [`docs/hooks/on-any.example`](https://github.com/turbokast/ftask/blob/main/docs/hooks/on-any.example). On Windows a hook is a
+  file such as `on-any.py`, `on-any.ps1` or `on-any.cmd`.
 
 ## Push human replies to the agent that owns the task
 
@@ -194,7 +200,7 @@ the next prompt, so a restarted session still hears about it. Set-up, with copy-
 `ftask serve` is all you need. To start it at login:
 
 ```sh
-ftask service install --print   # show the systemd user unit (Linux) or launchd agent (macOS); change nothing
+ftask service install --print   # show the systemd user unit (Linux), launchd agent (macOS) or start-up entry (Windows); change nothing
 ftask service install           # write it and start it
 ftask service status
 ftask service uninstall
@@ -202,11 +208,11 @@ ftask service uninstall
 
 ## Where things live
 
-| | Linux | macOS |
-| --- | --- | --- |
-| Database, uploaded and attached files, sign-ins (hashes only), hook log | `~/.local/share/ftask/` (`$XDG_DATA_HOME`) | `~/Library/Application Support/ftask/` |
-| Settings, pointer files, passphrase hash (always in `~/.config/ftask/`) | `~/.config/ftask/` (`$XDG_CONFIG_HOME`) | `~/Library/Application Support/ftask/` |
-| Hooks | `~/.config/ftask/hooks/` | `~/Library/Application Support/ftask/hooks/` |
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Database, uploaded and attached files, sign-ins (hashes only), hook log | `~/.local/share/ftask/` (`$XDG_DATA_HOME`) | `~/Library/Application Support/ftask/` | `%LOCALAPPDATA%\ftask\` |
+| Settings, pointer files, passphrase hash (always in `~/.config/ftask/`) | `~/.config/ftask/` (`$XDG_CONFIG_HOME`) | `~/Library/Application Support/ftask/` | `%APPDATA%\ftask\` |
+| Hooks | `~/.config/ftask/hooks/` | `~/Library/Application Support/ftask/hooks/` | `%APPDATA%\ftask\hooks\` |
 
 `FTASK_DB=/path/tasks.db` (or `--db`) points anywhere else. `ftask path` prints the database path; `ftask backup DEST` takes a
 consistent copy.

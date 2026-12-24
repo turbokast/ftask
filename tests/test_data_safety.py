@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 import test_mcp
-from helpers import ROOT, TempDbCase
+from helpers import ROOT, TempDbCase, WINDOWS, config_env
 from ftask import cli, hooks, server
 from ftask import store as st
 
@@ -138,19 +138,23 @@ class RestoreTests(TempDbCase):
         shutil.rmtree(s.files_root())
         text = (ROOT / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
         (script,) = re.findall(r"^Restore with the board stopped.*?```sh\n(.*?)```", text, re.M | re.S)
+        shell = ["/bin/sh", "-ec"]
+        if WINDOWS:
+            (script,) = re.findall(r"^On Windows, in PowerShell:\n\n```powershell\n(.*?)```", text, re.M | re.S)
+            shell = ["powershell", "-NoProfile", "-Command"]
         (home / "backups").rename(home / "away")                    # a wrong path: nothing may have moved
         spare = self.tmp / "spare"                                   # on a copy: opening the board here would fold the -wal in
         shutil.copytree(self.data_dir, spare)
-        subprocess.run(["/bin/sh", "-c", script], cwd=spare, env=self.env({"HOME": str(home)}), capture_output=True)
+        subprocess.run([*(shell if WINDOWS else ["/bin/sh", "-c"]), script], cwd=spare, env=self.env({"HOME": str(home), "USERPROFILE": str(home), "HOMEDRIVE": os.path.splitdrive(str(home))[0], "HOMEPATH": os.path.splitdrive(str(home))[1]}), capture_output=True)
         self.assertEqual(len(st.Store(spare / "tasks.db").list(("open", "waiting"))), 41)
         (home / "away").rename(home / "backups")
         again = self.tmp / "new-machine"                             # no database there at all, and a second time
         again.mkdir()
         for _ in range(2):
-            subprocess.run(["/bin/sh", "-ec", script.replace("%S)", "%S%N)")], check=True, cwd=again, env=self.env({"HOME": str(home)}))
+            subprocess.run([*shell, script.replace("%S)", "%S%N)").replace("HHmmss", "HHmmssfffffff")], check=True, cwd=again, env=self.env({"HOME": str(home), "USERPROFILE": str(home), "HOMEDRIVE": os.path.splitdrive(str(home))[0], "HOMEPATH": os.path.splitdrive(str(home))[1]}))
             self.assertEqual([t["key"] for t in st.Store(again / "tasks.db").list(("open", "waiting"))], ["k"])
             st.Store(again / "tasks.db").upsert({"project": "P", "title": "Newer", "key": "newer"}, actor="a")
-        subprocess.run(["/bin/sh", "-ec", script], check=True, cwd=self.data_dir, env=self.env({"HOME": str(home)}))
+        subprocess.run([*shell, script], check=True, cwd=self.data_dir, env=self.env({"HOME": str(home), "USERPROFILE": str(home), "HOMEDRIVE": os.path.splitdrive(str(home))[0], "HOMEPATH": os.path.splitdrive(str(home))[1]}))
         back = json.loads(self.ftask("show", "k", "--json", check=0).stdout)
         self.assertEqual({k: back[k] for k in ("id", "title", "answers", "events") if k in shown},
                          {k: shown[k] for k in ("id", "title", "answers", "events") if k in shown})
@@ -245,7 +249,7 @@ class DamagedDatabaseTests(TempDbCase):
 
 class LiveSettingsTests(TempDbCase):
     def test_notify_on_is_read_from_the_settings_folder_for_the_real_database_only(self):
-        env = {"XDG_CONFIG_HOME": str(self.tmp / "config"), "XDG_DATA_HOME": str(self.tmp / "data")}
+        env = config_env(self.tmp / "config", self.tmp / "data")
         with mock.patch.dict(os.environ, env):
             os.environ.pop("FTASK_NOTIFY_ON", None)
             real = hooks.real_default_db()

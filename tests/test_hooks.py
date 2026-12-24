@@ -7,7 +7,7 @@ import time
 import unittest
 from pathlib import Path
 
-from helpers import TempDbCase, eventually
+from helpers import TempDbCase, eventually, WINDOWS
 from ftask import paths
 from ftask import hooks
 from ftask import store as st
@@ -47,6 +47,7 @@ cat > "{self.out}/{name}.$seq.json"
                          (self.t["id"], "acme/shop/pay", "done", "Shop"))
         self.assertEqual(env["FTASK_TITLE"], "Pay the invoice")
         self.assertEqual(env["FTASK_DB"], self.db)
+        eventually(lambda: (self.out / name).read_text().endswith("}"))
         ev = json.loads((self.out / name).read_text())
         self.assertEqual((ev["kind"], ev["actor"], ev["task_id"], ev["task_key"], ev["task_title"], ev["task_project"]),
                          ("done", "founder", self.t["id"], "acme/shop/pay", "Pay the invoice", "Shop"))
@@ -123,7 +124,7 @@ cat > "{self.out}/{name}.$seq.json"
     def test_hooks_do_not_recurse(self):
         # a hook that itself records a human event must not retrigger hooks
         self.write_hook("on-note", 'echo x >> "%s/ran"\nftask_py="%s"\n' % (self.out, "")
-                        + f'PYTHONPATH={Path(__file__).resolve().parent.parent} {os.sys.executable} -c "from ftask.store import Store; import os; Store(os.environ[\'FTASK_DB\']).set_note(os.environ[\'FTASK_ID\'], \'again\', actor=\'founder\')"\n')
+                        + f'PYTHONPATH={Path(__file__).resolve().parent.parent.as_posix()} {Path(os.sys.executable).as_posix()} -c "from ftask.store import Store; import os; Store(os.environ[\'FTASK_DB\']).set_note(os.environ[\'FTASK_ID\'], \'again\', actor=\'founder\')"\n')
         self.s.set_note("acme/shop/pay", "first", actor="founder")
         eventually(lambda: (self.out / "ran").exists())
         eventually(lambda: self.s.get("acme/shop/pay")["note"] == "again")
@@ -136,6 +137,7 @@ cat > "{self.out}/{name}.$seq.json"
         real = hooks.real_default_db()
         self.assertEqual(hooks.hooks_dir(real), paths.config_dir() / "hooks")
 
+    @unittest.skipIf(WINDOWS, "a command for sh; test_windows.py has one for cmd")
     def test_notify_cmd_runs_for_founder_events_only(self):
         out = self.out
         cmd = f'cat > "{out}/n.$FTASK_SEQ.json"; echo "$FTASK_EVENT $FTASK_KEY $FTASK_PROJECT" > "{out}/n.$FTASK_SEQ.txt"'
@@ -198,14 +200,14 @@ class HttpHookTests(TempDbCase):
         self.assertEqual((s, j["notified"], j["listeners"]["any"]), (200, False, False))
         self.post(f"/api/tasks/{self.t['id']}/status", {"status": "open"})
         # an installed hook
-        self.write_hook("on-done", f'echo "$FTASK_EVENT $FTASK_ID" >> {out}\n')
+        hook = self.write_hook("on-done", f'echo "$FTASK_EVENT $FTASK_ID" >> {out}\n')
         s, j = self.post(f"/api/tasks/{self.t['id']}/status", {"status": "done"})
         self.assertTrue(j["notified"])
-        self.assertEqual(j["listeners"]["hooks"], ["on-done"])
+        self.assertEqual(j["listeners"]["hooks"], ["on-done.cmd" if WINDOWS else "on-done"])
         eventually(lambda: out.exists())
         self.assertEqual(out.read_text().strip(), f"done {self.t['id']}")
         # a running `ftask wait`
-        (self.hooks_dir / "on-done").unlink()
+        hook.unlink()
         self.post(f"/api/tasks/{self.t['id']}/status", {"status": "open"})
         p = self.spawn("wait", "k", "--for", "done")
         eventually(lambda: self.store.listeners("k", "done")["waiters"] == 1)

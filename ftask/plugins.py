@@ -60,7 +60,7 @@ import threading
 from pathlib import Path
 
 from . import multipart
-from . import paths
+from . import osdep, paths
 
 MOUNT_RE = re.compile(r"[a-z][a-z0-9-]{0,30}")
 MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*")
@@ -113,7 +113,7 @@ class Plugins:
         if not self.path.exists():
             return
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(osdep.read_text(self.path))
         except (OSError, ValueError) as e:
             self.errors.append(f"{self.path}: {e}")
             return

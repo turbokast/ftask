@@ -25,7 +25,7 @@ from . import budget as bg, settings
 from . import files as fs
 from . import lines as ln
 from . import redact
-from . import paths
+from . import osdep, paths
 
 STATUSES = ("open", "waiting", "done", "cancelled")
 CLOSED = ("done", "cancelled")
@@ -920,28 +920,7 @@ def normalize_fields(data: dict) -> dict:
     return out
 
 
-def _pid_start(pid) -> str:
-    """Process start time from /proc (guards against pid reuse); '' when unavailable."""
-    try:
-        with open(f"/proc/{pid}/stat", "rb") as f:
-            data = f.read().decode("utf-8", "replace")
-        return data.rsplit(")", 1)[1].split()[19]
-    except (OSError, IndexError):
-        return ""
-
-
-def _pid_alive(pid, pidstart="") -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    if pidstart:
-        cur = _pid_start(pid)
-        if cur and cur != pidstart:
-            return False
-    return True
+_pid_start, _pid_alive = osdep.pid_start, osdep.pid_alive
 
 
 AGENT_CREDENTIAL_REFUSAL = ("this text looks like a password, key or token, so it is refused (task text is read by every "
@@ -3321,7 +3300,7 @@ class Store:
         final = None
         try:
             try:
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                fd = osdep.open_nofollow(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
                 digest = hashlib.sha256()
                 total = 0
                 with os.fdopen(fd, "wb") as out:
@@ -3394,11 +3373,14 @@ class Store:
                             "direction": direction, "label": label, "path": d["path"]}, ts)
                     c.execute("UPDATE tasks SET updated_at=? WHERE id=?", (ts, t["id"]))
                     if reuse is not None:
-                        os.replace(tmp, reuse)  # last step before COMMIT
+                        try:
+                            osdep.replace(tmp, reuse)  # last step before COMMIT
+                        except PermissionError:
+                            raise StorageError(f"{name} is open in another program, so it could not be replaced: close it and try again")
             finally:
                 c.close()
             for old in removed:
-                if old["stored_path"] != d["path"][len(str(root)) + 1:]:
+                if old["stored_path"] != stored:
                     fs.delete_stored(root, old["stored_path"])
             return {"file": d, "action": "replaced" if removed else "created"}
         except BaseException:
@@ -3434,7 +3416,7 @@ class Store:
             file_id = int(file_id)
         except (TypeError, ValueError):
             raise ValidationError("file id must be a number (see `ftask files`)")
-        c = self._conn()
+        c, held = self._conn(), None
         try:
             with _Tx(c):
                 r = c.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
@@ -3451,9 +3433,19 @@ class Store:
                 _event(c, r["task_id"], actor, "detached",
                        {"file_id": file_id, "name": r["name"], "direction": r["direction"], "size": r["size"]}, ts)
                 c.execute("UPDATE tasks SET updated_at=? WHERE id=?", (ts, r["task_id"]))
-            fs.delete_stored(_root(c), r["stored_path"])
+                if osdep.WINDOWS:                     # there it can be refused, and then its record must stay
+                    try:
+                        held = fs.hold_stored(_root(c), r["stored_path"])
+                    except OSError:
+                        raise StorageError(f"{r['name']} is open in another program or read-only, so it could not be removed: close it and try again")
+            if not osdep.WINDOWS:
+                fs.delete_stored(_root(c), r["stored_path"])
+            elif held:
+                fs.finish_removal(_root(c), r["stored_path"], held)
             return d
         finally:
+            if held:
+                held.close()                              # not finished: the file stays as it was
             c.close()
 
     # ---- waiting / listening -------------------------------------------
@@ -3561,8 +3553,7 @@ class Store:
         """Where a backup is put together: beside the database, or in the system's temporary folder (None) when others can
         write beside the database, since they could swap the private folder itself. Also clears what a killed backup left."""
         parent = self.path.parent
-        st_ = parent.stat()
-        if st_.st_uid != os.getuid() or st_.st_mode & 0o022:
+        if not osdep.only_ours(parent):
             return None
         for old in parent.glob(STAGE_PREFIX + "*"):
             try:
@@ -3595,7 +3586,7 @@ class Store:
             if bad:
                 raise FtaskError(f"the database is damaged: its copy failed the integrity check ({bad}); nothing kept")
             try:       # private from the first byte, whatever the umask and folder; O_EXCL also refuses a link somebody put there
-                fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                fd = osdep.open_nofollow(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
                 raise ValidationError(f"{dest} already exists") from None
             with open(fd, "wb") as f:
@@ -3612,6 +3603,8 @@ class Store:
                     f.flush()
                     os.fsync(fd)
                 except BaseException:
+                    if osdep.WINDOWS:
+                        f.close()                 # an open file cannot be deleted there
                     if still_ours():
                         dest.unlink()             # not a whole copy
                     raise

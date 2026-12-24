@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from helpers import TempDbCase
+from helpers import TempDbCase, WINDOWS
 
 
 class CliTests(TempDbCase):
@@ -79,9 +79,10 @@ class CliTests(TempDbCase):
     def test_odd_input_is_a_plain_error(self):
         self.ftask("add", "--project", "Agents", "--title", "T", "--key", "p/agents/k", check=0)
         big = "9" * 20
+        odd = "x" * 10 if WINDOWS else b"\xff"       # there a command line is always readable text
         for args in (("unhandled", "--older-than", "99999999d"), ("agent", "claim", "p/agents/k", "--minutes", big),
                      ("agent", "claim", "p/agents/k", "--minutes", "-5"), ("events", "--after", big), ("events", "--limit", big),
-                     ("run", "list", "--limit", big), ("show", b"\xff"), ("list", "--project", b"\xff"),
+                     ("run", "list", "--limit", big), ("show", odd), *([] if WINDOWS else [("list", "--project", odd)]),
                      ("wait", "--key-prefix", "a/", "--timeout", "nan"),
                      ("add", "--project", "P", "--title", "T", "--step", "s", "--value", "v", "--approve", "--not-before",
                       "9999-12-31T23:00:00-05:00")):

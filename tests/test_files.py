@@ -3,7 +3,6 @@ import hashlib
 import http.client
 import json
 import os
-import resource
 import socket
 import threading
 import unittest
@@ -11,7 +10,7 @@ from pathlib import Path
 from urllib.parse import quote
 from unittest import mock
 
-from helpers import TempDbCase
+from helpers import TempDbCase, PRIVATE, WINDOWS
 from ftask import files as fs
 from ftask import server
 from ftask import store as st
@@ -80,7 +79,7 @@ class StoreFileTests(TempDbCase):
         self.assertEqual(f["sha256"], hashlib.sha256(data).hexdigest())
         self.assertEqual(Path(f["path"]).read_bytes(), data)
         self.assertTrue(f["path"].startswith(str(self.data_dir / "files" / self.t["id"]) + os.sep))
-        self.assertEqual(oct(os.stat(f["path"]).st_mode & 0o777), "0o600")
+        self.assertEqual(oct(os.stat(f["path"]).st_mode & 0o777), oct(PRIVATE))
         ev = self.s.task_events("p/t")[-1]
         self.assertEqual((ev["kind"], ev["actor"], ev["detail"]["file_id"], ev["detail"]["path"]),
                          ("attached", "p/claude", f["id"], f["path"]))
@@ -463,6 +462,7 @@ class HttpUploadTests(TempDbCase):
         p.write_bytes(b"agent data")
         return p
 
+    @unittest.skipIf(WINDOWS, "no way to read the peak memory there")
     def test_large_upload_is_streamed_not_buffered(self):
         size = 160 * 1024 * 1024
         if os.environ.get("FTASK_BIG_TEST"):
@@ -480,6 +480,7 @@ class HttpUploadTests(TempDbCase):
         pieces = (chunk[:n] for n in parts)
         for n in parts:
             want.update(chunk[:n])
+        import resource
         rss0 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # KiB
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=600)
         c.request("POST", f"/api/tasks/{self.t['id']}/upload?name=big.bin", body=pieces, headers={

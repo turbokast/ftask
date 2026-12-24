@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from helpers import TempDbCase
+from helpers import TempDbCase, WINDOWS
 from ftask import service
 
 
@@ -23,6 +23,7 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(d["RunAtLoad"])
 
 
+@unittest.skipIf(WINDOWS, "the managers of other systems")
 class CliServiceTests(TempDbCase):
     def setUp(self):
         super().setUp()

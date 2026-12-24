@@ -34,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import files as fs
+from . import osdep
 from . import lines as ln
 from . import redact, routing
 from . import store as st
@@ -75,7 +76,7 @@ def _products_path(db_path):
         return None
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     try:
-        first = (paths.config_dir() / "ask-products-file").read_text(encoding="utf-8").split("\n")[0].strip()
+        first = osdep.read_text(paths.config_dir() / "ask-products-file").split("\n")[0].strip()
     except OSError:
         return None
     return Path(first).expanduser() if first else None
@@ -85,7 +86,7 @@ def products(store) -> dict:
     """{"fallback": line id, "items": [{"line", "name", "project", "about"}]}. Never raises."""
     p = _products_path(store.path)
     try:
-        data = json.loads(p.read_text(encoding="utf-8")) if p else {}
+        data = json.loads(osdep.read_text(p)) if p else {}
     except (OSError, ValueError):
         data = {}
     items = []
@@ -277,10 +278,34 @@ def run_claude(system: str, text: str) -> str:
     # the subscription sign-in, never an API key; and not as a child of whatever session started the board
     env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID")}
     env["PATH"] = home + "/.local/bin:" + env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    if osdep.WINDOWS:
+        return _run_claude_windows(exe, system, text, env)
     r = subprocess.run([exe, "-p", "--model", "haiku", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence",
                         "--disable-slash-commands", "--system-prompt", system], input=text, capture_output=True, text=True, timeout=PICK_TIMEOUT,
                        env=env, cwd=tempfile.gettempdir())
     return r.stdout if r.returncode == 0 else ""
+
+
+def _run_claude_windows(exe, system, text, env) -> str:
+    """The same call. The instructions go in a file: `claude` may be a .cmd, and cmd.exe would run parts of board text as commands."""
+    env["PATH"] = str(Path.home() / ".local" / "bin") + os.pathsep + os.environ.get("PATH", "")
+    prog = osdep.find_program(exe, env["PATH"])
+    if not prog:
+        raise FileNotFoundError(exe)
+    with tempfile.TemporaryDirectory(prefix="ftask-ask-") as d:
+        f = Path(d) / "system.txt"
+        f.write_bytes(system.encode("utf-8", "replace"))
+        argv = [prog, "-p", "--model", "haiku", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence",
+                "--disable-slash-commands", "--system-prompt-file", str(f)]
+        osdep.check_batch_args(argv)
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8",
+                                errors="replace", env=env, cwd=tempfile.gettempdir(), **osdep.own_group())
+        try:
+            out, _ = proc.communicate(text, timeout=PICK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            osdep.end_group(proc)
+            raise
+        return out if proc.returncode == 0 else ""
 
 
 def read_pick(out: str, items):

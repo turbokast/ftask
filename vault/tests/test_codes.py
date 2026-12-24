@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import helpers  # noqa: F401
+import helpers
 from helpers import eventually
 from ftask import store as st
 from ftask_vault import boardpage, boardtasks, codereq
@@ -86,6 +86,7 @@ class AskTests(CodeCase):
         self.assertIsInstance(got["error"], codereq.Expired)
         self.assertEqual(os.listdir(self.tmp / "codes"), [])
 
+    @helpers.linux_only
     def test_one_request_per_login_and_a_dead_one_is_replaced(self):
         got, th = self.asker()
         (r,) = self.waiting()
@@ -102,6 +103,7 @@ class AskTests(CodeCase):
         th.join(5)
         self.assertEqual(got["code"], "777888")
 
+    @helpers.linux_only
     def test_another_users_process_gets_nothing_and_cannot_answer(self):
         got, th = self.asker()
         (r,) = self.waiting()
@@ -125,6 +127,7 @@ class AskTests(CodeCase):
             codereq.ask("x", 10)
         self.assertEqual(codereq.pending(), [])
 
+    @helpers.linux_only
     def test_a_silent_connection_does_not_stop_the_code(self):
         with mock.patch.object(codereq, "PEER_WAIT", 0.3):
             got, th = self.asker()
@@ -210,6 +213,7 @@ class BoardTaskTests(CodeCase):
         boardtasks.code_needed("shop", 180)
         self.assertEqual(s.get("vault/code/shop")["status"], "open")
 
+    @helpers.linux_only
     def test_a_board_that_cannot_be_written_stops_nothing(self):
         with mock.patch.dict(os.environ, {"FTASK_DB": "/proc/nowhere/tasks.db"}):
             self.assertFalse(boardtasks.exec_alarm("a/key", 21, 10))

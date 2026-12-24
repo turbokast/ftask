@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import time
+import unittest
 from pathlib import Path
 
 VAULT = Path(__file__).resolve().parent.parent
@@ -27,3 +28,7 @@ def eventually(fn, timeout=10.0, interval=0.05):
             return v
         time.sleep(interval)
     raise AssertionError("condition not met within %.1fs" % timeout)
+
+
+# file modes, FIFOs, Unix sockets and shell scripts; test_windows.py checks what takes their place on Windows
+linux_only = unittest.skipIf(os.name == "nt", "how Linux does it; test_windows.py has the Windows side")

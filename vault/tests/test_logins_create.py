@@ -8,7 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-import helpers  # noqa: F401  (puts the repo on sys.path)
+import helpers
 from ftask_vault import logins as lg
 from test_logins_encrypt import FakeChip
 
@@ -45,6 +45,7 @@ class CreateTest(unittest.TestCase):
             self.assertTrue(any(c.islower() for c in pw) and any(c.isupper() for c in pw) and any(c.isdigit() for c in pw))
             self.assertTrue(any(not c.isalnum() for c in pw))
 
+    @helpers.linux_only
     def test_create_stores_and_never_prints(self):
         rc, out, err = self.run_cli("create", "reports", "--url", "https://console.example.com/sign-in", "--username", "a@example.com")
         self.assertEqual(rc, 0, err)
@@ -62,6 +63,7 @@ class CreateTest(unittest.TestCase):
         self.assertNotIn("was-plain-0451", (self.dir / "old.json").read_text())
         self.assertEqual(lg._load_full("old")["password"], "was-plain-0451")
 
+    @helpers.linux_only
     def test_without_a_chip_nothing_is_saved(self):
         for argv, tty in ((("create", "new", "--url", "https://example.com/join", "--username", "a"), False), (("add", "new"), True)):
             with mock.patch.object(lg, "_seal_new_key", side_effect=lg.NoKey("no chip here")), \

@@ -2,7 +2,7 @@
 code an agent is waiting for. `ftask-vault board on` adds it to the board's plugins.json.
 
 No password, key or passphrase is ever typed here: those go into the human's own terminal (`ftask-vault add`, `secret set`) or, with the
-broker, onto its secure page. The page never asks the security chip for the key, so the board's process never holds it. The board
+broker, onto its secure page. The page never has the key opened, so the board's process never holds it. The board
 checks the sign-in, the origin and the form token before anything here runs (ftask/plugins.py)."""
 from __future__ import annotations
 
@@ -120,7 +120,7 @@ def switch(on: bool) -> str:
     from ftask import plugins
     f = plugins.config_path()
     try:
-        items = json.loads(f.read_text(encoding="utf-8"))
+        items = json.loads(f.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         items = []
     except (OSError, ValueError):

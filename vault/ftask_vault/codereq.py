@@ -13,6 +13,10 @@ process that asked, which types it into the page.
     can ask, list or answer. Processes of the human's own user are trusted here, as they are for the logins store itself
   * one waiting request per login name, and the page shows which process asked
 
+Windows has no such sockets in Python. There the asking process listens on a loopback port and writes the port and a fresh random key into
+a file in a folder only this user can open. Each end proves that it knows the key before the other says anything (HMAC over two random
+numbers), so another account on the computer can neither read a request, answer one, nor pass itself off as the agent and be given a code.
+
 Wire protocol (one JSON object per line, one exchange per connection; the asking process is the server):
   {"op": "info"}                         -> {"name", "id", "expires_in"}
   {"op": "code", "id": .., "code": ..}   -> {"ok": true} or {"error": ".."}
@@ -31,6 +35,7 @@ import struct
 import time
 from pathlib import Path
 
+from . import osdep
 from .logins import NAME_RE, validate_name
 
 MAX_WAIT = 180          # seconds: a request never outlives 3 minutes
@@ -39,6 +44,7 @@ CODE_MIN, CODE_MAX = 4, 10
 ENV_DIR = "FTASK_VAULT_CODES"  # tests only: another folder for the sockets
 LINE_MAX = 1024
 PEER_WAIT = 2.0         # seconds one connection may take
+LOOPBACK = osdep.WINDOWS  # a loopback port and a key file instead of a Unix socket (the tests turn it on elsewhere too)
 
 
 class CodeError(Exception):
@@ -60,6 +66,8 @@ def normalize_code(code) -> str:
 
 def folder(create: bool = False) -> Path:
     env = os.environ.get(ENV_DIR)
+    if osdep.WINDOWS:
+        return _folder_windows(Path(env) if env else osdep.windows_base() / "vault-codes", create)
     d = Path(env) if env else Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "ftask-vault-codes"
     if create:
         try:
@@ -75,6 +83,29 @@ def folder(create: bool = False) -> Path:
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
         raise CodeError(f"refusing to use {d}: it must be a folder of yours that nobody else can open")
     return d
+
+
+def _folder_windows(d: Path, create: bool) -> Path:
+    try:
+        if create and not os.path.lexists(d):
+            d.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                osdep.make_private_dir(d)
+            except FileExistsError:
+                pass
+        st = os.lstat(d)
+        wrong = "it is not a plain folder" if osdep.is_link(st) or not stat.S_ISDIR(st.st_mode) else osdep.others_with_access(d)
+    except FileNotFoundError:
+        raise CodeError("no code request is waiting") from None
+    except OSError as e:
+        raise CodeError(f"no private folder for a code request ({e.strerror})") from None
+    if wrong:
+        raise CodeError(f"refusing to use {d}: {wrong}")
+    return d
+
+
+def _suffix() -> str:
+    return ".port" if LOOPBACK else ".sock"
 
 
 def _peer(conn) -> tuple:
@@ -145,17 +176,48 @@ def _bind(path: Path) -> socket.socket:
     return srv
 
 
+def _bind_loopback(path: Path) -> tuple:
+    """(listening socket, key) with the port, the key and who asks in `path`. The file appears whole or not at all, and never replaces one."""
+    srv, key, tmp = socket.socket(socket.AF_INET, socket.SOCK_STREAM), secrets.token_bytes(32), None
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # without it another program could listen on the same port on Windows
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        pid = os.getpid()
+        rec = {"port": srv.getsockname()[1], "key": key.hex(), "pid": pid, "who": f"pid {pid}: ftask-vault code"}
+        tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}")
+        with os.fdopen(osdep.open_new(tmp), "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        osdep.link(tmp, path)
+    except OSError as e:
+        srv.close()
+        raise CodeError(f"cannot take a code request ({e.strerror or e})") from None
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+    return srv, key
+
+
+def _proof(key: bytes, side: str, a: str, b: str) -> str:
+    return hmac.new(key, json.dumps([side, a, b]).encode("utf-8"), "sha256").hexdigest()
+
+
+def _same(got, want: str) -> bool:
+    return isinstance(got, str) and hmac.compare_digest(got.encode("utf-8", "replace"), want.encode())
+
+
 def ask(name: str, timeout: int = MAX_WAIT, on_waiting=None) -> str:
     """Wait for the human's one-time code for login `name`. Raises Expired when none came and CodeError when it cannot ask."""
     validate_name(name)
     timeout = min(MAX_WAIT, max(10, int(timeout)))
-    path = folder(create=True) / f"{name}.sock"
+    path = folder(create=True) / (name + _suffix())
     if os.path.lexists(path):
         if _request(path, {"op": "info"}) is not None:
             raise CodeError(f"a code for {name} is already being asked for; wait for that one to finish")
         path.unlink(missing_ok=True)  # left behind by a process that was killed
     rid = secrets.token_urlsafe(12)
-    srv = _bind(path)
+    srv, key = _bind_loopback(path) if LOOPBACK else (_bind(path), b"")
     ino = os.lstat(path).st_ino
     end = time.monotonic() + timeout
     try:
@@ -165,12 +227,12 @@ def ask(name: str, timeout: int = MAX_WAIT, on_waiting=None) -> str:
             left = end - time.monotonic()
             if left <= 0:
                 raise Expired("no code arrived in time")
-            if not select.select([srv], [], [], left)[0]:
+            if not select.select([srv], [], [], min(left, 0.5))[0]:  # in short turns: on Windows Ctrl+C is not seen inside select
                 continue
             conn, _ = srv.accept()
             with conn:
                 try:
-                    code = _serve(conn, name, rid, end)
+                    code = _serve(conn, name, rid, end, key)
                 except (OSError, CodeError):
                     continue
             if code is not None:
@@ -184,11 +246,20 @@ def ask(name: str, timeout: int = MAX_WAIT, on_waiting=None) -> str:
             pass
 
 
-def _serve(conn, name: str, rid: str, end: float) -> str | None:
+def _serve(conn, name: str, rid: str, end: float, key: bytes = b"") -> str | None:
     """Answer one connection; the code when it carried a good one for this request."""
-    if _peer(conn)[1] != os.getuid():
-        return None
-    req = _line(conn, PEER_WAIT)
+    if LOOPBACK:
+        theirs, mine = _line(conn, PEER_WAIT).get("hello"), secrets.token_hex(16)
+        if not isinstance(theirs, str):
+            return None
+        _send(conn, {"nonce": mine, "proof": _proof(key, "asker", theirs, mine)})
+        req = _line(conn, PEER_WAIT)
+        if not _same(req.get("proof"), _proof(key, "board", theirs, mine)):
+            return None
+    else:
+        if _peer(conn)[1] != os.getuid():
+            return None
+        req = _line(conn, PEER_WAIT)
     if req.get("op") == "info":
         _send(conn, {"name": name, "id": rid, "expires_in": max(0, int(end - time.monotonic()))})
         return None
@@ -213,6 +284,8 @@ def _serve(conn, name: str, rid: str, end: float) -> str | None:
 
 def _request(path: Path, req: dict) -> dict | None:
     """One exchange with the process behind `path`; None when nobody (of this user) answers there."""
+    if LOOPBACK:
+        return _request_loopback(path, req)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(PEER_WAIT)
     try:
@@ -221,11 +294,34 @@ def _request(path: Path, req: dict) -> dict | None:
         if uid != os.getuid():
             return None
         _send(s, req)
-        return dict(_line(s, PEER_WAIT), pid=pid)
+        return dict(_line(s, PEER_WAIT), pid=pid, who=who(pid))
     except (OSError, CodeError):
         return None
     finally:
         s.close()
+
+
+def _request_loopback(path: Path, req: dict) -> dict | None:
+    try:
+        with os.fdopen(osdep.open_read(path), "rb") as f:
+            if osdep.WINDOWS and osdep.others_with_access(path, f.fileno()):
+                return None
+            rec = json.loads(f.read(4096).decode("utf-8"))
+        port, key, pid, by = int(rec["port"]), bytes.fromhex(rec["key"]), int(rec["pid"]), str(rec["who"])[:80]
+        if len(key) != 32 or not 0 < port < 65536:
+            return None
+        with socket.create_connection(("127.0.0.1", port), timeout=PEER_WAIT) as s:
+            mine = secrets.token_hex(16)
+            _send(s, {"hello": mine})
+            r = _line(s, PEER_WAIT)
+            theirs = r.get("nonce")
+            # the port may belong to another program by now: nothing more is said, and no code sent, before it has proved itself
+            if not isinstance(theirs, str) or not _same(r.get("proof"), _proof(key, "asker", mine, theirs)):
+                return None
+            _send(s, dict(req, proof=_proof(key, "board", mine, theirs)))
+            return dict(_line(s, PEER_WAIT), pid=pid, who=by)
+    except (OSError, CodeError, ValueError, KeyError, TypeError):
+        return None
 
 
 def pending() -> list:
@@ -237,11 +333,11 @@ def pending() -> list:
     out = []
     for f in sorted(os.listdir(d))[:MAX_PENDING * 4]:
         name = f[:-5]
-        if not f.endswith(".sock") or not NAME_RE.fullmatch(name) or len(out) >= MAX_PENDING:
+        if not f.endswith(_suffix()) or not NAME_RE.fullmatch(name) or len(out) >= MAX_PENDING:
             continue
         r = _request(d / f, {"op": "info"})
         if r and r.get("name") == name and isinstance(r.get("id"), str) and isinstance(r.get("expires_in"), int):
-            out.append({"name": name, "id": r["id"][:64], "expires_in": r["expires_in"], "who": who(r["pid"])})
+            out.append({"name": name, "id": r["id"][:64], "expires_in": r["expires_in"], "who": r["who"]})
     return out
 
 
@@ -250,7 +346,7 @@ def answer(name, rid, code) -> None:
     c = normalize_code(code)
     if not isinstance(name, str) or not NAME_RE.fullmatch(name) or not isinstance(rid, str):
         raise CodeError("unknown request")
-    r = _request(folder() / f"{name}.sock", {"op": "code", "id": rid, "code": c})
+    r = _request(folder() / (name + _suffix()), {"op": "code", "id": rid, "code": c})
     if r is None:
         raise CodeError("that code request has expired or was already answered")
     if r.get("ok") is not True:

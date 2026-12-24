@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import ROOT
+import helpers
 from ftask_vault import logins as lg
 
 PW = "Pw-Marker-9f3a!x"
@@ -136,6 +137,7 @@ class TotpVectors(unittest.TestCase):
 
 
 class StoreTests(StoreCase):
+    @helpers.linux_only
     def test_save_returns_metadata_only_and_file_is_private(self):
         m = self.save(totp_key=TOTP_KEY, note="view only")
         self.assertEqual(set(m), {"name", "url", "host", "username", "password_stored", "totp_stored", "note", "hosts", "saved", "encrypted"})
@@ -155,6 +157,7 @@ class StoreTests(StoreCase):
         self.assertNotIn(TOTP_KEY, blob)
         self.assertEqual([m["name"] for m in lg.list_meta()], ["other", "pcs"])
 
+    @helpers.linux_only
     def test_creating_the_store_makes_a_private_directory(self):
         d = Path(self._tmp.name) / "fresh" / "deeper" / "logins"
         os.environ[lg.ENV_DIR] = str(d)
@@ -208,7 +211,7 @@ class StoreTests(StoreCase):
             self.save(password="x" * 2000)
         with self.assertRaises(lg.Invalid):
             self.save(note="line\nbreak")
-        self.assertEqual(list(self.dir.iterdir()), [])  # nothing half-written
+        self.assertEqual([f for f in self.dir.iterdir() if f.name != '.lock'], [])  # nothing half-written
 
     def test_delete(self):
         self.save()
@@ -247,6 +250,7 @@ class StoreTests(StoreCase):
 
 
 class PermissionTests(StoreCase):
+    @helpers.linux_only
     def test_group_or_world_readable_directory_is_refused(self):
         self.save()
         self.dir.chmod(0o750)
@@ -256,6 +260,7 @@ class PermissionTests(StoreCase):
         self.dir.chmod(0o700)
         self.assertEqual(len(lg.list_meta()), 1)
 
+    @helpers.linux_only
     def test_group_or_world_readable_file_is_refused(self):
         self.save()
         p = self.dir / "pcs.json"
@@ -286,12 +291,14 @@ class PermissionTests(StoreCase):
         with self.assertRaises(lg.LoginError):
             lg._load_full("pcs")
 
+    @helpers.linux_only
     def test_not_owned_by_this_user_is_refused(self):
         self.save()
         with mock.patch("ftask_vault.logins.os.getuid", return_value=os.getuid() + 1):
             with self.assertRaises(lg.Unsafe):
                 lg.list_meta()
 
+    @helpers.linux_only
     def test_permission_message_names_no_secret(self):
         self.save()
         (self.dir / "pcs.json").chmod(0o644)
@@ -308,14 +315,15 @@ class AtomicWriteTests(StoreCase):
             with self.assertRaises(OSError):
                 lg.save("pcs", replace=True, password="new-password")
         self.assertEqual((self.dir / "pcs.json").read_bytes(), before)
-        self.assertEqual([p.name for p in self.dir.iterdir()], ["pcs.json"])
+        self.assertEqual([p.name for p in self.dir.iterdir() if p.name != ".lock"], ["pcs.json"])
 
     def test_failed_write_leaves_no_partial_file(self):
         with mock.patch("ftask_vault.logins.os.fsync", side_effect=OSError("io error")):
             with self.assertRaises(OSError):
                 self.save()
-        self.assertEqual(list(self.dir.iterdir()), [])
+        self.assertEqual([f for f in self.dir.iterdir() if f.name != '.lock'], [])
 
+    @helpers.linux_only
     def test_temp_file_is_private_synced_and_in_the_same_directory(self):
         seen = {}
         real_replace, real_fsync = os.replace, os.fsync
@@ -331,7 +339,7 @@ class AtomicWriteTests(StoreCase):
         self.assertEqual(os.path.dirname(seen["src"]), str(self.dir))
         self.assertEqual(seen["mode"], 0o600)
         self.assertGreaterEqual(len(synced), 1)  # the file, then the directory
-        self.assertEqual([p.name for p in self.dir.iterdir()], ["pcs.json"])
+        self.assertEqual([p.name for p in self.dir.iterdir() if p.name != ".lock"], ["pcs.json"])
 
 
 class CliTests(StoreCase):
@@ -340,6 +348,7 @@ class CliTests(StoreCase):
                            env=dict(os.environ, **{lg.ENV_DIR: str(self.dir)}), timeout=30)
         return p
 
+    @helpers.linux_only
     def test_list_show_rm_and_no_secret_in_output(self):
         self.assertIn("no stored logins", self.run_cli("list").stdout)
         self.save(totp_key=TOTP_KEY)
@@ -435,6 +444,7 @@ class ReviewFollowUpTests(StoreCase):
         self.assertEqual(m["host"], "example.gov.uk")
         self.assertEqual(lg._load_full("pcs")["password"], "New-Marker-77")
 
+    @helpers.linux_only
     def test_unsafe_store_still_blocks_a_replace(self):
         self.save()
         (self.dir / "pcs.json").chmod(0o644)
@@ -512,7 +522,7 @@ class SharedHostTests(StoreCase):
             self.assertIn("many unrelated sites", str(cm.exception))
         with self.assertRaises(lg.Invalid):
             self.save(hosts="org.uk")
-        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), [])
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir() if p.name != ".lock"), [])
         self.assertEqual(self.save(url="https://www.example.co.uk/")["host"], "example.co.uk")   # a real site under it is fine
 
     def test_shared_host_is_saved_with_a_warning_and_never_matches_a_subdomain(self):

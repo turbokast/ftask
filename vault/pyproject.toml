@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ftask-vault"
-version = "0.1.0a1"
-description = "Test release: site logins and secrets for ftask. Agents use them without reading them. Your own security chip, your own AWS account."
+version = "0.1.0a2"
+description = "Test release: site logins and secrets for ftask. Agents use them without reading them. Linux and Windows."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -13,13 +13,15 @@ authors = [{ name = "TurboKast Ltd" }]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Topic :: Security",
 ]
-dependencies = ["ftask>=0.3"]   # nothing else: standard library, plus the tpm2-tools programs
+# nothing else: the standard library, plus the tpm2-tools programs on Linux. ftask runs on Windows from 0.5
+dependencies = ["ftask>=0.3; sys_platform != 'win32'", "ftask>=0.5; sys_platform == 'win32'"]
 
 [project.scripts]
-ftask-vault = "ftask_vault.logins:main"
+ftask-vault = "ftask_vault.logins:cli"
 
 [tool.setuptools]
 packages = ["ftask_vault", "ftask_vault.systemd", "ftask_vault.broker_lib"]   # systemd holds only unit files

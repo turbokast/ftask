@@ -20,13 +20,11 @@ from __future__ import annotations
 
 import argparse
 import base64
-import getpass
 import hashlib
 import hmac
 import ipaddress
 import json
 import os
-import pwd
 import re
 import secrets
 import shlex
@@ -35,12 +33,16 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from ftask import paths
+
+from . import osdep
 
 ENV_DIR = "FTASK_VAULT_DIR"  # tests only: point the store somewhere else
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,60}$")
@@ -90,6 +92,11 @@ class Unsafe(LoginError):
     code = "unsafe-store"
 
 
+class Busy(LoginError):
+    status = 503
+    code = "store-busy"
+
+
 # --------------------------------------------------------------------------
 # validation
 # --------------------------------------------------------------------------
@@ -97,6 +104,8 @@ class Unsafe(LoginError):
 def validate_name(name) -> str:
     if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         raise Invalid("name must be 1-61 characters: lowercase letters, digits, dot, dash or underscore, starting with a letter or digit")
+    if osdep.reserved_name(name):
+        raise Invalid(f"Windows keeps the name {name!r} for a device; choose another one")
     return name
 
 
@@ -365,10 +374,22 @@ def store_dir() -> Path:
     env = os.environ.get(ENV_DIR)
     if env:
         return Path(env).expanduser()
+    if osdep.WINDOWS:
+        return osdep.windows_base() / "vault"
+    import pwd
     return paths.config_dir_at(Path(pwd.getpwuid(os.getuid()).pw_dir)) / "vault"
 
 
-def _check_mode(st: os.stat_result, what: str, path: Path, want: str):
+def _check_mode(st: os.stat_result, what: str, path: Path, want: str, fd: int | None = None):
+    """Refuses a file or folder that somebody else owns or can use. `fd`: the opened file, which is what Windows is then asked about."""
+    if osdep.WINDOWS:
+        try:
+            wrong = osdep.others_with_access(path, fd)
+        except OSError as e:
+            raise Unsafe(f"refusing to use {what} {path}: {e.strerror}") from None
+        if wrong:
+            raise Unsafe(f"refusing to use {what} {path}: {wrong}. Only you, SYSTEM and the administrators may be in its access list")
+        return
     if st.st_uid != os.getuid():
         raise Unsafe(f"refusing to use {what} {path}: it is not owned by this user")
     if st.st_mode & 0o077:
@@ -388,14 +409,52 @@ def _ensure_dir(create: bool) -> Path:
             missing.append(p)
             p = p.parent
         for q in reversed(missing):
-            os.mkdir(q, 0o700)
+            try:
+                osdep.make_private_dir(q)
+            except FileExistsError:
+                pass  # another process was a moment sooner; what is there is checked below
         st = os.lstat(d)
     except OSError as e:
         raise Unsafe(f"cannot use the logins folder {d}: {e.strerror}") from None
-    if not stat.S_ISDIR(st.st_mode):
+    if not stat.S_ISDIR(st.st_mode) or osdep.is_link(st):
         raise Unsafe(f"refusing to use {d}: it is not a plain folder (a link or a file)")
     _check_mode(st, "the logins folder", d, "700")
     return d
+
+
+LOCK_FILE, LOCK_WAIT = ".lock", 10.0
+_lock_here, _lock_depth = threading.RLock(), {}
+
+
+@contextmanager
+def _locked(d: Path):
+    """One process at a time makes the key, replaces it or writes a login. Taken again inside itself it does nothing."""
+    deadline, busy = time.monotonic() + LOCK_WAIT, "the logins store is busy (another process is writing to it); nothing was changed, try again in a moment"
+    if not _lock_here.acquire(timeout=LOCK_WAIT):
+        raise Busy(busy)
+    try:
+        key = str(d)
+        if _lock_depth.get(key):
+            yield
+            return
+        try:
+            fd = osdep.open_lock(d / LOCK_FILE)
+        except OSError as e:
+            raise Unsafe(f"cannot use the lock in the logins folder: {e.strerror}") from None
+        try:
+            while not osdep.try_lock(fd):
+                if time.monotonic() >= deadline:
+                    raise Busy(busy)
+                time.sleep(0.05)
+            _lock_depth[key] = 1
+            try:
+                yield
+            finally:
+                _lock_depth.pop(key, None)
+        finally:
+            os.close(fd)
+    finally:
+        _lock_here.release()
 
 
 def _path(name: str) -> Path:
@@ -408,7 +467,7 @@ def _read_record(name: str) -> dict:
     d = _ensure_dir(False)
     p = d / f"{name}.json"
     try:
-        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = osdep.open_read(p)
     except FileNotFoundError:
         raise NotFound(f"no stored login called {name!r}; `ftask-vault list` shows what exists. The human adds one with: ftask-vault add {name}") from None
     except OSError:
@@ -417,7 +476,7 @@ def _read_record(name: str) -> dict:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise Unsafe(f"refusing to use the stored login {name!r}: not a regular file")
-        _check_mode(st, "the stored login file", p, "600")
+        _check_mode(st, "the stored login file", p, "600", fd)
         with os.fdopen(fd, "rb", closefd=False) as f:
             raw = f.read(65536)
     finally:
@@ -447,7 +506,7 @@ def _load_full(name: str) -> dict:
     if rec.get("v") == 2:
         lost = _stale(d)
         if name in lost.get("logins", []) and _still_lost(d, name, rec):
-            raise LoginError(f"the stored login {name!r} was saved under the key that was lost when the security chip changed "
+            raise LoginError(f"the stored login {name!r} was saved under the key that was lost "
                              f"({lost.get('since', '?')}), so it cannot be opened; the human saves it again "
                              f"with: ftask-vault add {name}")
         secret = _open_secrets(_master_key(d), name, rec)
@@ -477,9 +536,21 @@ def _load_full(name: str) -> dict:
 # Cipher (Python standard library only, no third-party code): HMAC-SHA256 as a pseudo-random function in counter mode
 # for the keystream, then HMAC-SHA256 over header, nonce and ciphertext (encrypt-then-MAC), separate sub-keys for each.
 
-KEY_PUB, KEY_PRIV = ".sealed-key.pub", ".sealed-key.priv"
+KEY_PUB, KEY_PRIV = ".sealed-key.pub", ".sealed-key.priv"  # the chip's two halves
+KEY_WIN = ".sealed-key.dpapi"  # Windows: one file, sealed by Windows for this account (osdep.seal)
+KEY_FILES = (KEY_WIN,) if osdep.WINDOWS else (KEY_PUB, KEY_PRIV)
 _TPM_TCTI = "device:/dev/tpmrm0"  # unless TPM2TOOLS_TCTI names another chip (a software TPM in a test machine)
 _key_cache: dict = {}
+_key_stamps: dict = {}  # which key file each cached key came from
+
+
+def key_stamp(d: Path):
+    """Changes when the sealed key is replaced (`new-key` in another process)."""
+    try:
+        st = os.lstat(d / KEY_FILES[0])
+    except OSError:
+        return None
+    return st.st_ino, st.st_mtime_ns, st.st_size
 
 
 class NoKey(LoginError):
@@ -488,7 +559,7 @@ class NoKey(LoginError):
 
 def encrypted_store(d: Path | None = None) -> bool:
     d = d or store_dir()
-    return os.path.lexists(d / KEY_PUB) or os.path.lexists(d / KEY_PRIV)
+    return any(os.path.lexists(d / f) for f in KEY_FILES)
 
 
 def _tpm(args: list, stdin: bytes | None = None) -> bytes:
@@ -520,7 +591,68 @@ def _primary(tmp: str) -> str:
     return ctx
 
 
+def _write_blob(path: Path, blob: bytes) -> None:
+    with os.fdopen(osdep.open_new(path), "wb") as f:
+        f.write(blob)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _seal_new_key_windows(d: Path) -> bytes:
+    """Make a random 32-byte key, have Windows seal it for this account, and prove it opens again before anything depends on it."""
+    key, new = secrets.token_bytes(32), d / (KEY_WIN + ".new")
+    try:
+        os.unlink(new)  # left by a run that was cut off: no record was ever sealed with it
+    except FileNotFoundError:
+        pass
+    try:
+        _write_blob(new, osdep.seal(key))
+        if _unseal_windows(d, new.name) != key:
+            raise NoKey("the new key did not come back from Windows unchanged; nothing was changed")
+        os.rename(new, d / KEY_WIN)  # on Windows this fails when there is a key already: one is never replaced
+    except BaseException as e:
+        try:
+            os.unlink(new)
+        except OSError:
+            pass
+        if isinstance(e, OSError):
+            raise NoKey(f"Windows could not seal a key for your account: {e.strerror}; nothing was changed") from None
+        raise
+    _key_cache[str(d)] = key
+    return key
+
+
+def _unseal_windows(d: Path, name: str = KEY_WIN) -> bytes:
+    try:
+        fd = osdep.open_read(d / name)
+    except FileNotFoundError:
+        raise NoKey("the store's sealed key is missing; the stored logins cannot be opened and have to be saved again") from None
+    except OSError as e:
+        raise Unsafe(f"refusing to use the sealed key: {e.strerror}") from None
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Unsafe("refusing to use the sealed key: not a regular file")
+        _check_mode(st, "the sealed key file", d / name, "600", fd)
+        blob = f.read(65536)
+    try:
+        key = osdep.unseal(blob)
+    except OSError as e:
+        raise NoKey(f"Windows would not open the store's key: {e.strerror}. Only your account on this computer can open it, signed in "
+                    "with your password or PIN; it can stay closed in a remote session. If somebody else reset your Windows password, or these "
+                    "files came from another computer, and signing in again does not help, run: ftask-vault new-key") from None
+    if len(key) != 32:
+        raise NoKey("the sealed key has the wrong size")
+    return key
+
+
 def _seal_new_key(d: Path) -> bytes:
+    if osdep.WINDOWS:
+        return _seal_new_key_windows(d)
+    return _seal_new_key_tpm(d)
+
+
+def _seal_new_key_tpm(d: Path) -> bytes:
     """Make a random 32-byte key, seal it in the TPM (owner hierarchy, no PCR policy so firmware updates do not lock it),
     write the two sealed blobs beside the logins and prove it can be opened again before anything depends on it."""
     key = secrets.token_bytes(32)
@@ -529,12 +661,11 @@ def _seal_new_key(d: Path) -> bytes:
         pub, priv = os.path.join(tmp, "k.pub"), os.path.join(tmp, "k.priv")
         _tpm(["tpm2_create", "-Q", "-C", _primary(tmp), "-i", "-", "-u", pub, "-r", priv], stdin=key)
         blobs = (Path(pub).read_bytes(), Path(priv).read_bytes())
+    for fname in (KEY_PUB + ".new", KEY_PRIV + ".new"):  # left by a run that was cut off: no record was ever sealed with it
+        if os.path.lexists(d / fname):
+            os.unlink(d / fname)
     for fname, blob in zip((KEY_PUB + ".new", KEY_PRIV + ".new"), blobs):
-        fd = os.open(d / fname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(blob)
-            f.flush()
-            os.fsync(f.fileno())
+        _write_blob(d / fname, blob)
     try:
         if _unseal(d, KEY_PUB + ".new", KEY_PRIV + ".new") != key:
             raise NoKey("the new key did not come back out of the security chip unchanged; nothing was changed")
@@ -552,6 +683,8 @@ def _seal_new_key(d: Path) -> bytes:
 
 
 def _unseal(d: Path, pub_name: str = KEY_PUB, priv_name: str = KEY_PRIV) -> bytes:
+    if osdep.WINDOWS:
+        return _unseal_windows(d)
     for fname in (pub_name, priv_name):
         try:
             st = os.lstat(d / fname)
@@ -571,9 +704,10 @@ def _unseal(d: Path, pub_name: str = KEY_PUB, priv_name: str = KEY_PRIV) -> byte
 
 
 def _master_key(d: Path) -> bytes:
-    k = _key_cache.get(str(d))
-    if k is None:
+    k, stamp = _key_cache.get(str(d)), key_stamp(d)
+    if k is None or _key_stamps.setdefault(str(d), stamp) != stamp:
         k = _key_cache[str(d)] = _unseal(d)
+        _key_stamps[str(d)] = stamp
     return k
 
 
@@ -638,8 +772,18 @@ def _open_secrets(master: bytes, name: str, rec: dict) -> dict:
 def encrypt_store() -> dict:
     """Turn encryption on (make and seal the key if there is none) and convert every plain record. Safe to run again."""
     d = _ensure_dir(True)
+    with _locked(d):  # two first logins at once: the second one finds the key the first one made
+        return _encrypt_store(d)
+
+
+def _make_key(d: Path) -> bytes:
+    _key_stamps.pop(str(d), None)
+    return _seal_new_key(d)
+
+
+def _encrypt_store(d: Path) -> dict:
     made = not encrypted_store(d)
-    master = _seal_new_key(d) if made else _master_key(d)
+    master = _make_key(d) if made else _master_key(d)
     done, already, problems = [], [], []
     for p in sorted(d.glob("*.json")):
         name = p.stem
@@ -665,7 +809,8 @@ def encrypt_store() -> dict:
 
 
 # --------------------------------------------------------------------------
-# a new key after the chip changed (a new processor replaces a firmware TPM, which lives in the processor)
+# a new key after the chip changed (a new processor replaces a firmware TPM, which lives in the processor), or, on Windows,
+# after somebody else reset the account's password or the store was copied to another computer
 # --------------------------------------------------------------------------
 # There is no recovery copy of the key, by design, so when the chip that sealed
 # it is gone the stored passwords are gone. `new-key` makes the store usable again: the old sealed key and the stored
@@ -681,7 +826,7 @@ def _stale(d: Path | None = None) -> dict:
     """What `new-key` left to be saved again: {"since", "logins": [names], "secrets": [{name, note, origin, kind}]}, or {}."""
     d = d or store_dir()
     try:
-        fd = os.open(d / STALE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = osdep.open_read(d / STALE_FILE)
     except OSError:
         return {}
     try:
@@ -697,12 +842,12 @@ def _stale(d: Path | None = None) -> dict:
 def _write_stale(d: Path, data: dict) -> None:
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-", suffix=".part")
     try:
-        os.fchmod(fd, 0o600)
+        osdep.private_file(fd)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, d / STALE_FILE)
+        osdep.replace(tmp, d / STALE_FILE)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -743,7 +888,18 @@ def _still_lost(d: Path, name: str, rec: dict) -> bool:
 
 
 def _chip_answers() -> None:
-    """Raises NoKey (with the reason) unless the security chip can be used at all: tools installed, permission, chip present."""
+    """Raises NoKey (with the reason) unless the security chip can be used at all: tools installed, permission, chip present.
+    On Windows: unless Windows can seal and open for this account in this session."""
+    if osdep.WINDOWS:
+        probe = secrets.token_bytes(32)
+        try:
+            if osdep.unseal(osdep.seal(probe)) == probe:
+                return
+            reason = "it gave back something else"
+        except OSError as e:
+            reason = e.strerror
+        raise NoKey(f"Windows cannot seal a key for your account in this session ({reason}); nothing was changed. Sign in to this computer "
+                    "with your password or PIN and try again")
     with tempfile.TemporaryDirectory(prefix="ftask-vault-") as tmp:
         os.chmod(tmp, 0o700)
         _primary(tmp)
@@ -754,41 +910,13 @@ def new_key() -> dict:
     Moves the old sealed key and every stored secret (API keys) into a `.lost-key-DATE` folder, keeps the logins listed and
     marks them as needing to be saved again. Nothing is deleted."""
     d = _ensure_dir(False)
-    if not encrypted_store(d):
-        raise LoginError("the store has no sealed key, so there is nothing to replace; run: ftask-vault encrypt-store")
-    _chip_answers()
-    _key_cache.pop(str(d), None)
-    try:
-        _unseal(d)
-    except NoKey:
-        pass
-    else:
-        raise LoginError("the present key still opens, so nothing was changed")
-    day = time.strftime("%Y-%m-%d")
-    lost = d / (LOST_PREFIX + day)
-    n = 1
-    while os.path.lexists(lost):
-        n += 1
-        lost = d / f"{LOST_PREFIX}{day}-{n}"
-    os.mkdir(lost, 0o700)
-    moved = []
-    try:
-        for fname in (KEY_PUB, KEY_PRIV):
-            if os.path.lexists(d / fname):
-                os.rename(d / fname, lost / fname)
-                moved.append(fname)
-        _seal_new_key(d)
-    except BaseException:
-        for fname in moved:  # put the old blobs back: the store is exactly as it was
-            try:
-                os.rename(lost / fname, d / fname)
-            except OSError:
-                pass
-        try:
-            os.rmdir(lost)
-        except OSError:
-            pass
-        raise
+    if not d.exists():
+        raise LoginError("nothing is stored yet, so there is nothing to replace")
+    with _locked(d):
+        return _new_key(d)
+
+
+def _lost_names(d: Path) -> list:
     names = []
     for p in sorted(d.glob("*.json")):
         if not NAME_RE.fullmatch(p.stem):
@@ -798,15 +926,14 @@ def new_key() -> dict:
                 names.append(p.stem)
         except LoginError:
             names.append(p.stem)
+    return names
+
+
+def _lost_secrets(d: Path) -> list:
     from . import vault  # here, not at the top: vault imports this module
-    gone = []
-    vdir = d / vault.FOLDER
-    if vdir.is_dir() and not vdir.is_symlink():
-        os.mkdir(lost / vault.FOLDER, 0o700)
+    vdir, gone = d / vault.FOLDER, []
+    if vdir.is_dir() and not osdep.is_link(os.lstat(vdir)):
         for fname in sorted(os.listdir(vdir)):
-            if fname.endswith(vault.PREV_SUFFIX) and vault.FILE_RE.fullmatch(fname[:-len(vault.PREV_SUFFIX)] + ".json"):
-                os.rename(vdir / fname, lost / vault.FOLDER / fname)
-                continue
             if not vault.FILE_RE.fullmatch(fname):
                 continue
             sname = fname[:-5].replace("@", "/")
@@ -815,11 +942,96 @@ def new_key() -> dict:
                 gone.append({"name": sname, "note": m["note"], "origin": m["origin"], "kind": m["kind"]})
             except LoginError:
                 gone.append({"name": sname, "note": "", "origin": "", "kind": ""})
-            os.rename(vdir / fname, lost / vault.FOLDER / fname)
-    old = _stale(d)
-    data = {"since": day, "lost_folder": lost.name,
-            "logins": sorted(set(names) | set(old.get("logins", []))),
-            "secrets": gone + [x for x in old.get("secrets", []) if isinstance(x, dict) and x.get("name") not in {g["name"] for g in gone}]}
+    return gone
+
+
+def _new_key(d: Path) -> dict:
+    """With the lock held. The list of what is lost is written first, marked unfinished, so a run that is cut off anywhere is completed
+    by the next one."""
+    from . import vault
+    vault._ensure_dir(True)
+    with vault._locked(d / vault.FOLDER):  # held to the end: a secret is saved before the change of key or after it, never across it
+        return _new_key_locked(d, vault)
+
+
+def _aside(lost: Path, fname: str) -> Path:
+    """A free name in the lost-key folder: what is kept there is never overwritten, also not by half of a new key from a cut-off run."""
+    to, n = lost / fname, 1
+    while os.path.lexists(to):
+        n += 1
+        to = lost / f"{fname}.{n}"
+    return to
+
+
+def _new_key_locked(d: Path, vault) -> dict:
+    before = _stale(d)
+    resume = bool(before.get("unfinished"))
+    if not encrypted_store(d) and not resume:
+        raise LoginError("the store has no sealed key, so there is nothing to replace; run: ftask-vault encrypt-store")
+    _chip_answers()
+    _key_cache.pop(str(d), None)
+    _key_stamps.pop(str(d), None)
+    opens = False
+    if encrypted_store(d):
+        try:
+            _unseal(d)
+            opens = True
+        except NoKey:
+            pass
+    if opens and not resume:
+        raise LoginError("the present key still opens, so nothing was changed")
+    if resume:
+        data, lost = before, d / str(before["lost_folder"])
+        if not os.path.lexists(lost):
+            osdep.make_private_dir(lost)
+    else:
+        day = time.strftime("%Y-%m-%d")
+        lost, n = d / (LOST_PREFIX + day), 1
+        while os.path.lexists(lost):
+            n += 1
+            lost = d / f"{LOST_PREFIX}{day}-{n}"
+        gone = _lost_secrets(d)
+        data = {"since": day, "lost_folder": lost.name, "unfinished": True,
+                "logins": sorted(set(_lost_names(d)) | set(before.get("logins", []))),
+                "secrets": gone + [x for x in before.get("secrets", []) if isinstance(x, dict) and x.get("name") not in {g["name"] for g in gone}]}
+        _write_stale(d, data)
+        osdep.make_private_dir(lost)
+    if not opens:
+        moved = []
+        try:
+            for fname in KEY_FILES:
+                if os.path.lexists(d / fname):
+                    to = _aside(lost, fname)
+                    os.rename(d / fname, to)
+                    moved.append((fname, to))
+            _make_key(d)
+        except BaseException:
+            for fname, to in moved:  # put the old blobs back: the store is exactly as it was
+                try:
+                    os.rename(to, d / fname)
+                except OSError:
+                    pass
+            if not resume:
+                try:
+                    os.rmdir(lost)
+                    _write_stale(d, before) if before else os.unlink(d / STALE_FILE)
+                except OSError:
+                    pass
+            raise
+    vdir, mac = d / vault.FOLDER, vault._keys(_master_key(d))[1]
+    if not os.path.lexists(lost / vault.FOLDER):
+        osdep.make_private_dir(lost / vault.FOLDER)
+    for fname in sorted(os.listdir(vdir)):
+        prev = fname.endswith(vault.PREV_SUFFIX)
+        base = fname[:-len(vault.PREV_SUFFIX)] + ".json" if prev else fname
+        if not vault.FILE_RE.fullmatch(base):
+            continue
+        sname = base[:-5].replace("@", "/")
+        try:  # saved under the new key since a run that was cut off: it stays
+            vault._opened(sname, vault._read_record(sname, prev=prev), mac)
+        except LoginError:
+            os.rename(vdir / fname, _aside(lost / vault.FOLDER, fname))
+    data = {k: v for k, v in data.items() if k != "unfinished"}
     _write_stale(d, data)
     return data
 
@@ -899,27 +1111,20 @@ def _atomic_write(d: Path, name: str, rec: dict) -> None:
     _sweep_parts(d)
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-", suffix=".part")
     try:
-        os.fchmod(fd, 0o600)
+        osdep.private_file(fd)
         on_disk = _seal_record(_master_key(d), name, rec) if encrypted_store(d) else rec
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(on_disk, f)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, d / f"{name}.json")
+        osdep.replace(tmp, d / f"{name}.json")
     except BaseException:
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
-    try:  # make the rename itself durable
-        dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
+    osdep.fsync_dir(d)  # make the rename itself durable
 
 
 def save(name, *, url=None, username=None, password=None, totp_key=None, note=None, hosts=None,
@@ -928,6 +1133,11 @@ def save(name, *, url=None, username=None, password=None, totp_key=None, note=No
     stored (`clear_totp` removes the key); note and hosts are replaced when given (None keeps them)."""
     validate_name(name)
     d = _ensure_dir(True)
+    with _locked(d):
+        return _save(d, name, url, username, password, totp_key, note, hosts, replace, clear_totp)
+
+
+def _save(d: Path, name, url, username, password, totp_key, note, hosts, replace, clear_totp) -> dict:
     old = {}
     if os.path.lexists(d / f"{name}.json"):
         if not replace:
@@ -1007,8 +1217,11 @@ def describe(m: dict) -> str:
 # the browser side
 # --------------------------------------------------------------------------
 
+_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # a proxy set for the system or in the environment is not asked
+
+
 def _tabs(port: int) -> list:
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5) as r:
+    with _LOCAL.open(f"http://127.0.0.1:{port}/json/list", timeout=5) as r:
         return json.load(r)
 
 
@@ -1017,7 +1230,8 @@ def matching_tabs(port: int, rec: dict) -> list:
     try:
         pages = _tabs(port)
     except (OSError, ValueError) as e:
-        raise LoginError(f"cannot reach the browser on port {port}: {e}") from None
+        raise LoginError(f"cannot reach the browser on port {port} ({getattr(e, 'reason', e)}). Start Chrome{' or Edge' if osdep.WINDOWS else ''} with "
+                         f"--remote-debugging-port={port} and its own --user-data-dir; the README has the full command") from None
     hits = [t for t in pages if t.get("type") == "page" and page_ok(t.get("url", ""), rec["url"], rec.get("hosts", []))]
 
     def rank(t):  # the tab on exactly the stored origin first, then the one whose address starts like the stored URL
@@ -1428,24 +1642,33 @@ def code(name, fill_it=False, port=9222, selector=None, tab_id=None, ask=False, 
 # --------------------------------------------------------------------------
 
 def _sealed_first() -> None:
-    """A password is never written in the clear: the first login makes the chip's key (and seals anything already stored).
-    Without a usable chip nothing is saved, and the message says what is missing."""
+    """A password is never written in the clear: the first login makes the sealed key (and seals anything already stored).
+    When it cannot be made nothing is saved, and the message says what is missing."""
     if not encrypted_store():
         r = encrypt_store()
         if r["problems"]:
             raise LoginError("nothing was saved, because the stored logins could not all be encrypted: " + "; ".join(r["problems"]))
-        print("made a new key sealed in this machine's security chip; everything stored is encrypted with it", file=sys.stderr)
+        print(f"made a new key {osdep.SEALED}; everything stored is encrypted with it", file=sys.stderr)
+
+
+def _hidden(prompt: str) -> str:
+    try:
+        return osdep.ask_hidden(prompt)
+    except ValueError as e:
+        raise LoginError(str(e)) from None
 
 
 def cmd_add(a):
-    if not sys.stdin.isatty():
-        raise LoginError("run this in your own terminal: it asks for the password without showing it")
+    if not osdep.at_terminal():
+        raise LoginError(f"run this in {osdep.OWN_TERMINAL}: it asks for the password without showing it")
+    if osdep.reserved_name(a.name):
+        validate_name(a.name)
     _sealed_first()
     old = meta(a.name) if exists(a.name) else {}
     url = input(f"Login page URL [{old.get('url', '')}]: ").strip()
     user = input(f"Username or email [{old.get('username', '')}]: ").strip()
-    pw = getpass.getpass("Password (hidden; Enter keeps the stored one): ")
-    tot = getpass.getpass("2FA authenticator key, the letters under the QR code (hidden; Enter for none/keep): ").strip()
+    pw = _hidden("Password (hidden; Enter keeps the stored one): ")
+    tot = _hidden("2FA authenticator key, the letters under the QR code (hidden; Enter for none/keep): ").strip()
     note = input(f"Note for agents, e.g. what they may do here [{old.get('note', '')}]: ").strip()
     hosts = input("Other host names it signs in on, comma separated (optional) "
                   f"[{', '.join(old.get('hosts', []))}]: ").strip()
@@ -1492,7 +1715,7 @@ def cmd_create(a):
 
 def cmd_encrypt_store(a):
     r = encrypt_store()
-    print(("made a new key sealed in this machine's security chip; " if r["key_created"] else "the store already has a sealed key; ")
+    print((f"made a new key {osdep.SEALED}; " if r["key_created"] else "the store already has a sealed key; ")
           + f"encrypted now: {', '.join(r['encrypted']) or 'none'}; already encrypted: {', '.join(r['already']) or 'none'}")
     for line in r["problems"]:
         print("PROBLEM " + line, file=sys.stderr)
@@ -1502,13 +1725,15 @@ def cmd_encrypt_store(a):
 
 def cmd_new_key(a):
     r = new_key()
-    print(f"made a new key sealed in this machine's security chip; the old one is kept in {r['lost_folder']} (it opens nothing here)")
+    print(f"made a new key {osdep.SEALED}; the old one is kept in {r['lost_folder']} (it opens nothing here)")
     print(f"logins that need saving again ({len(r['logins'])}): {', '.join(r['logins']) or 'none'}")
     print(f"secrets moved aside, to be saved or made again ({len(r['secrets'])}): {', '.join(x['name'] for x in r['secrets']) or 'none'}")
 
 
 def cmd_list(a):
-    print("store: " + ("encrypted, key sealed in this machine's security chip" if encrypted_store() else "NOT encrypted (plain files)"))
+    print("store: " + (f"encrypted, key {osdep.SEALED}" if encrypted_store() else "NOT encrypted (plain files)"))
+    if _stale().get("unfinished"):
+        print("the last new-key was cut off before it was done; run it again: ftask-vault new-key")
     rows = list_meta()
     if not rows:
         print("no stored logins yet")
@@ -1527,13 +1752,14 @@ def cmd_list(a):
 
 def cmd_show(a):
     m = get_meta(a.name)
-    m["file_mode"] = oct(stat.S_IMODE(os.stat(_path(a.name)).st_mode))
+    if not osdep.WINDOWS:  # there the file was only read because its access list names nobody else
+        m["file_mode"] = oct(stat.S_IMODE(os.stat(_path(a.name)).st_mode))
     print(json.dumps(m, indent=1))
 
 
 def cmd_rm(a):
-    if not sys.stdin.isatty():
-        raise LoginError("run this in your own terminal: a login can only be removed by the human who saved it")
+    if not osdep.at_terminal():
+        raise LoginError(f"run this in {osdep.OWN_TERMINAL}: a login can only be removed by the human who saved it")
     print(f"removed {a.name}" if delete(a.name) else "nothing to remove")
 
 
@@ -1543,6 +1769,9 @@ def cmd_board(a):
 
 
 def cmd_broker_setup(a):
+    if osdep.WINDOWS:
+        raise LoginError("the broker is for Linux only. On Windows a program running as you can get a stored value: read "
+                         "https://github.com/turbokast/ftask/blob/main/vault/SECURITY.md")
     script = shlex.quote(str(Path(__file__).resolve().parent / "broker-setup.sh"))
     print(f"Read {script} first, then run:\n  sudo bash {script} --dry-run\n  sudo bash {script} --expect FINGERPRINT\n"
           "The fingerprint of each release is on its release page; --dry-run prints the one of the files you have.")
@@ -1570,12 +1799,12 @@ def cmd_code(a):
 HELP = """\
 ftask-vault: site logins the human stores once so agents can sign in to the agent browser without them, and any other secret.
 
-Store: the vault folder in ftask's config folder (folder 0700, files 0600). The human adds logins with `ftask-vault add NAME`
+Store: the vault folder in ftask's folder, which only your account can open. The human adds logins with `ftask-vault add NAME`
 in their own terminal. The password is typed into the page over the browser's debugging port, so it never appears in an
 agent's transcript. `fill` refuses unless the tab is on the stored site.
 
-  ftask-vault add NAME              human only, in their own terminal. The first one makes a key sealed in this machine's security
-                                    chip (TPM); without a usable chip nothing is saved
+  ftask-vault add NAME              human only, in their own terminal. The first one makes a key sealed by this computer (on
+                                    Linux in its security chip, on Windows for your account); without it nothing is saved
   ftask-vault encrypt-store         make that key now, and encrypt anything stored before it
   ftask-vault create NAME --url URL --username U [--note ..] [--hosts a,b]
                                     for an account an agent is creating for the human: makes a random password,
@@ -1597,7 +1826,7 @@ agent's transcript. `fill` refuses unless the tab is on the stored site.
                                     exactly the stored host or one of the login's other host names, every page around it on
                                     the site; boxes in several such frames are refused. A frame on any other host gets nothing.
   ftask-vault rm NAME               human only, in their own terminal
-  ftask-vault new-key               after the chip changed (new processor or board) and the old key no longer opens: a new
+  ftask-vault new-key               when the old key no longer opens (new processor, Windows password reset by somebody else): a new
                                     sealed key; logins stay listed as NEEDS SAVING AGAIN, secrets are moved aside
   ftask-vault secret ..             any other secret (API key, token, generated key): `ftask-vault secret --help`
   ftask-vault exec NAME -- COMMAND  run COMMAND with a stored secret in its environment, value hidden in the output
@@ -1611,9 +1840,10 @@ call. Use `fill`. Not for banks, the main email or Google account, or anything t
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not sys.platform.startswith("linux"):
-        print("ftask-vault: this test release works on Linux only (it needs a TPM); macOS is next", file=sys.stderr)
+    if not (sys.platform.startswith("linux") or osdep.WINDOWS):
+        print("ftask-vault: this test release works on Linux and Windows only; macOS is next", file=sys.stderr)
         return 1
+    osdep.utf8_output()
     if argv and argv[0] in ("secret", "exec"):  # any other secret (API keys, tokens): ftask_vault/vault.py
         from . import vault
         return vault.main(argv)
@@ -1662,3 +1892,19 @@ def main(argv=None) -> int:
         print(f"ftask-vault: {e}", file=sys.stderr)
         return 1
     return 0
+
+
+def cli():
+    """The `ftask-vault` program: main, then the end of the process."""
+    code = main()
+    if osdep.WINDOWS:
+        # With Python 3.10 there, 1 to 9 in 100 runs of `exec` (it varied by test machine) ended in 0xC0000005 during Python's own shutdown,
+        # after the command had worked and everything was written, so the caller was told it had failed. Seen once too with plain threads
+        # and none of our Windows calls; never with 3.9 or 3.11 to 3.13. Nothing here needs that shutdown: leave once everything is written.
+        for f in (sys.stdout, sys.stderr):
+            try:
+                f.flush()
+            except (OSError, ValueError, AttributeError):
+                pass
+        os._exit(code)
+    sys.exit(code)

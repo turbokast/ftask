@@ -424,12 +424,12 @@ def name_looks_like_credential(name) -> bool:
 _PASS_KEYS = {"id", "task_id", "seq", "at", "created_at", "updated_at", "done_at", "note_at", "status", "kind",
               "version", "minutes", "priority", "size", "step", "step_index", "steps_done", "direction", "mime",
               "multi", "upload", "changed", "notified", "index", "done", "ok", "code", "n", "max_upload",
-              "free_bytes", "reserve_bytes"}
+              "free_bytes", "reserve_bytes", "ask", "moved_to", "nonce"}
 # the values of `kind` that this program itself writes; any other (a kind of work the human named for their defaults) is words
 KNOWN_KINDS = {"decide", "approve", "sign-in", "pay", "call", "console", "read", "post", "do", "notice",       # of a task (store.KINDS)
                "created", "updated", "note", "step", "answer", "upload", "attached", "detached", "open", "done", "cancelled", "reopened",
                "waiting", "message", "reply", "delivered", "routed", "seen", "handled", "wanted", "taken", "used", "copied",
-               "claimed", "released", "asked-of", "deferred", "promoted"}
+               "claimed", "released", "asked-of", "deferred", "promoted", "moved", "carried", "starting", "start-failed"}
 
 
 def _passes(k, v) -> bool:
@@ -578,7 +578,7 @@ def mask_payload(o, *, names: bool = False):
             out["counts"] = counts
             return out
         if "task_id" in o and "kind" in o and "detail" in o:
-            if o["kind"] == "taken":         # on air: that an agent is on it, never which or on what
+            if o["kind"] in ("taken", "starting", "start-failed"):         # on air: that an agent is on it, never which, on what, or what went wrong
                 o = dict(o, detail={})
             names = True  # history rows carry no task context, so they get the stricter name handling
         return {k: (MASK if k in ("key", "task_key") and isinstance(v, str) and v

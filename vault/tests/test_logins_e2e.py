@@ -18,7 +18,8 @@ from pathlib import Path
 import helpers  # noqa: F401
 from ftask_vault import logins as lg
 
-CHROME = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
+CHROME = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium") or next(
+    (p for p in (os.path.join(os.environ.get("ProgramFiles", ""), "Google", "Chrome", "Application", "chrome.exe"),) if os.path.isfile(p)), None)
 PW = "E2E-Marker-pw-4417"
 TOTP_KEY = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 
@@ -81,6 +82,10 @@ class ChromeCase(unittest.TestCase):
         self.addCleanup(lambda: [t.close() for t in self.tabs])
 
     def stop_chrome(self):
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.proc.wait(10)
+            return
         try:
             os.killpg(self.proc.pid, signal.SIGTERM)  # only the group this test started
         except ProcessLookupError:

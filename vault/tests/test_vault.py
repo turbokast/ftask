@@ -11,7 +11,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-import helpers  # noqa: F401
+import helpers
 from ftask_vault import logins as lg
 from ftask_vault import vault
 
@@ -38,7 +38,7 @@ class VaultCase(unittest.TestCase):
         self.add_key()
 
     def add_key(self):
-        for n in (lg.KEY_PUB, lg.KEY_PRIV):
+        for n in lg.KEY_FILES:
             (self.dir / n).write_bytes(b"blob")
             os.chmod(self.dir / n, 0o600)
         lg._key_cache[str(self.dir)] = os.urandom(32)
@@ -60,6 +60,7 @@ class VaultCase(unittest.TestCase):
 
 
 class StoreTest(VaultCase):
+    @helpers.linux_only
     def test_saved_value_is_sealed_and_reads_back(self):
         m = vault.save("acme/api-key", VALUE, note="QuickBooks token key")
         self.assertEqual((m["name"], m["origin"], m["env"]), ("acme/api-key", "human", "ACME_API_KEY"))
@@ -73,7 +74,7 @@ class StoreTest(VaultCase):
         self.assertEqual(stat.S_IMODE(os.stat(self.dir / "values").st_mode), 0o700)
 
     def test_no_sealed_key_means_nothing_is_written(self):
-        for n in (lg.KEY_PUB, lg.KEY_PRIV):
+        for n in lg.KEY_FILES:
             os.unlink(self.dir / n)
         lg._key_cache.clear()
         with self.assertRaises(lg.NoKey):
@@ -125,6 +126,7 @@ class StoreTest(VaultCase):
         with self.assertRaises(vault.VaultError):
             vault._load_value("k2")
 
+    @helpers.linux_only
     def test_loose_permissions_and_links_are_refused(self):
         vault.save("k", VALUE)
         p = self.dir / "values" / "k.json"
@@ -216,6 +218,7 @@ class StoreTest(VaultCase):
             vault.save(VALUE.lower().replace("/", "").replace("+", "").replace("=", "").replace("&", ""), VALUE.lower().replace("/", "").replace("+", "").replace("=", "").replace("&", ""))
         self.assertFalse(vault.exists("k"))
 
+    @helpers.linux_only
     def test_a_fifo_in_the_folder_does_not_hang_listing_or_replacing(self):
         import threading
         vault.save("ok", VALUE)
@@ -267,6 +270,13 @@ class StoreTest(VaultCase):
 
 
 class ScrubTest(unittest.TestCase):
+    def test_a_value_with_windows_line_ends_stays_hidden_after_a_text_read(self):
+        value = "FIRST-DUMMY\r\nSECOND-DUMMY\nTHIRD-DUMMY"
+        read = value.replace("\r\n", "\n")
+        for text in (value, read, read.replace("\n", "\r\n")):
+            s = vault.Scrubber({"k": value})
+            self.assertEqual(s.feed(text.encode()) + s.end(), b"[secret k]")
+
     def test_every_form_is_replaced(self):
         import base64
         import urllib.parse
@@ -357,6 +367,7 @@ class ExecTest(VaultCase):
         code = vault.run(vault.parse_bindings(bindings), argv, stdout=out, stderr=err)
         return code, out.getvalue(), err.getvalue()
 
+    @helpers.linux_only
     def test_the_command_gets_the_value_and_the_output_hides_it(self):
         vault.save("acme/api-key", VALUE)
         code, out, err = self.run_cmd(["acme/api-key"], [sys.executable, "-c", (
@@ -371,6 +382,7 @@ class ExecTest(VaultCase):
         self.assertEqual(err, b"err [secret acme/api-key]\n")
         self.assertNotIn(b"MARKER", out + err)
 
+    @helpers.linux_only
     def test_own_variable_name_and_two_secrets(self):
         vault.save("a", VALUE)
         vault.create("b")
@@ -383,6 +395,7 @@ class ExecTest(VaultCase):
         self.run_cmd(["a"], [sys.executable, "-c", "pass"])
         self.assertNotIn(VALUE, os.environ.values())
 
+    @helpers.linux_only
     def test_a_command_killed_by_a_signal_gives_the_shell_exit_code(self):
         vault.save("a", VALUE)
         code, _, _ = self.run_cmd(["a"], [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"])
@@ -487,6 +500,7 @@ class ExecSubprocessTest(VaultCase):
         script.chmod(0o755)
         return bin_dir
 
+    @helpers.linux_only
     def test_an_agent_runs_flyctl_with_the_token_and_never_sees_it(self):
         token = "fo1_ZQ-MARKER-fly-token-7741"
         vault.save("acme/fly-root-token", token, note="flyctl")
@@ -501,6 +515,7 @@ class ExecSubprocessTest(VaultCase):
         bad = self.ftask_vault("exec", "acme/fly-root-token=FLY_API_TOKEN", "--", "flyctl", "other", extra_path=bin_dir)
         self.assertEqual(bad.returncode, 1)  # the command's own exit code comes back
 
+    @helpers.linux_only
     def test_terminating_ftask_vault_stops_the_command(self):
         import signal
         import subprocess
@@ -541,6 +556,7 @@ class ExecSubprocessTest(VaultCase):
         out, err = p.communicate(timeout=30)
         return p.returncode, out, err
 
+    @helpers.linux_only
     def test_a_hangup_does_not_stop_a_command_started_with_nohup_but_a_second_sigterm_kills_a_stubborn_one(self):
         import signal
         import time
@@ -561,6 +577,7 @@ class ExecSubprocessTest(VaultCase):
         p.send_signal(signal.SIGTERM)
         self.assertEqual(self.finish(p)[0], 128 + 9)
 
+    @helpers.linux_only
     def test_a_signal_that_comes_while_the_command_starts_stops_the_command_too(self):
         import signal
         import subprocess
@@ -641,11 +658,12 @@ class CliTest(VaultCase):
         self.assertEqual(self.cli("secret", "rm", "typed")[0], 1)
         self.assertTrue(typed.exists())
 
+    @helpers.linux_only
     def test_set_needs_a_terminal_and_an_explicit_replace(self):
         vault.save("k", VALUE)
         tty = mock.Mock()
         tty.isatty.return_value = True
-        with mock.patch.object(sys, "stdin", tty), mock.patch.object(vault.getpass, "getpass", return_value="a-new-typed-value-1"):
+        with mock.patch.object(sys, "stdin", tty), mock.patch("getpass.getpass", return_value="a-new-typed-value-1"):
             code, out, err = self.cli("secret", "set", "k")
             self.assertEqual(code, 1)
             self.assertIn("--replace", err)

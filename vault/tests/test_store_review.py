@@ -2,7 +2,6 @@
 wrong box, streaming mode, secret steps, the value box, deletes, the lock, the seal checks, roll sizes, the exec audit
 and its alarm. Temporary store and database only; the security chip is replaced by a key held in memory."""
 import base64
-import fcntl
 import hashlib
 import hmac
 import io
@@ -16,11 +15,11 @@ import time
 import unittest
 from unittest import mock
 
-import helpers  # noqa: F401
+import helpers
 from ftask_vault import logins as lg
 from ftask import redact
 from ftask import store as st
-from ftask_vault import boardtasks
+from ftask_vault import boardtasks, osdep
 from ftask_vault import vault
 from test_vault import VALUE, VaultCase
 
@@ -61,6 +60,7 @@ class CredentialCheckTests(unittest.TestCase):
         self.assertFalse(redact.looks_like_credential("internationalizationlocalisation"))  # a long word has no digit
         self.assertFalse(redact.looks_like_credential("acme2026"))
 
+    @helpers.linux_only
     def test_the_humans_hide_terms_do_not_make_a_name_invalid(self):
         hide = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"hide-{os.getpid()}.txt")
         with open(hide, "w") as f:
@@ -211,6 +211,7 @@ class PreviousVersionTests(VaultCase):
     def prev(self, name):
         return self.dir / "values" / (name.replace("/", "@") + ".prev")
 
+    @helpers.linux_only
     def test_a_replace_keeps_the_previous_record_and_undo_swaps_them(self):
         vault.save("p/k", "first-value-0001", note="one")
         self.assertFalse(self.prev("p/k").exists())               # a new secret has nothing to go back to
@@ -267,8 +268,8 @@ def time_today():
 class LockAndDeleteTests(VaultCase):
     def hold(self, seconds=None):
         (self.dir / "values").mkdir(exist_ok=True, mode=0o700)
-        fd = os.open(self.dir / "values" / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fd = osdep.open_lock(self.dir / "values" / ".lock")
+        self.assertTrue(osdep.try_lock(fd))
         if seconds is not None:
             threading.Timer(seconds, os.close, (fd,)).start()
         else:
@@ -367,6 +368,7 @@ class LockAndDeleteTests(VaultCase):
             vault.delete_generated("g/k")
         self.assertEqual(sync.call_count, 3)
 
+    @helpers.linux_only
     def test_the_folder_sync_really_calls_fsync_on_the_folder(self):
         (self.dir / "values").mkdir(mode=0o700)
         with mock.patch("ftask_vault.vault.os.fsync") as fs:
@@ -397,6 +399,7 @@ class AuditTests(VaultCase):
         # the red team needed 219 execs in about 500 s: about 4.4 per minute, 44 in 10 minutes
         self.assertLess(vault.EXEC_ALARM_EXECS, 219 / 500 * 60 * vault.EXEC_ALARM_MINUTES)
 
+    @helpers.linux_only
     def test_each_exec_is_recorded_with_name_time_command_and_callers_but_no_arguments_or_values(self):
         vault.save("a/key", VALUE)
         t0 = time.time()
@@ -593,6 +596,7 @@ class ReviewFollowUpTests(VaultCase):
         self.assertIn("problem", row["prev"])
         self.assertNotIn("origin", row["prev"])
 
+    @helpers.linux_only
     def test_a_fifo_where_the_audit_log_goes_cannot_hang_the_listing_or_exec(self):
         vault.save("a/key", VALUE)
         os.mkfifo(self.tmp_dir() / ".exec-audit.jsonl", 0o600)

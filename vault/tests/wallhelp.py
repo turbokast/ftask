@@ -58,7 +58,7 @@ class WallCase(unittest.TestCase):
         self.cfg = cfg
         self.broker = bk.Broker(cfg)
         os.makedirs(cfg.store, 0o700, exist_ok=True)
-        for n in (lg.KEY_PUB, lg.KEY_PRIV):
+        for n in lg.KEY_FILES:
             (cfg.store / n).write_bytes(b"blob")
             os.chmod(cfg.store / n, 0o600)
         lg._key_cache[str(cfg.store)] = os.urandom(32)

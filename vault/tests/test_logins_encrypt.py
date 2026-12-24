@@ -24,7 +24,7 @@ class FakeChip:
 
     def seal(self, d):
         self.key = os.urandom(32)
-        for n in (lg.KEY_PUB, lg.KEY_PRIV):
+        for n in lg.KEY_FILES:
             fd = os.open(d / n, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.write(fd, b"blob")
             os.close(fd)
@@ -186,10 +186,11 @@ class NewKeyTest(unittest.TestCase):
         self.assertEqual(r["logins"], ["made", "shop"])
         self.assertEqual([x["name"] for x in r["secrets"]], ["ops/some-key"])
         lost = self.dir / r["lost_folder"]
-        self.assertTrue((lost / lg.KEY_PUB).exists() and (lost / lg.KEY_PRIV).exists())
+        self.assertTrue(all((lost / f).exists() for f in lg.KEY_FILES))
         self.assertTrue((lost / self.vault.FOLDER / "ops@some-key.json").exists())
         self.assertEqual(self.vault.list_meta(), [])
-        self.assertEqual(os.stat(lost).st_mode & 0o777, 0o700)
+        if os.name != "nt":  # test_windows.py reads the access list instead
+            self.assertEqual(os.stat(lost).st_mode & 0o777, 0o700)
         rows = {m["name"]: m for m in lg.list_meta()}
         self.assertTrue(rows["shop"]["needs_saving_again"] and rows["shop"]["had_totp"])
         self.assertFalse(rows["shop"]["password_stored"] or rows["shop"]["totp_stored"])
@@ -252,7 +253,7 @@ class NewKeyTest(unittest.TestCase):
         with mock.patch.object(lg, "_seal_new_key", boom):
             with self.assertRaises(lg.NoKey):
                 lg.new_key()
-        self.assertTrue((self.dir / lg.KEY_PUB).exists() and (self.dir / lg.KEY_PRIV).exists())
+        self.assertTrue(all((self.dir / f).exists() for f in lg.KEY_FILES))
         self.assertEqual([p.name for p in self.dir.iterdir() if p.name.startswith(lg.LOST_PREFIX)], [])
         self.assertFalse((self.dir / lg.STALE_FILE).exists())
 
@@ -279,6 +280,175 @@ class BoardNeverAsksTheChipTest(ChipCase):
             page = boardpage.board_page("", {})[1]
         self.assertIn("needs saving again", page)
         self.assertEqual(lg._key_cache, {})
+
+
+class CutOffTest(ChipCase):
+    """new-key killed at any point: the next run finishes it, and nothing saved in between is lost."""
+
+    def ready(self):
+        from ftask_vault import vault
+        lg.encrypt_store()
+        lg.save("pph", url="https://example.org/", username="u", password=SECRET)
+        vault.save("ops/one", "value-number-one")
+        vault.save("ops/two", "value-number-two")
+        lg._key_cache.clear()
+        self.chip.key = None
+        return vault
+
+    def test_every_point(self):
+        for stop in range(1, 12):
+            with self.subTest(stop=stop):
+                self.tearDown()
+                self.setUp()
+                vault = self.ready()
+                left = [stop]
+
+                def dying(real):
+                    def f(*a, **k):
+                        left[0] -= 1
+                        if left[0] == 0:
+                            raise KeyboardInterrupt
+                        return real(*a, **k)
+                    return f
+                with mock.patch.object(lg, "_chip_answers", lambda: None):
+                    try:
+                        with mock.patch.object(os, "rename", dying(os.rename)), mock.patch.object(lg, "_write_stale", dying(lg._write_stale)), \
+                                mock.patch.object(lg, "_seal_new_key", dying(self.chip.seal)), mock.patch.object(os, "rmdir", side_effect=OSError):
+                            lg.new_key()
+                    except KeyboardInterrupt:
+                        lg._key_cache.clear()
+                        if self.chip.key is not None and lg.encrypted_store(self.dir):
+                            vault.save("ops/later", "saved-in-between")
+                        r = lg.new_key()
+                        self.assertNotIn("unfinished", r)
+                    lg._key_cache.clear()
+                    data = lg._stale(self.dir)
+                    self.assertEqual((data["logins"], [x["name"] for x in data["secrets"]]), (["pph"], ["ops/one", "ops/two"]))
+                    lost = self.dir / data["lost_folder"]
+                    self.assertTrue(all((lost / f).exists() for f in lg.KEY_FILES))
+                    self.assertEqual(sorted(os.listdir(lost / "values")), ["ops@one.json", "ops@two.json"])
+                    for m in vault.list_meta():
+                        self.assertEqual((m["name"], vault._load_value(m["name"])), ("ops/later", "saved-in-between"))
+                    with self.assertRaisesRegex(lg.LoginError, "still opens"):
+                        lg.new_key()
+
+
+class HalfKeyTest(ChipCase):
+    @helpers.linux_only
+    def test_half_of_a_new_key_never_replaces_the_kept_old_one(self):
+        lg.encrypt_store()
+        lg.save("pph", url="https://example.org/", username="u", password=SECRET)
+        for f in lg.KEY_FILES:
+            (self.dir / f).write_bytes(b"old " + f.encode())
+        lg._key_cache.clear()
+        self.chip.key = None
+
+        def half(d):
+            (d / lg.KEY_PRIV).write_bytes(b"half")
+            os.chmod(d / lg.KEY_PRIV, 0o600)
+            os._exit(9)
+        pid = os.fork()
+        if not pid:
+            with mock.patch.object(lg, "_chip_answers", lambda: None), mock.patch.object(lg, "_seal_new_key", half):
+                lg.new_key()
+            os._exit(1)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 9)
+        with mock.patch.object(lg, "_chip_answers", lambda: None):
+            r = lg.new_key()
+        kept = {f.name: f.read_bytes() for f in (self.dir / r["lost_folder"]).iterdir() if f.is_file()}
+        self.assertEqual(kept, {lg.KEY_PUB: b"old " + lg.KEY_PUB.encode(), lg.KEY_PRIV: b"old " + lg.KEY_PRIV.encode(), lg.KEY_PRIV + ".2": b"half"})
+        self.assertEqual(r["logins"], ["pph"])
+
+    def test_a_secret_cannot_be_saved_across_a_change_of_key(self):
+        from ftask_vault import vault
+        lg.encrypt_store()
+        vault.save("ops/one", "value-number-one")
+        lg._key_cache.clear()
+        self.chip.key, real, seen = None, self.chip.seal, []
+
+        def sealing(d):
+            fd = os.open(self.dir / "values" / ".lock", os.O_RDWR)
+            from ftask_vault import osdep
+            seen.append(osdep.try_lock(fd))
+            os.close(fd)
+            return real(d)
+        with mock.patch.object(lg, "_chip_answers", lambda: None), mock.patch.object(lg, "_seal_new_key", sealing):
+            lg.new_key()
+        self.assertEqual(seen, [False])
+
+    def test_a_second_thread_gives_up_in_time(self):
+        import threading
+        lg.encrypt_store()
+        out = []
+
+        def other():
+            try:
+                with lg._locked(self.dir):
+                    out.append("in")
+            except lg.Busy:
+                out.append("busy")
+        with mock.patch.object(lg, "LOCK_WAIT", 0.1), lg._locked(self.dir):
+            t = threading.Thread(target=other)
+            t.start()
+            t.join(5)
+        self.assertEqual(out, ["busy"])
+
+
+class FolderRaceTest(ChipCase):
+    def test_another_process_makes_the_folder_first(self):
+        from ftask_vault import osdep
+        real = osdep.make_private_dir
+
+        def beaten(p):
+            real(p)
+            raise FileExistsError
+        with mock.patch.object(osdep, "make_private_dir", beaten):
+            lg.encrypt_store()
+        self.assertTrue(lg.encrypted_store(self.dir))
+
+
+class KeyChangedTest(ChipCase):
+    def test_a_write_that_began_under_the_old_key_is_refused(self):
+        from ftask_vault import vault
+        lg.encrypt_store()
+        vault.save("ops/one", "value-number-one")
+        real = vault._seal
+
+        def slow(*a, **k):
+            for f in lg.KEY_FILES:
+                os.unlink(self.dir / f)
+            self.chip.seal(self.dir)  # another process made a new key meanwhile
+            return real(*a, **k)
+        with mock.patch.object(vault, "_seal", slow), self.assertRaisesRegex(vault.Busy, "new key"):
+            vault.save("ops/one", "value-number-two", replace=True)
+
+    def test_a_cached_key_is_read_again_when_the_key_file_changed(self):
+        lg.encrypt_store()
+        first = lg._master_key(self.dir)
+        for f in lg.KEY_FILES:
+            os.unlink(self.dir / f)
+        lg._key_cache[str(self.dir)] = first
+        self.chip.key = os.urandom(32)
+        for f in lg.KEY_FILES:
+            (self.dir / f).write_bytes(b"another blob")
+            os.chmod(self.dir / f, 0o600)
+        self.assertEqual(lg._master_key(self.dir), self.chip.key)
+
+    def test_a_replace_that_cannot_keep_the_old_value_changes_nothing(self):
+        from ftask_vault import osdep, vault
+        lg.encrypt_store()
+        vault.save("ops/one", "value-number-one")
+        with mock.patch.object(osdep, "link", side_effect=PermissionError(13, "in use")), self.assertRaisesRegex(lg.LoginError, "nothing was changed"):
+            vault.save("ops/one", "value-number-two", replace=True)
+        self.assertEqual(vault._load_value("ops/one"), "value-number-one")
+
+    def test_after_ctrl_c_what_the_command_left_running_is_ended_too(self):
+        from ftask_vault import osdep, vault
+        for waits in (mock.Mock(return_value=0), mock.Mock(side_effect=[KeyboardInterrupt, 1])):
+            proc, job = mock.Mock(wait=waits), mock.Mock()
+            with mock.patch.object(osdep, "WINDOWS", True):
+                vault._interrupted(proc, job)
+            job.kill.assert_called()
 
 
 if __name__ == "__main__":

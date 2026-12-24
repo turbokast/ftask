@@ -1,5 +1,3 @@
-import sys
+from .logins import cli
 
-from .logins import main
-
-sys.exit(main())
+cli()

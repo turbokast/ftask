@@ -14,16 +14,45 @@ repository's Security tab, not in a public issue.
 
 Site logins always use the own-user store, also when the broker is installed.
 
+This table is for Linux. The broker does not exist on Windows.
+
+## On Windows
+
+| Who is trying | What they get |
+|---|---|
+| Someone with your stolen disk or a copy of your backup | Cannot open the store without your Windows password. A weak password can be guessed at their own pace, so use a strong one and turn on BitLocker |
+| Another ordinary user of the same computer | Cannot read the files or open the key. While the agent browser is open they can control it and read what is typed into it, so close it when it is not in use |
+| An agent that follows its instructions | Never sees a password or key, as on Linux |
+| An agent that was tricked, or a bad program running as you | **Can get the values.** Windows opens the key for anything that runs as you |
+| An administrator, or a program running as one | Cannot open the key directly, but can take over your account's programs or watch you, so count on them getting everything |
+
+* **The key** is 32 random bytes, sealed with the Data Protection API (DPAPI, `CryptProtectData`) for your Windows account, never for the
+  whole computer. It is not held in the security chip (TPM): your Windows sign-in protects it. On a company computer, the
+  company's domain administrators can hold a recovery key for DPAPI.
+* **The files** are in `%LOCALAPPDATA%\ftask\vault`. That folder's access list names you, SYSTEM and the administrators and takes nothing
+  from the folder above. The list of the folder, of the key and of each login and secret is read back when a command
+  opens it: one that anybody else can use is refused, and so are links and junctions.
+* **One-time codes** go over a port on this computer that is open for at most 3 minutes. The port and a fresh random key are in a file only
+  you can open, and both ends prove they know the key before anything is said.
+* **`exec`** also blanks out the value in UTF-16 and in your computer's own code pages. PowerShell can break a long error message over several
+  lines, and a value cut in two like that is not found. A batch file puts `%API_KEY%` into the line before it reads the line, so a value with
+  `&` or `|` in it is cut too, and its second half is run as a command: read keys in PowerShell or in a program instead. When `ftask-vault` is stopped from outside, the command it runs is stopped too.
+* **If somebody else resets your Windows password** (you changing it yourself is fine), or you copy the files to another computer, expect
+  the key not to open. Company accounts with roaming profiles or a recovery key can differ. When signing in again does not help, `ftask-vault new-key` makes a new one, and you type your logins and secrets in again.
+* **Not on Windows yet:** the broker, and copying a secret to AWS.
+
+The rest of this page is about Linux, except for how records are encrypted, the board, the browser and the known limits, which are the same.
+
 ## How values are stored
 
-* The master key is 32 random bytes, sealed in the TPM. It is not tied to the boot state (PCRs), so a firmware update does not lock you
+* The master key is 32 random bytes. On Linux it is sealed in the TPM. It is not tied to the boot state (PCRs), so a firmware update does not lock you
   out. The cost: someone with your whole computer and a way to run programs as you, or in the `tss` group, can use the chip.
 * Each record is encrypted with HMAC-SHA256 in counter mode under a random 24-byte nonce, and then authenticated with HMAC-SHA256 under
   a separate key (encrypt-then-MAC). This is a standard construction made from Python's own library, because the add-on uses no
   third-party code. We wrote it ourselves and nobody outside our company has audited it.
 * Names, addresses, usernames, notes and dates are readable in the files. The seal covers them, so a changed address makes the record
   unreadable; it does not send the password to another site.
-* Folders are 0700 and files 0600. Files with looser rights, links and files of another owner are refused.
+* On Linux, folders are 0700 and files 0600. Files with looser rights, links and files of another owner are refused.
 
 ## How the key is opened (the unseal path)
 
@@ -70,7 +99,7 @@ right Origin, a form token and your passphrase.
 
 No operation returns a value or writes one you typed.
 
-**One-time code sockets (`$XDG_RUNTIME_DIR/ftask-vault-codes/`).** The agent's process opens one while it waits, for at most 3 minutes. Both
+**One-time code sockets (Linux, `$XDG_RUNTIME_DIR/ftask-vault-codes/`).** The agent's process opens one while it waits, for at most 3 minutes. Both
 ends check that the other runs as the same user.
 
 **The browser.** `fill` types only into a tab whose address is on the stored site (or a host name you added), over https, and only

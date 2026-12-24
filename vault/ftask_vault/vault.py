@@ -26,15 +26,12 @@ from __future__ import annotations
 import argparse
 import base64
 import errno
-import getpass
 import hashlib
 import hmac
-import fcntl
 import json
 import os
 import re
 import secrets
-import select
 import signal
 import stat
 import subprocess
@@ -49,7 +46,7 @@ from pathlib import Path
 from ftask import redact
 
 from . import logins as lg
-from . import settings
+from . import osdep, settings
 
 FOLDER = "values"
 _SEG = r"[a-z0-9][a-z0-9._-]{0,40}"
@@ -92,9 +89,8 @@ class Exists(VaultError, lg.Exists):
     pass
 
 
-class Busy(VaultError):
-    status = 503
-    code = "store-busy"
+class Busy(VaultError, lg.Busy):
+    pass
 
 
 # --------------------------------------------------------------------------
@@ -114,6 +110,8 @@ def validate_name(name, *, choosing: bool = False) -> str:
                       "(up to three parts), for example acme/api-key")
     if choosing and redact.name_looks_like_credential(name):
         raise Invalid(NAME_LOOKS_LIKE_A_KEY)
+    if osdep.reserved_name(name.replace("/", "@")):
+        raise Invalid(f"Windows keeps the name {name!r} for a device; choose another one")
     return name
 
 
@@ -138,13 +136,13 @@ def _ensure_dir(create: bool) -> Path:
             return d
         lg._ensure_dir(True)
         try:
-            os.mkdir(d, 0o700)
+            osdep.make_private_dir(d)
         except FileExistsError:
             pass
         st = os.lstat(d)
     except OSError as e:
         raise lg.Unsafe(f"cannot use the secrets folder: {e.strerror}") from None
-    if not stat.S_ISDIR(st.st_mode):
+    if not stat.S_ISDIR(st.st_mode) or osdep.is_link(st):
         raise lg.Unsafe("refusing to use the secrets folder: it is not a plain folder (a link or a file)")
     lg._check_mode(st, "the secrets folder", d, "700")
     return d
@@ -152,7 +150,7 @@ def _ensure_dir(create: bool) -> Path:
 
 def _master() -> bytes:
     """The logins store's sealed key. Secrets are never written unencrypted, so without a sealed key nothing is stored."""
-    d = lg.store_dir()
+    d = lg._ensure_dir(False)  # the folder is checked too, not only the key file in it
     if not lg.encrypted_store(d):
         raise lg.NoKey("the store has no sealed key yet, and secrets are only ever stored encrypted; run: ftask-vault encrypt-store")
     return lg._master_key(d)
@@ -192,7 +190,7 @@ def _read_record(name: str, prev: bool = False) -> dict:
     fname = _prev_file(name) if prev else _file(name)
     d = _ensure_dir(False)
     try:
-        fd = os.open(d / fname, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)  # a FIFO must not block the open
+        fd = osdep.open_read(d / fname)
     except FileNotFoundError:
         raise NotFound(f"no {'previous version of the ' if prev else 'stored '}secret called {name!r}"
                        + ("" if prev else "; `ftask-vault secret list` shows what exists")) from None
@@ -202,7 +200,7 @@ def _read_record(name: str, prev: bool = False) -> dict:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise lg.Unsafe(f"refusing to use the stored secret {name!r}: not a regular file")
-        lg._check_mode(st, "the stored secret file", Path(fname), "600")
+        lg._check_mode(st, "the stored secret file", Path(fname), "600", fd)
         with os.fdopen(fd, "rb", closefd=False) as f:
             raw = f.read(65536)
     finally:
@@ -340,31 +338,20 @@ def replace_needs_the_name(name: str) -> bool:
 def _locked(d: Path):
     """One writer at a time across processes: the human's save and an agent's roll must not interleave. Waits
     at most LOCK_WAIT seconds: a process that holds the lock and never lets go gives a 'store busy' error, not a command that hangs."""
-    fd = os.open(d / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = osdep.open_lock(d / ".lock")
     try:
         deadline = time.monotonic() + LOCK_WAIT
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise Busy("the secrets store is busy (another process holds its write lock); nothing was changed, try again in a moment") from None
-                time.sleep(0.05)
+        while not osdep.try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise Busy("the secrets store is busy (another process holds its write lock); nothing was changed, try again in a moment")
+            time.sleep(0.05)
         yield
     finally:
         os.close(fd)
 
 
 def _fsync_dir(d: Path) -> None:
-    try:
-        dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
+    osdep.fsync_dir(d)
 
 
 SWAP_PREFIX = ".swap-"
@@ -385,7 +372,7 @@ def _housekeeping(d: Path) -> None:
                 if os.path.lexists(target):
                     os.unlink(d / n)
                 else:
-                    os.replace(d / n, target)
+                    osdep.replace(d / n, target)
             elif n.startswith(".tmp-") and n.endswith(".part"):
                 st = os.lstat(d / n)
                 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and time.time() - st.st_mtime > 3600.0:
@@ -401,30 +388,37 @@ def _keep_previous(d: Path, name: str) -> None:
     try:
         if not stat.S_ISREG(os.lstat(cur).st_mode):
             return
-        os.link(cur, tmp, follow_symlinks=False)
-        os.replace(tmp, d / _prev_file(name))
-    except OSError:
+    except FileNotFoundError:
+        return
+    try:
+        osdep.link(cur, tmp)
+        osdep.replace(tmp, d / _prev_file(name))
+    except OSError as e:
         try:
             os.unlink(tmp)
         except OSError:
-            pass  # no previous generation is better than no write
+            pass
+        raise VaultError(f"could not keep the present version of {name!r} for an undo ({e.strerror}); nothing was changed, try again") from None
 
 
 def _write(name: str, value: str, note: str, origin: str, kind: str, exclusive: bool = False, guard=None, size: int = 0,
            master: bytes | None = None, saved: str | None = None) -> dict:
     """Seal and store. `exclusive`: never replace an existing file, even one that appeared since the caller looked.
     `guard`: called with the write lock held, right before the replace; it raises to stop the write."""
+    stamp = lg.key_stamp(lg.store_dir())
     master = master or _master()  # before anything is created and before the lock: no key, no file, no chip call while holding it
     d = _ensure_dir(True)
     rec = _seal(master, name, value, note, origin, kind, saved or time.strftime("%Y-%m-%d"), size)
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-", suffix=".part")
     try:
-        os.fchmod(fd, 0o600)
+        osdep.private_file(fd)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(rec, f)
             f.flush()
             os.fsync(f.fileno())
         with _locked(d):
+            if lg.key_stamp(lg.store_dir()) != stamp:
+                raise Busy("the store got a new key at this moment; nothing was changed, try again")
             _housekeeping(d)
             if guard:
                 guard()
@@ -436,7 +430,7 @@ def _write(name: str, value: str, note: str, origin: str, kind: str, exclusive: 
                 os.unlink(tmp)
             else:
                 _keep_previous(d, name)
-                os.replace(tmp, d / _file(name))
+                osdep.replace(tmp, d / _file(name))
     except BaseException:
         try:
             os.unlink(tmp)
@@ -593,10 +587,10 @@ def restore_previous(name: str) -> dict:
             if os.path.lexists(cur):
                 if not stat.S_ISREG(os.lstat(cur).st_mode):
                     raise lg.Unsafe(f"refusing to use the stored secret {name!r}: not a regular file")
-                os.link(cur, swap, follow_symlinks=False)   # the replaced record is never only a temp file: a cut-off undo is finished by the next write
-            os.replace(kept, cur)
+                osdep.link(cur, swap)   # the replaced record is never only a temp file: a cut-off undo is finished by the next write
+            osdep.replace(kept, cur)
             if os.path.lexists(swap):
-                os.replace(swap, kept)
+                osdep.replace(swap, kept)
         except OSError as e:
             raise VaultError(f"could not undo the last replace of {name!r} ({e.strerror}); nothing was lost, try again") from None
         _fsync_dir(d)
@@ -608,30 +602,17 @@ def restore_previous(name: str) -> dict:
 # --------------------------------------------------------------------------
 
 def _proc_chain(pid: int, depth: int = CHAIN_DEPTH) -> list:
-    """The names (never the arguments) of a process and its parents, nearest first, from /proc."""
-    out = []
-    for _ in range(depth):
-        try:
-            with open(f"/proc/{pid}/stat", "rb") as f:
-                data = f.read().decode("utf-8", "replace")
-            comm = data[data.index("(") + 1:data.rindex(")")]
-            ppid = int(data[data.rindex(")") + 2:].split()[1])
-        except (OSError, ValueError, IndexError):
-            break
-        out.append(comm[:40])
-        if ppid <= 1:
-            break
-        pid = ppid
-    return out
+    """The names (never the arguments) of a process and its parents, nearest first."""
+    return osdep.parents(pid, depth)
 
 
 def _audit_path() -> Path:
     return store_dir() / AUDIT_FILE
 
 
-def _open_audit(flags: int) -> int:
+def _open_audit(append: bool = False) -> int:
     """The audit log's descriptor; a link, a FIFO or any other non-file in its place is refused instead of followed or waited on."""
-    fd = os.open(_audit_path(), flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    fd = (osdep.open_append if append else osdep.open_read)(_audit_path())
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         raise OSError(errno.EINVAL, "not a regular file")
@@ -640,7 +621,7 @@ def _open_audit(flags: int) -> int:
 
 def _read_audit() -> list:
     try:
-        fd = _open_audit(os.O_RDONLY)
+        fd = _open_audit()
         with os.fdopen(fd, "rb") as f:
             raw = f.read(AUDIT_MAX * 2)
     except OSError:
@@ -661,10 +642,10 @@ def _append_audit(row: dict) -> None:
     path = d / AUDIT_FILE
     try:
         if os.stat(path).st_size > AUDIT_MAX:
-            os.replace(path, str(path) + ".1")  # one older generation is kept
+            osdep.replace(path, str(path) + ".1", wait=0)  # one older generation is kept
     except OSError:
         pass
-    fd = _open_audit(os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    fd = _open_audit(append=True)
     try:
         os.write(fd, json.dumps(row, separators=(",", ":")).encode("utf-8") + b"\n")  # one small write: appends do not interleave
     finally:
@@ -731,7 +712,7 @@ def default_env(name: str) -> str:
 def _check_env(var: str) -> str:
     if not isinstance(var, str) or not ENV_RE.fullmatch(var):
         raise Invalid(f"{var!r} is not a usable environment variable name")
-    if _ENV_REFUSED.fullmatch(var.upper()):
+    if _ENV_REFUSED.fullmatch(var.upper()) or (osdep.WINDOWS and osdep.ENV_REFUSED.fullmatch(var.upper())):
         raise Invalid(f"refusing to put a secret in {var}: that variable changes how the command itself runs")
     return var
 
@@ -743,9 +724,10 @@ def parse_bindings(specs) -> list:
         name, _, var = spec.partition("=")
         validate_name(name)
         var = _check_env(var or default_env(name))
-        if var in seen:
+        key = var.upper() if osdep.WINDOWS else var  # Windows does not tell TOKEN from token
+        if key in seen:
             raise Invalid(f"two secrets would use the variable {var}")
-        seen.add(var)
+        seen.add(key)
         out.append((name, var))
     if not out:
         raise Invalid("name at least one secret")
@@ -778,13 +760,23 @@ def _json_forms(value: str) -> set:
     return {f.encode("utf-8") for f in out}
 
 
-def _forms(value: str) -> list:
-    """The value and the encodings a tool is likely to echo it in, longest first."""
+def _text_forms(value: str) -> set:
     raw = value.encode("utf-8")
     forms = _shifted_base64(raw) | _json_forms(value) | {
         raw, base64.b64encode(raw), base64.b64encode(raw).rstrip(b"="), base64.urlsafe_b64encode(raw),
         base64.urlsafe_b64encode(raw).rstrip(b"="), urllib.parse.quote(value, safe="").encode(),
         urllib.parse.quote_plus(value).encode(), raw.hex().encode(), raw.hex().upper().encode()}
+    return forms | osdep.wide_forms(value, forms) if osdep.WINDOWS else forms
+
+
+def _forms(value: str) -> list:
+    """The value and the encodings a tool is likely to echo it in, longest first."""
+    forms = _text_forms(value)
+    if "\n" in value or "\r" in value:  # a program that reads it as text, prints it as text (Windows), or both, changes the line ends
+        pairs = value.replace("\r\n", "\n")
+        read = pairs.replace("\r", "\n")
+        for text in {pairs, read, value.replace("\n", "\r\n"), pairs.replace("\n", "\r\n"), read.replace("\n", "\r\n")}:
+            forms |= _text_forms(text)
     return sorted((f for f in forms if f), key=len, reverse=True)
 
 
@@ -865,8 +857,6 @@ def _pump(src, dst, scrubber: Scrubber, stop: threading.Event) -> None:
     """Copy a command's output through the scrubber. When the reader of `dst` goes away, `src` is closed so the command
     gets the broken pipe it would get in a shell pipeline, instead of filling a pipe nobody empties."""
     fd = src.fileno()
-    poller = select.poll()  # not select(): that fails for descriptor numbers of 1024 and up
-    poller.register(fd, select.POLLIN | select.POLLHUP)
     until = None
     cut = False
     try:
@@ -876,7 +866,7 @@ def _pump(src, dst, scrubber: Scrubber, stop: threading.Event) -> None:
             if until is not None and time.monotonic() > until:
                 cut = True
                 break
-            if not poller.poll(int(IDLE * 1000)):
+            if not osdep.wait_readable(fd, IDLE):
                 if stop.is_set():  # the command is gone and nothing more is coming
                     break
                 continue
@@ -901,6 +891,40 @@ def _stop_child(proc, wait: float = 5.0) -> int:
         return proc.wait()
 
 
+def _interrupted(proc, job) -> int:
+    if osdep.WINDOWS:  # the console has sent Ctrl+C to the command too: give it a moment to stop by itself
+        try:
+            return proc.wait(5.0)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            pass
+        finally:
+            job.kill()  # also what the command started and left behind: this was not a normal end
+    return _stop_child(proc)
+
+
+def _wait(proc) -> int:
+    """proc.wait(). On Windows in short turns: a wait without an end there keeps Ctrl+C from being seen."""
+    while osdep.WINDOWS:
+        try:
+            return proc.wait(0.2)
+        except subprocess.TimeoutExpired:
+            pass
+    return proc.wait()
+
+
+def _program(argv: list) -> list:
+    """Windows: the command with its first word replaced by the file it runs."""
+    exe = osdep.find_program(str(argv[0]))
+    if exe is None:
+        raise Invalid(f"command not found: {argv[0]} (a command that is built into the shell, such as echo, is not a program: "
+                      "run it as powershell -Command \"...\")")
+    argv = [exe, *argv[1:]]
+    if osdep.batch_problem(argv):
+        raise Invalid(f"{argv[0]} is a batch file, and Windows would change one of these arguments on the way "
+                      "(it has one of & | < > ^ % ! \" or a new line in it). Put the arguments in a script and run that")
+    return argv
+
+
 def run(bindings: list, argv: list, *, stdout=None, stderr=None) -> int:
     """Run `argv` with each named secret in its environment variable; the command's output has the values replaced.
     Returns the command's exit code. The values are never returned, logged or put on a command line. Ctrl-C, SIGTERM
@@ -914,18 +938,22 @@ def run(bindings: list, argv: list, *, stdout=None, stderr=None) -> int:
         if len(value) < MIN_SCRUB:
             raise Invalid(f"{name!r} is too short to be hidden reliably in a command's output, so exec will not use it")
         values[name] = value
+        if osdep.WINDOWS:
+            env.pop(var.upper(), None)  # os.environ has every name in capitals there: never two entries for one variable
         env[_check_env(var)] = value
     marks = [_mark(n) for n in values]
     for name, value in values.items():
         if any(f in m for f in _forms(value) for m in marks):
             raise Invalid(f"{name!r} holds a value that cannot be hidden in output (a form of it is part of the marker text), so exec will not use it")
+    if osdep.WINDOWS:
+        argv = _program(argv)
     for name in values:
         record_exec(name, argv[0])
     stdout = stdout if stdout is not None else sys.stdout.buffer
     stderr = stderr if stderr is not None else sys.stderr.buffer
     old = {}
     asked = []
-    proc = None
+    proc = job = None
     interrupts = []
     waiting = False
 
@@ -937,16 +965,17 @@ def run(bindings: list, argv: list, *, stdout=None, stderr=None) -> int:
     def on_signal(*_):  # the first signal asks the command to stop, a second one kills it
         asked.append(1)
         if proc is not None:
+            job.kill()  # Windows only: the command and what it started
             proc.kill() if len(asked) > 1 else proc.terminate()
     # before the command starts: a signal that came in between would end us and leave the command running with the value
     if threading.current_thread() is threading.main_thread():
-        for sig in (signal.SIGTERM, signal.SIGHUP):
+        for sig in (getattr(signal, n) for n in ("SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, n)):
             if signal.getsignal(sig) != signal.SIG_IGN:  # `nohup ftask-vault exec ..` keeps running through a hangup
                 old[sig] = signal.signal(sig, on_signal)
         if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
             old[signal.SIGINT] = signal.signal(signal.SIGINT, on_interrupt)
     try:
-        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False)
+        proc, job = osdep.start(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False)
     except FileNotFoundError:
         raise Invalid(f"command not found: {argv[0]}") from None
     except OSError as e:
@@ -957,6 +986,7 @@ def run(bindings: list, argv: list, *, stdout=None, stderr=None) -> int:
             for sig, handler in old.items():
                 signal.signal(sig, handler)
     if asked:
+        job.kill()
         proc.terminate()
     stop = threading.Event()
     threads = [threading.Thread(target=_pump, args=(proc.stdout, stdout, Scrubber(values), stop), daemon=True),
@@ -968,13 +998,15 @@ def run(bindings: list, argv: list, *, stdout=None, stderr=None) -> int:
             waiting = True
             if interrupts:
                 raise KeyboardInterrupt
-            code = proc.wait()
+            code = _wait(proc)
         except KeyboardInterrupt:
-            code = _stop_child(proc)
+            code = _interrupted(proc, job)
     finally:
         if proc.poll() is None:
+            job.kill()
             proc.kill()
             proc.wait()
+        job.release()
         for sig, handler in old.items():
             signal.signal(sig, handler)
         stop.set()
@@ -983,6 +1015,8 @@ def run(bindings: list, argv: list, *, stdout=None, stderr=None) -> int:
         proc.stdout.close()
         proc.stderr.close()
         values.clear()
+    if osdep.WINDOWS:
+        return code - 2 ** 32 if code >= 2 ** 31 else code  # sys.exit takes a signed number: Windows gets the same 32 bits back
     return code if code >= 0 else 128 - code  # killed by a signal: the shell's 128 + signal number
 
 
@@ -1015,9 +1049,15 @@ def _aws_env() -> dict:
     return env
 
 
+def _not_on_windows() -> None:
+    if osdep.WINDOWS:
+        raise Invalid("copying to AWS does not work on Windows yet: the aws command would need the value in a file on the disk")
+
+
 def _put_ssm(path: str, value: str, *, label: str, description: str = "", runner=None) -> dict:
     """PutParameter (SecureString, overwrite) with the profile from vault.json. Returns {"parameter", "version", "region"}.
     `label` names the secret in errors; no message, return value or log line carries the value."""
+    _not_on_windows()
     aws = settings.aws()
     path = validate_ssm_path(path)
     if len(value) < MIN_SCRUB:
@@ -1068,6 +1108,7 @@ def _put_ssm(path: str, value: str, *, label: str, description: str = "", runner
 def to_ssm(name: str, path: str, *, runner=None) -> dict:
     """Copy the stored secret `name` to Parameter Store at `path`. The second (and last) way a value leaves the store
     besides `run`; it goes to AWS only, and the use is recorded in the exec audit like an exec."""
+    _not_on_windows()
     name = validate_name(name)
     path = validate_ssm_path(path)
     value = _load_value(name)
@@ -1087,7 +1128,7 @@ def to_ssm(name: str, path: str, *, runner=None) -> dict:
 HELP = """\
 ftask-vault secret / exec: any secret (API key, token, generated key) that agents use without reading it.
 
-Always encrypted with the key sealed in this machine's security chip. Names may be project/name, e.g. acme/api-key.
+Always encrypted, with a key sealed by this computer (Linux: its security chip; Windows: your account). Names may be project/name, e.g. acme/api-key.
 
   ftask-vault secret list                     names, notes, dates (never values)
   ftask-vault secret show NAME
@@ -1101,7 +1142,7 @@ Always encrypted with the key sealed in this machine's security chip. Names may 
                                               (typed-in ones are the human's)
   ftask-vault secret rm NAME                  removes a GENERATED secret (a typed-in one only in the human's own terminal)
   ftask-vault secret to-aws NAME /PREFIX/PROJECT/KEY
-                                              copies the value to Parameter Store in your own AWS account (SecureString), with the
+                                              Linux only: copies the value to Parameter Store in your own AWS account (SecureString), with the
                                               profile, region and prefix in vault.json, for apps that read it there;
                                               never on a command line. Run it again after a roll
   ftask-vault exec NAME[=VAR] [NAME2[=VAR2] ..] -- COMMAND [ARGS..]
@@ -1135,12 +1176,12 @@ def cmd_show(a):
 
 
 def cmd_set(a):
-    if not sys.stdin.isatty():
-        raise VaultError("run this in your own terminal: it asks for the value without showing it")
+    if not osdep.at_terminal():
+        raise VaultError(f"run this in {osdep.OWN_TERMINAL}: it asks for the value without showing it")
     had = exists(a.name)
     if had and not a.replace:
         raise Exists(f"a secret called {a.name!r} is already stored; add --replace to replace it")
-    value = getpass.getpass("Value (hidden): ")
+    value = lg._hidden("Value (hidden): ")
     m = save(a.name, value, note=a.note if a.note else None, replace=had)
     print(f"{'replaced' if had else 'saved'} {m['name']}; use it with: ftask-vault exec {m['name']} -- COMMAND")
 
@@ -1173,7 +1214,7 @@ def cmd_rm(a):
     if not exists(a.name):
         print("nothing to remove")
         return
-    if sys.stdin.isatty() and _read_record(a.name)["origin"] != "generated":
+    if osdep.at_terminal() and _read_record(a.name)["origin"] != "generated":
         if input(f"{a.name} was typed in by you. Type its name to remove it: ").strip() != a.name:
             raise Invalid("not removed")
         delete(a.name)

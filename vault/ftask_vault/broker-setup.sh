@@ -29,7 +29,7 @@ OPT=/opt/ftask-vault; ETC=/etc/ftask-vault; VAR=/var/lib/ftask-vault; EXEC_VAR=/
 UNITS=/etc/systemd/system
 SVC=ftask-vault; EXE=ftask-vault-exec
 BEFORE=/var/lib/ftask-vault.before                   # what was installed before this run, for restore(); only root can enter it
-MODULES="__init__ broker brokerclient securepage boardtasks logins policy settings tpmauth vault"
+MODULES="__init__ broker brokerclient securepage boardtasks logins osdep policy settings tpmauth vault"
 SHARED="__init__ osdep paths redact"                 # broker_lib: copies of three modules of ftask
 UNIT_FILES="ftask-vault.service ftask-vault.socket ftask-vault-page.socket"
 DRY=0; UNINSTALL=0; PURGE=0; EXPECT=""; PORT=""; NEW_OWNER=0

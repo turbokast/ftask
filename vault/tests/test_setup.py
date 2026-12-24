@@ -23,6 +23,12 @@ class SetupFilesTest(unittest.TestCase):
             self.assertEqual((PKG / "broker_lib" / f"{m}.py").read_text(), (helpers.VAULT.parent / "ftask" / f"{m}.py").read_text(),
                              f"copy ftask/{m}.py to ftask_vault/broker_lib/ again")
 
+    def test_one_version_everywhere(self):
+        import re
+        said = re.search(r'^version = "(.+)"', (PKG.parent / "pyproject.toml").read_text(), re.M).group(1)
+        self.assertIn(f'__version__ = "{said}"', (PKG / "__init__.py").read_text())
+        self.assertIn(f"## {said} - ", (PKG.parent / "CHANGELOG.md").read_text())
+
     def test_the_installed_files_are_enough_for_the_broker(self):
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp)

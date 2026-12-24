@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.2 - 2026-12-24
+
+* **Security: on a computer with several users, another user could take over `localhost`.** The board listened on `127.0.0.1` only, and a
+  browser that opens `localhost` may also try `::1`. A program of another user on `::1` with the same port could receive the sign-in
+  of an open board page, and with it read your tasks and answer as you. The board now holds both addresses, and does not start when
+  another program has one. All earlier versions are affected. If other people use your computer: update, restart the board, then run
+  `ftask passphrase`, which ends every sign-in made before.
+
 ## 0.5.1 - 2026-12-24
 
 * **Move a chat to the Ask page.** When the chat on a task has outgrown it, one press carries the messages, the files and what you had typed into

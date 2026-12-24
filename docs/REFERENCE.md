@@ -259,7 +259,7 @@ Ctrl+Enter, with a visible "Saved"), and Mark done / Reopen. It refreshes itself
 `/api/version`. No external resources; light/dark by `prefers-color-scheme`; keyboard and screen-reader friendly; works at
 phone width. The view and project filter live in the URL hash (`#view=waiting&project=Shop`).
 
-Security: it binds `127.0.0.1` by default. Tasks are shown only to a signed-in session, and every POST except `/api/login`
+Security: it binds `127.0.0.1` by default, and `::1` on the same port, because `localhost` is both (it does not start when another program has one of them). Tasks are shown only to a signed-in session, and every POST except `/api/login`
 needs one (header `X-Ftask-Session`), started with the passphrase set by `ftask passphrase` (scrypt hash in a `0600` file;
 a sign-in ends after 24 hours without use, holds for every tab of that browser, and survives a restart: the board keeps SHA-256
 hashes of its sessions in `tasks.db.sessions-PORT.json` beside the database, `0600` (with the address before the port when `--host` is not this machine only). **Sign out** in the menu ends it in every tab of

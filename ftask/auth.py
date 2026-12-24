@@ -24,6 +24,11 @@ address reaches the limit again, so a guesser on another address cannot lock the
 many addresses at once pauses sign-in for everyone, for one window). Behind a local reverse
 proxy (for example `tailscale serve`) every request has the proxy's address, so all of them share one count.
 
+Accepted (README, Known limits): while the board is stopped, another user of the computer can listen on its port. A page open or
+opened then gives that program the session token, which a restart does not end, and a false page can ask for the passphrase itself. A
+browser cannot tell who listens on a localhost port, so ending the sessions at a start would close only the first of the two. While
+the board runs it holds both addresses of `localhost` (server.other_side).
+
 What this does not stop, by design of the platform: a process running as the same user can still edit the database,
 the auth file or the server's memory, or allocate a pseudo-terminal and run `ftask passphrase` before the human
 sets one, or delete the auth file and do the same. Even without SQL, a few lines of Python importing this package can

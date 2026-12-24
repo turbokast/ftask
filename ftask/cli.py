@@ -1597,7 +1597,7 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
 
     p = sub.add_parser("serve", formatter_class=raw, help="run the web UI (default http://127.0.0.1:4747)",
         epilog="examples:\n  ftask serve\n  ftask serve --port 4747\n\n"
-               "Binds to 127.0.0.1 only by default. The human signs in (passphrase from `ftask passphrase`) to see tasks and to\n"
+               "Only this computer can reach it by default (it holds both addresses of localhost). The human signs in (passphrase from `ftask passphrase`) to see tasks and to\n"
                "record answers, ticks, notes, uploads and Done. Reach it from a phone over a private network, never the internet.\n")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=4747)

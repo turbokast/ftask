@@ -1,7 +1,7 @@
 """Web UI + JSON API (http.server, standard library only).
 
 Security model (it listens on localhost):
-  * binds 127.0.0.1 by default
+  * binds 127.0.0.1 by default, and ::1 on the same port (other_side): `localhost` is both, and a browser tries both
   * Host header must be a loopback name (or the bind host / --allow-host): blocks DNS rebinding. On a wildcard bind
     (--host 0.0.0.0) an IP address or this machine's own name is accepted too, never any other name
   * every POST needs: JSON content-type, a CSRF token header, and a same-origin Origin
@@ -780,6 +780,7 @@ class Handler(BaseHTTPRequestHandler):
         if not auth.configured():
             return self._error(503, "no human passphrase is set: run `ftask passphrase` in your own terminal", "no-passphrase")
         addr = str(self.client_address[0]) if self.client_address else ""
+        addr = "127.0.0.1" if addr == "::1" else addr      # both are this computer: one count of wrong tries
         if not self.app.sessions.begin_attempt(addr):
             return self._error(429, "too many passphrase attempts from here; try again later (each lock is longer, up to an hour)", "locked")
         under = auth.generation()               # before the check: a passphrase changed meanwhile ends this session at once
@@ -1092,21 +1093,55 @@ class Server(ThreadingHTTPServer):
         super().server_close()
 
 
+class Server6(Server):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        if self.server_address[0] == "::":          # every address, IPv4 too, also where that is not the default (Windows)
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
 def make_server(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload=None, sessions_file=None) -> Server:
-    if ":" in host:
-        Server.address_family = __import__("socket").AF_INET6
-    srv = Server((host, port), Handler)
+    srv = (Server6 if ":" in host else Server)((host, port), Handler)
     srv.app = App(db_path, host, allow_hosts, max_upload, sessions_file)  # type: ignore[attr-defined]
     return srv
 
 
+def other_side(srv: Server, host: str) -> Server | None:
+    """The same board on the other address of `localhost`. A browser that opens http://localhost:PORT may use 127.0.0.1 or ::1, so a
+    port left free on one of them is an open door: any other user of the computer could listen there, and an open page would send that
+    program its sign-in while the board runs. Raises OSError when somebody has it already; None when this computer has no such address
+    (then nobody can listen on it) or when the board is not on localhost."""
+    other = {"127.0.0.1": "::1", "localhost": "::1", "0.0.0.0": "::1", "": "::1", "::1": "127.0.0.1"}.get(host)
+    if other is None:
+        return None
+    try:
+        twin = (Server6 if ":" in other else Server)((other, srv.server_address[1]), Handler)
+    except OSError as e:
+        if e.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+            return None
+        raise
+    twin.app = srv.app  # type: ignore[attr-defined]
+    twin.quiet = getattr(srv, "quiet", False)  # type: ignore[attr-defined]
+    return twin
+
+
 def serve(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload=None) -> int:
+    srv = None
     try:
         srv = make_server(db_path, host, port, allow_hosts, max_upload, auth.sessions_path(db_path, port, host))
+        twin = other_side(srv, host)
     except OSError as e:
+        if srv is not None:
+            srv.server_close()
+            print(f"ftask: another program listens on port {srv.server_address[1]} of this computer's other localhost address, so your browser "
+                  f"could reach it in place of the board, with your sign-in: {e}\n"
+                  f"ftask: stop that program, or choose another port with --port; do not open http://localhost:{srv.server_address[1]} meanwhile", file=sys.stderr)
+            return 1
         print(f"ftask: cannot listen on {host}:{port}: {e}", file=sys.stderr)
         if e.errno == errno.EADDRINUSE or (osdep.WINDOWS and e.errno == errno.EACCES):
-            print(f"ftask: is a board already running there? Open http://localhost:{port}, or choose another port: ftask serve --port {port + 1 if port < 65535 else port - 1}", file=sys.stderr)
+            print(f"ftask: is your own board already running there? If you are not sure, do not open http://localhost:{port}: choose another port: ftask serve --port {port + 1 if port < 65535 else port - 1}", file=sys.stderr)
         return 1
     if host not in ("127.0.0.1", "localhost", "::1"):
         print(f"ftask: WARNING listening on {host}; anyone who can reach it can read and (with the passphrase) edit tasks",
@@ -1115,10 +1150,15 @@ def serve(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload=None)
         print("ftask: no human passphrase is set, so the board cannot record your answers yet: run `ftask passphrase` "
               "in your own terminal", file=sys.stderr)
     print(f"ftask listening on http://{host}:{srv.server_address[1]}  db={db_path}", flush=True)
+    if twin is not None:
+        threading.Thread(target=twin.serve_forever, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         srv.server_close()
+        if twin is not None:
+            twin.shutdown()
+            twin.server_close()
     return 0

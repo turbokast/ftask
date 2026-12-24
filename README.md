@@ -256,8 +256,8 @@ consistent copy.
 
 ## Security
 
-The board binds `127.0.0.1` by default. It shows tasks only after you sign in with your passphrase (stored as a scrypt hash
-in a `0600` file), and every change needs that session: the page keeps it in the browser and sends it in a header. A sign-in
+The board binds `127.0.0.1` by default, and `::1`, the other address of `localhost`. It shows tasks only after you sign in with
+your passphrase (stored as a scrypt hash in a `0600` file), and every change needs that session: the page keeps it in the browser and sends it in a header. A sign-in
 lasts until 24 hours pass without use, in every tab and over a restart of the board; **Sign out** in the menu ends it in every tab
 (close a file you opened in a tab of its own yourself). An
 HttpOnly, SameSite=Strict cookie with a separate, read-only token keeps links signed in: file downloads, the Ask page and
@@ -281,6 +281,13 @@ create one is an ask you type on the Ask page. `--notify-cmd` and hooks run shel
   file after you decided and the approval stays (`ftask show` lists it in the history), because agents also attach things like the sent copy later.
 * A program running as your own user can read and change the database directly, as said above.
 * Keep the database in a folder only you can write to (the default one is). Somebody who can write there can replace the database.
+* **While the board is stopped, another user of the same computer can pretend to be it**, by running a program on its port. A board page
+  that is open then, or that you open or reload, hands over your sign-in, or the false page asks for your passphrase. With either they can read your
+  tasks and files, and tick, answer and approve as you. ftask keeps you signed in over a restart all the same: ending the sign-ins would
+  not stop a false page from asking for the passphrase. This only matters on a computer you share with people you do not trust. There, sign
+  out in each browser before you stop the board, and leave its address alone until it runs again (also after the computer restarts).
+  If you think it happened, run `ftask passphrase` once the board is back: a new passphrase ends every sign-in. While the board runs
+  with its default `--host` nobody can do this: it holds both addresses of `localhost`, and does not start if another program has one.
 
 ## More
 

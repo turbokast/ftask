@@ -13,11 +13,13 @@ import os
 import random
 import re
 import secrets
+import shlex
 import shutil
 import sqlite3
 import stat
 import tempfile
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -94,6 +96,9 @@ BUSY_TIMEOUT_MS = 30000
 SECRETS_LOG = "secrets"  # task id of events about the secrets store that belong to no task (there is no such task row)
 
 
+BOARD_KEY = "ftask/make-it-yours/"       # cards the board writes itself (yours.py): no agent makes or changes one
+
+
 class FtaskError(Exception):
     """Base error; `code` is the CLI exit code."""
 
@@ -110,6 +115,10 @@ class NotFound(FtaskError):
 
 class Ambiguous(FtaskError):
     code = 4
+
+
+class HumansNote(ValidationError):
+    """An agent would write over a note that is the human's own words."""
 
 
 class StepChanged(FtaskError):
@@ -482,6 +491,8 @@ def normalize_link(v):
     v = _str("link", v, LIMITS["step_link"])
     if not v:
         return ""
+    if re.fullmatch(r"/x/[a-z][a-z0-9-]{0,30}(/[A-Za-z0-9_-]+)*/?", v):    # a page of this board, whatever address they open it on
+        return v
     if not re.match(r"^(https?://|mailto:|tel:|sms:)\S+$", v, re.I):
         raise ValidationError(f"link must be an http(s)://, mailto:, tel: or sms: address without spaces, got {v!r}; "
                               "for anything else put the text in --value so it gets a Copy button")
@@ -975,6 +986,17 @@ def _check_seen(step, seen, index) -> None:
         raise StepChanged(f"the agent changed step {index + 1} after you opened it, so nothing was saved: read it again, then decide")
 
 
+def add_to_note(old, words, instead=None) -> str:
+    """The stored note with `words` on a line of their own. When it still ends with `instead` (what this box stored a moment ago, and the
+    human has changed since), they take its place."""
+    if not old or not words.strip():
+        return old or words
+    words, instead, end = words.strip(), (instead or "").strip(), old.rstrip()
+    if instead and (end.lstrip() == instead or end.endswith("\n" + instead)):
+        return end[:-len(instead)] + words
+    return old + "\n" + words
+
+
 def merge_note(base, now_, saved, sent=()) -> str:
     """The note to store when the human saves `saved` from a box that showed `base`, and the stored note has become `now_`
     meanwhile (an agent, or their other device). Line by line: what was taken out of the note meanwhile goes unless they changed
@@ -1030,11 +1052,16 @@ def _carry_answers(old_steps, old_answers, old_done, new_steps):
     return answers, done, cleared
 
 
+_BLANK = "\u115f\u1160\u2800\u3164\uffa0"                  # letters and signs that draw nothing
+
+
 def _actor(actor):
+    """The name an event is stored under. One with nothing in it that can be seen counts as none."""
     actor = str(actor or "cli")
     if _CTRL.search(actor) or _SURROGATE.search(actor) or "\n" in actor:
         raise ValidationError("the --by label contains control characters")
-    return actor.strip()[: LIMITS["created_by"]] or "cli"
+    actor = actor.strip()[: LIMITS["created_by"]]
+    return actor if any(unicodedata.category(ch)[0] in "LNPS" and ch not in _BLANK for ch in actor) else "cli"
 
 
 # --------------------------------------------------------------------------
@@ -1342,6 +1369,9 @@ TAKEN_S = 15 * 60               # an agent that took a task and gave no sign of 
 TAKEN_STEP = 110
 
 
+NO_READERS = ("board/", "tracker/", "watch/")            # the board and scripts that only read: what they look at is not read by an agent
+
+
 def _same_agent(session, name, other_session, other_name) -> bool:
     """By the session when either of the two has one, else by the name."""
     return session == other_session if session or other_session else name == other_name
@@ -1405,6 +1435,7 @@ def _threads(c, task_ids=None, between=None) -> dict:
     a task, first what was said there, marked "earlier".
     unread_replies = agent replies the human has not yet seen: those after their last message or `read` mark.
     moved_to = {"ask", "nonce", "closed"} while this chat is carried on in an ask, else None.
+    opened_by_human = the event with which they put it back in To do themselves, or 0: no news to them (the alerts in ui.html).
     Each human message also carries "status": {"delivered": {"at", "how"} or None, "seen": at or None,
     "answered": at or None}: where the push hook put it, when an agent first read the task after it, and when an agent
     first replied or confirmed it (handled). `between`: only the events between these two numbers."""
@@ -1420,13 +1451,14 @@ def _threads(c, task_ids=None, between=None) -> dict:
     out, seen = {}, {}                                      # seen: they have read the replies up to this event; it only ever goes up
     for r in c.execute(q + " ORDER BY seq", args).fetchall():
         tid = r["task_id"]
-        e = out.setdefault(tid, {"thread": [], "unread_replies": 0, "moved_to": None})
+        e = out.setdefault(tid, {**_NO_THREAD, "thread": []})
         kind, agent = r["kind"], r["actor"] != "founder"
         d = json.loads(r["detail"] or "{}")
         if kind == "moved":
             e["moved_to"] = d
             seen[tid] = r["seq"]                            # what they had not read is unread in the ask
         elif kind in ("reopened", "waiting"):
+            e["opened_by_human"] = r["seq"] if kind == "reopened" and not agent else 0
             if _opened_again(kind, r["detail"]):
                 e["moved_to"] = None
         elif kind == "carried":
@@ -1464,7 +1496,7 @@ def _threads(c, task_ids=None, between=None) -> dict:
     return out
 
 
-_NO_THREAD = {"thread": [], "unread_replies": 0, "moved_to": None}
+_NO_THREAD = {"thread": [], "unread_replies": 0, "moved_to": None, "opened_by_human": 0}
 
 
 def _as_ask(c, t) -> dict:
@@ -1698,7 +1730,7 @@ def _approval_label(a, ref=None, step=None) -> str:
         return f"APPROVED with their changes (sha256 {a['sha256'][:12]}), not the agent's original text.{cmd}"
     if d == "refused":
         return "NOT to be sent"
-    return "approval withdrawn: the text or link changed, or the task was cancelled, after they decided"
+    return "approval withdrawn: the text, link or a file changed, or the task was cancelled, after they decided"
 
 
 def _approval_info(t, i, now_dt, used=None) -> dict:
@@ -1735,6 +1767,22 @@ def _damage(path) -> str:
         return str(e)
     finally:
         c.close()
+
+
+def _has_file(task, step_index, path) -> bool:
+    """Is this very file on the task already, at the same step? It is read only when its name and size fit."""
+    try:
+        name, size = fs.sanitize_name(os.path.basename(path)), os.path.getsize(path)
+        marks = {f["sha256"] for f in task["files"] if (f["direction"], f["name"], f["step_index"], f["size"]) == ("agent", name, step_index, size)}
+        if not marks:
+            return False
+        digest = hashlib.sha256()
+        with open(path, "rb") as f:
+            while chunk := f.read(fs.CHUNK):
+                digest.update(chunk)
+        return digest.hexdigest() in marks
+    except OSError:
+        return False
 
 
 class Store:
@@ -1982,7 +2030,7 @@ class Store:
 
     # ---- writes --------------------------------------------------------
 
-    def upsert(self, data: dict, actor="cli", reopen=False) -> dict:
+    def upsert(self, data: dict, actor="cli", reopen=False, board=False) -> dict:
         """Create a task, or update in place when `key` matches an existing one.
 
         A closed task is the record of what the human saw and did, so without `reopen` it is left exactly as it is
@@ -1990,10 +2038,13 @@ class Store:
         already done, by an agent.
 
         Returns {"task", "action": created|updated|unchanged, "closed": bool,
-        "reopened": bool, "changed": [field names]}.
+        "reopened": bool, "changed": [field names], "attached": [...], "left_out": [{"path", "step"}, files
+        given for a closed task that are not on it]}.
         """
         fields = normalize_fields(data)
         attach = fields.pop("_attach", [])
+        if (fields.get("key") or "").startswith(BOARD_KEY) and not board:
+            raise ValidationError("a key that starts with %s belongs to the board itself: propose a change with `ftask yours` or ftask_customise" % BOARD_KEY)
         c = self._conn()
         try:
             with _Tx(c):
@@ -2017,6 +2068,8 @@ class Store:
         if res.get("action") == "created":
             _alert(res["task"], self.path)
         res["attached"] = []
+        res["left_out"] = [{"path": str(p), "step": None if i is None else i + 1} for i, p in attach
+                           if not _has_file(res["task"], i, p)] if sealed else []
         if attach and not sealed:
             nsteps = len(res["task"]["steps"])
             for idx, path in attach:
@@ -2054,7 +2107,7 @@ class Store:
                 json.dumps(f.get("steps", []), ensure_ascii=False),
                 "[]",
                 "",
-                f.get("created_by") or _actor(actor),
+                _actor(f.get("created_by") or actor),
                 ts,
                 ts,
                 ts if status in CLOSED else None,
@@ -2131,6 +2184,8 @@ class Store:
             sets["waiting_on"] = new_waiting
             changed.append("waiting_on")
         status_changed = new_status != ex["status"]
+        if status_changed and new_status in CLOSED:
+            self._may_close(c, ex["id"], actor)
         defer = None
         if status_changed:
             sets["status"] = new_status
@@ -2182,6 +2237,8 @@ class Store:
                     wo = ""
                 if t["status"] == status and (status != "waiting" or wo == t["waiting_on"]):
                     return {"task": _task(c, t), "changed": False}
+                if status in CLOSED:
+                    self._may_close(c, t["id"], actor)
                 ts = now()
                 tt = dict(t)
                 defer = _defer_check(c, tt, t["status"], status, wo, actor, defer_reason) if t["status"] != status else None
@@ -2505,43 +2562,69 @@ class Store:
         finally:
             c.close()
 
-    def set_note(self, ref, note, actor="cli", added=None, base=None, sent=()) -> dict:
-        """`added`: the part of `note` that is new (streaming mode appends to a note the page cannot see); only that is checked.
+    def set_note(self, ref, note, actor="cli", base=None, sent=(), append=False, once=None, instead=None) -> dict:
+        """`append`: `note` goes below what is stored, read in the same transaction, so nothing written at that moment is lost (streaming
+        mode adds to a note the page cannot see). `once`: a mark for these words; sent again with it, they are not added twice.
+        `instead`: see add_to_note.
         `base`: the note as the page last showed or saved it ; `sent`: see merge_note."""
-        note = _str("note", note, LIMITS["note"], multiline=True)
+        note, added = _str("note", note, LIMITS["note"], multiline=True), None
         c = self._conn()
         try:
             with _Tx(c):
                 t = resolve(c, ref)
-                merged = _str("note", merge_note(base, t["note"] or "", note, sent), LIMITS["note"], multiline=True)
+                if append:
+                    if once and c.execute("SELECT 1 FROM events WHERE task_id=? AND kind='note' AND json_extract(detail, '$.once')=?",
+                                          (t["id"], once)).fetchone():
+                        return {"task": _task(c, t), "changed": False}
+                    old = t["note"] or ""
+                    if note.strip():
+                        self._leave_human_note(c, t, actor)      # before the length is looked at: the line goes in the thread then
+                    merged = add_to_note(old, note, instead)
+                else:
+                    merged = merge_note(base, t["note"] or "", note, sent)
+                merged = _str("note", merged, LIMITS["note"], multiline=True)
                 if merged != note:
-                    note, added = merged, note if added is None else added
+                    note, added = merged, note
                 if t["note"] == note:
                     return {"task": _task(c, t), "changed": False}
                 _refuse_credential(note if added is None else added, actor)
-                if _actor(actor) != "founder" and t["note"] and self.human_note(c, t["id"]):
-                    raise ValidationError("the note on this task is the human's own words and stays as it is: "
-                                          "write to them with `ftask reply`, or say what you did with `ftask handled`")
+                self._leave_human_note(c, t, actor)
                 ts = now()
                 c.execute("UPDATE tasks SET note=?, note_at=?, updated_at=? WHERE id=?", (note, ts, ts, t["id"]))
-                _event(c, t["id"], actor, "note", {"note": note, "previous": t["note"]}, ts)
+                _event(c, t["id"], actor, "note", {"note": note, "previous": t["note"], **({"once": once} if once else {})}, ts)
                 return {"task": _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()),
                         "changed": True}
         finally:
             c.close()
 
     @staticmethod
-    def _withdraw_approvals(c, t, ts) -> dict:
-        """The columns that change when a task is cancelled: its approvals become stale, except a text already used."""
+    def _withdraw_approvals(c, t, ts, why="cancelled") -> dict:
+        """The columns that change when a task is cancelled, or an agent changes a file the human had before them when they
+        decided (`why`): its approvals become stale, except a text already used."""
         used = Store._used_events(c)
         gone = {i for i, a in t["answers"].items() if is_approval(a) and a.get("decision") != "stale"
                 and not (used.get((t["id"], i)) and used[(t["id"], i)]["seq"] > (a.get("seq") or 0))}
         if not gone:
             return {}
-        answers = {i: {"decision": "stale", "was": a.get("decision"), "at": ts, "why": "cancelled"} if i in gone else a
+        answers = {i: {"decision": "stale", "was": a.get("decision"), "at": ts, "why": why} if i in gone else a
                    for i, a in t["answers"].items()}
         return {"answers": json.dumps({str(i): a for i, a in answers.items()}, ensure_ascii=False),
                 "steps_done": json.dumps([i for i in t["steps_done"] if i not in gone])}
+
+    @staticmethod
+    def _file_changed(c, task_id, ts) -> None:
+        """An agent replaced or removed a file of its own: what the human approved with it in sight is to be decided again."""
+        t = _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+        cols = Store._withdraw_approvals(c, t, ts, "file")
+        if cols and t["status"] in CLOSED:      # they would never hear of it
+            raise ValidationError(f"the human approved a text with this file in sight and the task is {t['status']}: reopen the task first (add it again with reopen), then change the file; they are asked to approve again")
+        if cols:
+            c.execute(f"UPDATE tasks SET {', '.join(k + '=?' for k in cols)} WHERE id=?", (*cols.values(), task_id))
+
+    def _leave_human_note(self, c, t, actor) -> None:
+        if _actor(actor) != "founder" and t["note"] and self.human_note(c, t["id"]):
+            raise HumansNote("the note on this task is the human's own words and stays as it is: "
+                             "write to them with `ftask reply`, or say what you did with `ftask handled`")
 
     @staticmethod
     def human_note(c, task_id) -> str:
@@ -2559,15 +2642,10 @@ class Store:
     def add_to_note(self, ref, line, actor="cli") -> dict:
         """An agent's own record on a task (evidence, why it was dropped): a line added to the note, or, when the note is the
         human's, a line in the thread, so their words stay as they wrote them."""
-        c = self._conn()
         try:
-            t = resolve(c, ref)
-            theirs, old = self.human_note(c, t["id"]), (t["note"] or "").rstrip()
-        finally:
-            c.close()
-        if theirs and old:
+            return self.set_note(ref, line, actor=actor, append=True)
+        except HumansNote:
             return self.add_reply(ref, line, actor=actor)
-        return self.set_note(ref, (old + "\n" + line) if old else line, actor=actor, added=line)
 
     def add_message(self, ref, text, actor="founder", extra=None) -> dict:
         """The human's chat message to the agent that owns the task. Recorded only as the actor `founder` (the
@@ -2610,16 +2688,17 @@ class Store:
         human or the board itself. Returns whether one was written. Reading must not wait for this mark: when the database is
         busy it is left out, and the next read writes it."""
         who = _actor(actor)
-        if who == "founder" or str(who).startswith(("board/", "tracker/", "watch/")):   # the board and scripts that only read
+        if who == "founder" or who.startswith(NO_READERS):
             return False
         c = self._conn()
         try:
             c.execute("PRAGMA busy_timeout=300")
             t = resolve(c, ref)
-            if not self._unseen(c, t["id"]):
+            unseen = lambda: self._unseen(c, t["id"]) or self._wrote_since(c, t["id"], who)     # noqa: E731
+            if not unseen():
                 return False
             with _Tx(c):
-                last = self._unseen(c, t["id"])
+                last = unseen()
                 if last:
                     _event(c, t["id"], who, "seen", {"upto": last})
                 return bool(last)
@@ -2627,6 +2706,43 @@ class Store:
             return False
         finally:
             c.close()
+
+    def check_close(self, ref, actor) -> None:
+        """Raises when an agent would close this task over a message of the human that it has not read; for a caller that writes something first."""
+        c = self._conn()
+        try:
+            self._may_close(c, resolve(c, ref)["id"], actor)
+        finally:
+            c.close()
+
+    @classmethod
+    def _may_close(cls, c, task_id, actor) -> None:
+        if cls._wrote_since(c, task_id, actor):
+            raise ValidationError(f"the human wrote again after you last read this task: read it (`ftask show {task_id} --by {shlex.quote(_actor(actor))}`), answer that too, then close it")
+
+    @staticmethod
+    def _started(c, task_id) -> dict:
+        """{session: detail of its `starting` event} of the agents that starter.py started for this ask."""
+        return {r["session"]: json.loads(r["detail"]) for r in c.execute(
+            "SELECT k.session, s.detail FROM events s JOIN events k ON k.seq=s.seq+1 AND k.task_id=s.task_id WHERE s.task_id=? AND s.kind='starting' "
+            "AND k.kind='taken' AND k.session!=''", (task_id,))}
+
+    @classmethod
+    def _wrote_since(cls, c, task_id, actor):
+        """The seq of their newest message when this agent has read (or confirmed) an earlier one and has not read this one, else None. What
+        it wrote since, a reply or a `handled`, says nothing: it can be about the earlier message, and closing the task on it would leave
+        this one unread for good, with nothing in `ftask unhandled`. Never for whom mark_seen writes nothing down: the human, a person at
+        a terminal, the board and scripts."""
+        who, session = _actor(actor), agent_session()
+        last = c.execute("SELECT MAX(seq) FROM events WHERE task_id=? AND actor='founder' AND kind='message'", (task_id,)).fetchone()[0]
+        if not last or who in ("founder", "cli") or who.startswith(NO_READERS):
+            return None
+        started = cls._started(c, task_id).get(session) if session else None
+        read = [started["upto"]] if started else []
+        read += [json.loads(e["detail"] or "{}").get("upto") or e["seq"] for e in c.execute(
+            "SELECT seq, actor, session, detail FROM events WHERE task_id=? AND (kind='seen' OR (kind='handled' AND seq<?)) AND actor!='founder'", (task_id, last))
+            if _same_agent(session, who, e["session"] or "", e["actor"])]
+        return last if read and max(read) < last else None
 
     @staticmethod
     def _unseen(c, task_id):
@@ -2830,6 +2946,35 @@ class Store:
         finally:
             c.close()
 
+    def edit_pref(self, name, change):
+        """Set a pref to change(what it is now, None when unset), in one transaction."""
+        c = self._conn()
+        try:
+            with _Tx(c):
+                r = c.execute("SELECT value FROM prefs WHERE name=?", (name,)).fetchone()
+                try:
+                    old = json.loads(r["value"]) if r else None
+                except ValueError:
+                    old = None
+                value = change(old)
+                c.execute("INSERT INTO prefs(name, value, at) VALUES (?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value, at=excluded.at",
+                          (name, json.dumps(value, ensure_ascii=False), now()))
+            return value
+        finally:
+            c.close()
+
+    def rev_key(self) -> bytes:
+        """This board's key for redact.step_rev, made once and kept, so a page on air still fits after a restart."""
+        c = self._conn()
+        read = lambda: c.execute("SELECT value FROM prefs WHERE name='rev_key'").fetchone()
+        try:
+            if not read():                                   # only then a write, which waits for other programs
+                with _Tx(c):
+                    c.execute("INSERT OR IGNORE INTO prefs(name, value, at) VALUES ('rev_key',?,?)", (json.dumps(secrets.token_hex(32)), now()))
+            return str(read()["value"]).encode()
+        finally:
+            c.close()
+
     def set_wanted(self, ref, wanted, actor="founder") -> None:
         """The agent, model and effort the human chose for an ask: written by the signed-in board only."""
         if actor != "founder":
@@ -2884,26 +3029,31 @@ class Store:
         in `session`, so no other takes it while the program starts (start_ended frees it). Yes when it is the newest message on an open ask
         and no agent has it: none has taken the ask, read or answered that message, got it from a hook, or been started for it.
         With `session` the caller holds the ask's lock (starter.py), as whoever starts an agent does until that agent has ended. So one started
-        earlier that still seems to have the ask is gone: its starter was ended before it could say so (a restart of the service on Windows)."""
+        earlier that still seems to have the ask is gone: its starter was ended before it could say so (a restart of the service on Windows).
+        And what such an agent only read is not in anybody's hands now, nor is a message it had not read when it answered an earlier one."""
         c = self._conn()
         try:
             with _Tx(c):
                 t = resolve(c, ref)
                 newest = c.execute("SELECT MAX(seq) FROM events WHERE task_id=? AND kind='message' AND actor='founder'", (t["id"],)).fetchone()[0]
                 on = _taken(c, t["id"])
-                gone = session and on and on["session"] and c.execute(
-                    "SELECT s.detail FROM events s JOIN events k ON k.seq=s.seq+1 AND k.task_id=s.task_id WHERE s.task_id=? AND s.kind='starting' AND k.kind='taken' "
-                    "AND k.session=?", (t["id"], on["session"])).fetchone()
-                if gone:
-                    d = json.loads(gone["detail"])
+                ended = self._started(c, t["id"]) if session else {}
+                if on and on["session"] in ended:
+                    d = ended[on["session"]]
                     _event(c, t["id"], "board/start", "released", {"take": on["seq"]})
                     if not on["replied"]:
                         _event(c, t["id"], "board/start", "start-failed", {"text": "%s was started for this and was stopped without an answer." % d["agent"], "upto": d["upto"]})
                     on = None
                 if t["status"] in CLOSED or not is_ask_key(t["key"]) or not seq or newest != seq or (on and on["age"] < TAKEN_S):
                     return False
-                for e in c.execute("SELECT seq, kind, detail FROM events WHERE task_id=? AND seq>? AND actor!='founder'", (t["id"], seq)):
+                read = {s: d["upto"] for s, d in ended.items()}
+                for e in c.execute("SELECT seq, kind, detail, session FROM events WHERE task_id=? AND actor!='founder' ORDER BY seq", (t["id"],)):
                     d = json.loads(e["detail"] or "{}")
+                    if e["session"] in ended and e["kind"] == "seen":
+                        read[e["session"]] = max(read[e["session"]], d["upto"])
+                        continue
+                    if e["seq"] < seq or (e["kind"] == "reply" and read.get(e["session"], seq) < seq):
+                        continue
                     got = (d.get("upto") or e["seq"]) >= seq
                     if (e["kind"] in ("reply", "handled") and not d.get("for")) or (got and (
                             e["kind"] in ("seen", "starting") or (e["kind"] in ("delivered", "routed") and d.get("how") in FINAL_HOWS))):
@@ -3311,8 +3461,8 @@ class Store:
         finally:
             c.close()
 
-    def set_approval(self, ref, index, decision, text=None, actor="founder", seen=None) -> dict:
-        """The human's decision on an approve step: `decision` is as_written (the agent's text, as it is), changed (their
+    def set_approval(self, ref, index, decision, text=None, actor="founder", seen=None, files=None) -> dict:
+        """The human's decision on an approve step (`files`: the ids of the agent's files that the page showed with it): `decision` is as_written (the agent's text, as it is), changed (their
         own edited `text`) or refused (do not send), or "clear" (undo: the step is open again). Stored with the answer:
         the decision, the approved text (the original or their edit, never overwriting the step's `value`), its SHA-256, the
         time and the seq of the `answer` event it wrote. Only the human decides: the board is the one caller (the CLI has
@@ -3334,6 +3484,9 @@ class Store:
                 step = shown_step(steps, index, seen if decision != "clear" else None, "approve")
                 if not step.get("approve"):
                     raise ValidationError(f"step {index + 1} is not an approve step")
+                if files is not None and decision != "clear" and set(files) != {
+                        r[0] for r in c.execute("SELECT id FROM files WHERE task_id=? AND direction='agent'", (t["id"],))}:
+                    raise ValidationError("the agent changed the files on this task after you opened it, so nothing was saved: look at them, then decide")
                 answers = json.loads(t["answers"])
                 done = json.loads(t["steps_done"])
                 cur = answers.get(str(index))
@@ -3615,6 +3768,8 @@ class Store:
                         c.execute("DELETE FROM files WHERE id=?", (old["id"],))
                         _event(c, t["id"], by, "detached", {"file_id": old["id"], "name": old["name"],
                                                           "reason": "replaced"}, ts)
+                    if direction == "agent" and any(old["sha256"] != sha for old in removed):
+                        self._file_changed(c, t["id"], ts)
                     row = c.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
                     d = file_to_dict(row, _root(c), t["key"])
                     _event(c, t["id"], by, "upload" if direction == "founder" else "attached",
@@ -3681,6 +3836,8 @@ class Store:
                 ts = now()
                 _event(c, r["task_id"], actor, "detached",
                        {"file_id": file_id, "name": r["name"], "direction": r["direction"], "size": r["size"]}, ts)
+                if r["direction"] == "agent":
+                    self._file_changed(c, r["task_id"], ts)
                 c.execute("UPDATE tasks SET updated_at=? WHERE id=?", (ts, r["task_id"]))
                 if osdep.WINDOWS:                     # there it can be refused, and then its record must stay
                     try:

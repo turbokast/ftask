@@ -139,6 +139,42 @@ def _locked(path, until):
         yield f
 
 
+def _born(pid) -> str:
+    """When the process with this number was started, "" when there is none: with it, a number given out again is not taken for the old one."""
+    try:
+        out = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True, text=True, env=dict(os.environ, LC_ALL="C")).stdout.split(None, 1)
+    except OSError:
+        return ""
+    return out[1].strip() if len(out) == 2 and not out[0].startswith("Z") else ""
+
+
+def _write_down(lock, d) -> None:
+    lock.seek(0)
+    lock.truncate()
+    lock.write(json.dumps(d).encode() if d else b"")
+    lock.flush()
+
+
+def _outlived(lock, until) -> bool:
+    """Wait for an agent that is still at work although its starter was killed outright, and end it when its time is up. False: it is still
+    there at `until`. Not on Windows, where it ends with its starter."""
+    try:
+        d = {} if osdep.WINDOWS else json.loads(lock.read() or b"{}")
+        pid, born, ends = d.get("pid"), d.get("born"), d.get("ends", 0)
+    except ValueError:                                          # killed while it wrote this down
+        return True
+    while pid and born and _born(pid) == born:
+        if time.monotonic() >= until:
+            return False
+        if time.time() >= ends:
+            try:
+                os.killpg(pid, signal.SIGTERM if time.time() < ends + 5 else signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(1)
+    return True
+
+
 @contextmanager
 def _slot(folder, until):
     """One of MAX_AT_ONCE places."""
@@ -165,7 +201,7 @@ def run(db_path, ref, seq, grace=None) -> str:
     folder.mkdir(mode=0o700, exist_ok=True)
     until = time.monotonic() + WAIT_FOR_SLOT_S
     with _locked(folder / (t["id"] + ".lock"), until) as mine, _slot(folder, until) as slot:
-        if mine is None or not slot:
+        if mine is None or not slot or not _outlived(mine, until):
             return "gave up: other agents were still running"
         t, cfg = store.get(ref), config(db_path)             # looked at only now: it may have been switched off, or an agent have taken it, meanwhile
         name = which(cfg, t.get("wanted"))
@@ -175,7 +211,7 @@ def run(db_path, ref, seq, grace=None) -> str:
         if not store.start_claim(t["id"], seq, name, by, session):
             return "not needed: an agent has it or was started for it, they wrote again, or it is closed"
         try:
-            return _start(store, t, name, cfg["agents"][name], folder, seq, session)
+            return _start(store, t, name, cfg["agents"][name], folder, seq, session, mine)
         except BaseException:
             _patiently(store.start_ended, t["id"], seq, session)       # whatever it was, nobody is on it now
             raise
@@ -264,7 +300,9 @@ def _told_to_stop():
             signal.signal(sig, h)
 
 
-def _start(store, t, name, agent, folder, seq, session) -> str:
+def _start(store, t, name, agent, folder, seq, session, lock) -> str:
+    """`lock` is the ask's lock file. Which agent runs is written in it: it lives on when this process is killed outright (not on Windows),
+    and nobody is started beside it (_outlived; Store.start_claim takes it that an agent started earlier is gone)."""
     cmd = argv(agent["command"], t.get("wanted"), PROMPT.replace("{id}", t["id"]).replace("{by}", _name(name)))
     env = _child_env(store, name, session)
     log, where = folder / ("%s-%d.log" % (t["id"], seq)), Path(agent["folder"])
@@ -289,6 +327,8 @@ def _start(store, t, name, agent, folder, seq, session) -> str:
             with open(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | osdep.O_BINARY, 0o600), "wb") as out:
                 p = subprocess.Popen([exe, *cmd[1:]], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env, cwd=str(where),
                                      close_fds=True, **osdep.own_group())
+            if not osdep.WINDOWS:
+                _write_down(lock, {"pid": p.pid, "born": _born(p.pid), "ends": time.time() + agent["minutes"] * 60})
             arm()
             try:
                 store.record_delivery(t["id"], "responder", seq, actor=ACTOR)
@@ -308,5 +348,7 @@ def _start(store, t, name, agent, folder, seq, session) -> str:
         finally:                                                # whatever went wrong above, no agent is left running that nobody looks after
             if p is not None:
                 _end(p)
+                if not osdep.WINDOWS:
+                    _write_down(lock, None)
                 ended("" if _patiently(store.answered, t["id"], seq) else "%s was started for this and %s without an answer. Its output is in %s." % (name, said, log))
     return "%s %s" % (name, said)

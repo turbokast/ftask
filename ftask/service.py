@@ -19,6 +19,7 @@ from .store import FtaskError, ValidationError
 
 UNIT_NAME = "ftask.service"
 LAUNCHD_LABEL = "ftask.serve"
+START_WAIT_S = 30
 RUN_KEY, RUN_NAME = r"Software\Microsoft\Windows\CurrentVersion\Run", "ftask"
 
 
@@ -173,14 +174,13 @@ def _stop_background() -> bool:
     return bool(pid)
 
 
-def _answers(host: str, port: int) -> bool:
-    import socket
-    where = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-    try:
-        with socket.create_connection((where, port), timeout=1):
-            return True
+def _start_background():
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, cwd=str(Path.home()))
+    flags = osdep.NO_WINDOW | osdep.NEW_GROUP
+    try:        # out of the job of the terminal or agent that runs this, which may end everything in it when it closes
+        return subprocess.Popen(background_argv(), creationflags=flags | osdep.BREAKAWAY, **kw)
     except OSError:
-        return False
+        return subprocess.Popen(background_argv(), creationflags=flags, **kw)
 
 
 def _install_windows(host, port, print_only, start, allow_hosts) -> int:
@@ -197,30 +197,21 @@ def _install_windows(host, port, print_only, start, allow_hosts) -> int:
     if len(entry) > 260:        # Windows runs no longer one
         raise FtaskError(f"the path of this Python is too long for a start-up entry: {entry}")
     if start:
-        end = time.monotonic() + (10 if _stop_background() else 0)
-        while _answers(host, port) and time.monotonic() < end:        # Windows closes the old board's port a moment later
-            time.sleep(0.2)
-        if _answers(host, port):
-            raise FtaskError(f"something already listens on {host}:{port}: stop that `ftask serve` first, or choose another --port")
+        ours = _stop_background()
+        taken = _in_the_way(host, port, 10 if ours else 0)        # Windows closes the old board's port a moment later
+        if taken:
+            if ours:        # its settings are still as they were
+                _start_background()
+            _refuse_taken(taken, port)
     _write_json(_settings_file(), conf)
     _run_entry(entry)
     print(f"added ftask to your start-up apps (log: {paths.data_dir() / 'serve.log'})")
     if not start:
         print("not started (--no-start); it starts when you next sign in to Windows")
         return 0
-    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, cwd=str(Path.home()))
-    flags = osdep.NO_WINDOW | osdep.NEW_GROUP
-    try:        # out of the job of the terminal or agent that runs this, which may end everything in it when it closes
-        proc = subprocess.Popen(background_argv(), creationflags=flags | osdep.BREAKAWAY, **kw)
-    except OSError:
-        proc = subprocess.Popen(background_argv(), creationflags=flags, **kw)
-    end = time.monotonic() + 30
-    while time.monotonic() < end and proc.poll() is None:
-        if _answers(host, port):
-            print(f"running: http://{host}:{port}")
-            return 0
-        time.sleep(0.2)
-    raise FtaskError(f"the board did not start; see {paths.data_dir() / 'serve.log'}")
+    proc = _start_background()
+    _wait_until_up(host, port, str(paths.data_dir() / "serve.log"), lambda: proc.poll() is None)
+    return 0
 
 
 def run_background() -> int:
@@ -280,6 +271,55 @@ def _status_windows() -> int:
 
 # ---------------------------------------------------------------- all systems
 
+def _answers(host: str, port: int) -> bool:
+    import socket
+    where = {"0.0.0.0": "127.0.0.1", "": "127.0.0.1", "localhost": "127.0.0.1", "::": "::1"}.get(host, host)
+    try:
+        with socket.create_connection((where, port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _in_the_way(host: str, port: int, wait_s: float = 0) -> str:
+    """The first address the board needs on which something listens already ('' when they are free): the board holds both addresses of
+    localhost and does not start without them (server.other_side). `wait_s`: how long an old board of ours may take to let go."""
+    from .server import OTHER_LOCALHOST
+    end = time.monotonic() + wait_s
+    while True:
+        taken = next((a for a in (host, OTHER_LOCALHOST.get(host)) if a is not None and _answers(a, port)), None)
+        if taken is None:
+            return ""
+        if time.monotonic() >= end:
+            return f"[{taken}]:{port}" if ":" in taken else f"{taken or '0.0.0.0'}:{port}"
+        time.sleep(0.2)
+
+
+def _refuse_taken(at: str, port: int):
+    raise FtaskError(f"something already listens on {at}, so the board could not start there. Is it your own `ftask serve`? Stop it, then run this "
+                     f"again. If you are not sure what it is, do not open http://localhost:{port}: choose another port with --port")
+
+
+def _served_at(content: str, manager: str):
+    """(host, port) from an installed file, None when it cannot be read."""
+    import re
+    args = re.findall(r"<string>(.*?)</string>" if manager == "launchd" else r"\S+", content)
+    try:
+        return args[args.index("--host") + 1], int(args[args.index("--port") + 1])
+    except (ValueError, IndexError):
+        return None
+
+
+def _wait_until_up(host: str, port: int, log: str, alive=lambda: True) -> None:
+    end = time.monotonic() + START_WAIT_S
+    while time.monotonic() < end and alive():
+        if _answers(host, port):
+            print(f"running: http://{'[%s]' % host if ':' in host else host}:{port}")
+            return
+        time.sleep(0.2)
+    raise FtaskError(f"the board did not start; see {log}")
+
+
 def install(manager: str, host: str, port: int, print_only: bool, start: bool, allow_hosts=()) -> int:
     if manager == "windows":
         return _install_windows(host, port, print_only, start, allow_hosts)
@@ -291,23 +331,70 @@ def install(manager: str, host: str, port: int, print_only: bool, start: bool, a
         print(f"# would write {target}")
         sys.stdout.write(text)
         return 0
-    target.parent.mkdir(parents=True, exist_ok=True)
+    domain = f"gui/{os.getuid()}"
+    program = "systemctl" if manager == "systemd" else "launchctl"
+    if start and not shutil.which(program):     # before anything is written: a file left behind would start nothing
+        raise FtaskError(f"{program} not found, so nothing here can keep the board running (a container, or WSL without systemd?). "
+                         "Nothing was written. Run `ftask serve` yourself and leave it running. (Another manager: see --manager)")
     if manager == "launchd":
-        paths.data_dir().mkdir(parents=True, exist_ok=True)
-    target.write_text(text)
-    print(f"wrote {target}")
-    if not start:
-        print("not started (--no-start)")
-        return 0
-    if manager == "systemd":
-        _run(["systemctl", "--user", "daemon-reload"])
-        _run(["systemctl", "--user", "enable", "--now", UNIT_NAME])
-        _run(["systemctl", "--user", "restart", UNIT_NAME])
+        log = str(paths.data_dir() / "serve.log")
     else:
-        domain = f"gui/{os.getuid()}"
-        _run(["launchctl", "bootout", f"{domain}/{LAUNCHD_LABEL}"], check=False)
-        _run(["launchctl", "bootstrap", domain, str(target)])
-    print(f"running: http://{host}:{port}")
+        log = f"`journalctl --user -u {UNIT_NAME}`"
+
+    def write(content):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if manager == "launchd":
+            paths.data_dir().mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+
+    if not start:
+        write(text)
+        print(f"wrote {target}\nnot started (--no-start)")
+        return 0
+
+    def stop() -> bool:
+        if manager == "launchd":
+            return _run(["launchctl", "bootout", f"{domain}/{LAUNCHD_LABEL}"], check=False).returncode == 0
+        ours = _run(["systemctl", "--user", "is-active", UNIT_NAME], check=False).returncode == 0
+        if ours:
+            _run(["systemctl", "--user", "stop", UNIT_NAME])
+        return ours
+
+    before = target.read_text() if target.exists() else None
+    ours = stop()       # an older board of this service has the port: it goes first, and comes back when the new one cannot take its place
+    try:
+        taken = _in_the_way(host, port, 10 if ours else 0)
+        if taken:
+            _refuse_taken(taken, port)
+        write(text)
+        print(f"wrote {target}")
+        if manager == "systemd":
+            _run(["systemctl", "--user", "daemon-reload"])
+            _run(["systemctl", "--user", "enable", "--now", UNIT_NAME])
+            _run(["systemctl", "--user", "restart", UNIT_NAME])
+        else:
+            _run(["launchctl", "bootstrap", domain, str(target)])
+        _wait_until_up(host, port, log)
+    except (FtaskError, OSError) as e:
+        why = str(e)
+        if ours and before is not None:
+            try:
+                stop()
+                if not target.exists() or target.read_text() != before:
+                    write(before)
+                if manager == "systemd":
+                    _run(["systemctl", "--user", "daemon-reload"], check=False)
+                    _run(["systemctl", "--user", "start", UNIT_NAME])
+                else:
+                    _run(["launchctl", "bootstrap", domain, str(target)])
+                at, end = _served_at(before, manager), time.monotonic() + START_WAIT_S
+                while at and not (up := _answers(*at)) and time.monotonic() < end:
+                    time.sleep(0.2)
+                why += ("\nThe board you had runs again, with its old settings." if at and up else
+                        f"\nThe board you had was asked to start again, but it does not answer yet; see {log}")
+            except (FtaskError, OSError) as e2:
+                why += f"\nThe board you had could not be started again: {e2}"
+        raise FtaskError(why)
     return 0
 
 

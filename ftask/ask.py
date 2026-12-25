@@ -38,7 +38,7 @@ from . import osdep
 from . import lines as ln
 from . import redact, routing
 from . import store as st
-from . import paths, settings
+from . import paths, settings, yours
 
 def key_prefix() -> str:
     """The key prefix of an ask (settings.json `ask_key_prefix`, default `ask/`)."""
@@ -469,6 +469,8 @@ CSS = """
 .ask .addf input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .ask .addf:focus-within { outline: 3px solid var(--focus); outline-offset: 2px; }
 .ask .chosen { flex: 1 0 100%; margin: 0; font-size: var(--t-sm); color: var(--ink-2); overflow-wrap: anywhere; }
+.ask .chosen span { display: block; }
+.pf-main .ask .chosen button { min-height: 44px; padding: 0 8px; border: 0; background: none; color: var(--ink); font: inherit; text-decoration: underline; cursor: pointer; }
 .pf-main .ask button.pri { min-height: 48px; padding: 8px 28px; }
 .ask .err { margin: 0 0 var(--s3); padding: 12px 14px; border-radius: var(--r2); background: var(--hot-soft); color: var(--hot); font-weight: 600; }
 .ask .tip { margin: 0 0 var(--s3); color: var(--ink-2); font-size: var(--t-sm); }
@@ -520,7 +522,8 @@ CSS = """
 .pf-main .ask .files { list-style: none; padding: 0; margin: 0 0 var(--s4); font-size: var(--t-sm); } .ask .files a { display: inline-flex; min-height: 44px; align-items: center; overflow-wrap: anywhere; }
 .pf-main .ask h1.small { font-size: 1.5rem; line-height: 1.25; margin: 6px 0; overflow-wrap: anywhere; }
 .pf-main .ask .up { display: inline-flex; align-items: center; min-height: 44px; font-weight: 600; text-decoration: none; }
-@media (max-width: 639px) { .pf-main .ask button.pri { flex: 1 0 100%; } .ask .reply-form .addf { flex: 0 0 auto; } .pf-main .ask .reply-form button.pri { flex: 1 1 0; } }
+.pf-main .ask #live > .empty { padding: 0; margin: 0; }
+@media (max-width: 639px) { .ask .addf { flex: 0 0 auto; } .pf-main .ask button.pri { flex: 1 1 8rem; } }
 """
 
 # Live updates, the draft kept on this device, and one press of Send. The page works without it (plain form posts).
@@ -540,8 +543,18 @@ JS = r"""
     if (ta.value) grow();
     ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); } });
     const pick = form.querySelector('input[type=file]'), chosen = form.querySelector('.chosen');
-    const names = () => { chosen.textContent = [...pick.files].map(f => f.name).join(', '); chosen.hidden = !pick.files.length; };
-    pick.addEventListener('change', names); names();
+    let kept = [...pick.files];                                  // a second pick adds to the first: a browser alone would forget the first
+    const names = () => { chosen.replaceChildren(...kept.map((f, i) => {
+      const s = document.createElement('span'), b = document.createElement('button');
+      b.type = 'button'; b.textContent = 'Remove'; b.setAttribute('aria-label', 'Remove ' + f.name);
+      b.addEventListener('click', () => { kept.splice(i, 1); put(); pick.focus(); });
+      s.append(f.name + ' ', b); return s; })); chosen.hidden = !kept.length; };
+    const put = () => { const d = new DataTransfer(); kept.forEach(f => d.items.add(f)); pick.files = d.files; names(); };
+    pick.addEventListener('change', () => {
+      for (const f of pick.files) if (!kept.some(k => k.name === f.name && k.size === f.size && k.lastModified === f.lastModified)) kept.push(f);
+      put();
+    });
+    names();
     form.addEventListener('submit', e => {
       const files = [...form.querySelector('input[type=file]').files], size = files.reduce((n, f) => n + f.size, 0), err = $('form-err');
       let msg = '';
@@ -586,6 +599,9 @@ JS = r"""
     timer = setTimeout(tick, Date.now() - t0 < 300000 ? 3000 : 10000);
   };
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { tick(); read(); } });
+  // the board in another tab raises no alert for an ask that is on the screen here (ui.html, tell)
+  const here = () => { if (!document.hidden && document.hasFocus()) try { localStorage.setItem('ftask_here', JSON.stringify(['ask', Date.now(), 1])); } catch (e) {} };
+  here(); setInterval(here, 1500); addEventListener('focus', here);
   // open at the newest message: the first reply they have not read yet, else the last message of the thread
   const fresh = live.querySelector('.thread .is-new') || [...live.querySelectorAll('.thread li')].pop();
   if (fresh) fresh.scrollIntoView({ block: 'start' });
@@ -662,11 +678,11 @@ def who_fields(store, who="", model="", effort="") -> str:
     opt = lambda v, label: '<option value="%s"%s>%s</option>' % (_esc(v), " selected" if v == who else "", _esc(label))  # noqa: E731
     kinds = "".join(opt("kind:" + r["kind"], "%s: %s" % (r["kind"], routing.short(r))) for r in d["kinds"])
     return ('<div class="opts"><label class="fld"><span>Who does it</span><select name="who"><option value="">Default</option>%s<optgroup label="Agent">%s</optgroup></select></label></div>'
-            '<details class="more"%s><summary>Model and effort</summary><div class="opts"><label class="fld"><span>Model</span>'
+            '<details class="more"%s><summary>Model, effort and defaults</summary><div class="opts"><label class="fld"><span>Model</span>'
             '<input name="model" value="%s" maxlength="60" placeholder="Its own default" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></label>'
             '<label class="fld"><span>Effort</span><select name="effort">%s</select></label></div>'
-            '<p class="tip">Your agent is told. A window that is already open cannot change its model.</p></details>'
-            '<p class="tip"><a href="/x/ask/defaults">%s</a></p>') % (
+            '<p class="tip">Your agent is told. A window that is already open cannot change its model.</p>'
+            '<p class="tip"><a href="/x/ask/defaults">%s</a></p></details>') % (
         '<optgroup label="Kind of work">%s</optgroup>' % kinds if kinds else "", "".join(opt("agent:" + a, a) for a in d["agents"]),
         " open" if model or effort else "", _esc(model), _effort_options(effort), "Change your defaults" if kinds else "Set a default agent for each kind of work")
 
@@ -686,7 +702,13 @@ def _posted(one) -> dict:
 
 
 def save_defaults(store, one) -> dict:
-    return routing.save(store, **_posted(one))
+    d = _posted(one)
+    if d["open_on"] == "yours":          # set with Make it yours, and left as it is
+        d["open_on"] = routing.defaults(store)["open_on"]
+        return routing.save(store, **d)
+    saved = routing.save(store, **d)
+    yours.set_open_on(store, d["open_on"])
+    return saved
 
 
 def defaults_page(store, token, one=None, error="", saved=False) -> str:
@@ -694,6 +716,8 @@ def defaults_page(store, token, one=None, error="", saved=False) -> str:
     d = _posted(one) if one else routing.defaults(store)
     rows = [r for r in d["kinds"] if any(r.values())] if one else _rows_of(d)
     names = d["agents"] + [r["agent"] for r in rows if r["agent"] and r["agent"] not in d["agents"]]
+    own = yours.record(store)["now"].get("open_on")
+    opens = '<option value="yours"%s>%s</option>' % (" selected" if not one or d["open_on"] == "yours" else "", _esc(yours.PAGES.get(own, own))) if own else ""
     out = []
     for i, r in enumerate(rows):
         agents = '<option value="">Any agent</option>' + "".join('<option%s>%s</option>' % (" selected" if a == r["agent"] else "", _esc(a)) for a in names)
@@ -707,10 +731,11 @@ def defaults_page(store, token, one=None, error="", saved=False) -> str:
             'read this with every ask. It asks them; it cannot start one or stop one.</p>%s<form method="post" action="/x/ask/defaults"><input type="hidden" name="_ftoken" value="%s">%s'
             '<label class="fld"><span>Your agents, with commas between</span><input name="agents" value="%s"></label>'
             '<label class="tick"><input type="checkbox" name="handover" value="1"%s><span>An agent may hand an ask to the one you wanted, if it can start it</span></label>'
-            '<label class="fld"><span>The board opens on</span><select name="open_on"><option value="todo">To do</option><option value="ask"%s>Ask</option></select></label>'
+            '<label class="fld"><span>The board opens on</span><select name="open_on">%s</select></label>'
             '<div class="opts"><button class="pri" type="submit">Save</button></div></form>'
             % ('<p class="err" role="alert">%s</p>' % _esc(error) if error else '<p class="ok" role="status">Saved.</p>' if saved else "", token, "".join(out),
-               _esc(", ".join(d["agents"])), " checked" if d["handover"] else "", " selected" if d["open_on"] == "ask" else ""))
+               _esc(", ".join(d["agents"])), " checked" if d["handover"] else "", opens + "".join('<option value="%s"%s>%s</option>' % (k, " selected" if d["open_on"] == k and (one or not own) else "", v)
+                                                                                       for k, v in (("todo", "To do"), ("ask", "Ask")) if k != own)))
     return ("<!doctype html><html><head><title>Your defaults</title><style>%s</style></head><body><div class=\"ask\">%s</div></body></html>" % (CSS, body))
 
 

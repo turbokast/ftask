@@ -121,13 +121,15 @@ OWNER_ENV = {  # environment variables the agent tools set themselves, which ide
 OWNER_PREFIX = "FTASK_OWNER_"   # your own: FTASK_OWNER_PANE=... is passed to your hooks as owner["pane"]
 
 
-def owner_context() -> dict:
+def owner_context(db_path=None) -> dict:
     """Where the current (agent-side) ftask command runs from; {} when nothing identifies an agent. Besides the agent
     tools' own variables, every FTASK_OWNER_<NAME> variable is kept as <name>, so a push hook can find its way back to the
     agent (a terminal pane, a socket, a chat thread) without ftask knowing what it is."""
     ctx = {k: os.environ[v] for k, v in OWNER_ENV.items() if os.environ.get(v)}
     ctx.update({v[len(OWNER_PREFIX):].lower(): os.environ[v] for v in sorted(os.environ)
                 if v.startswith(OWNER_PREFIX) and len(v) > len(OWNER_PREFIX) and os.environ[v]})
+    from . import tmux
+    ctx.update(tmux.here(db_path) if db_path else {})      # the pane, when an agent in one runs this
     if not ctx:
         return {}
     try:
@@ -146,9 +148,6 @@ def unattended() -> tuple:
 
 def record_owners(conn, rows) -> None:
     """Remember the agent context of the last agent-side event on each task (best effort)."""
-    ctx = owner_context()
-    if not ctx:
-        return
     from .store import now
     # "backfill" (ftask backfill-lines) labels thousands of old tasks in one go: it must not make whoever ran it their owner
     # a `used` event (an agent says it sent the text the human approved) is bookkeeping: the agent that sends is not thereby the task's owner
@@ -157,7 +156,8 @@ def record_owners(conn, rows) -> None:
     # so a human reply keeps going to the interactive session that last worked the task (or the responder when none)
     tids = sorted({r["task_id"] for r in rows if r["actor"] not in (FOUNDER, "backfill")
                    and not str(r["actor"] or "").startswith(unattended()) and r["kind"] not in ("used", "released", "seen")})
-    if not tids:
+    ctx = owner_context(conn.db_path) if tids else {}
+    if not ctx:
         return
     blob = json.dumps(ctx, ensure_ascii=False)
     try:
@@ -192,6 +192,8 @@ def after_commit(conn, seqs) -> None:
             todo.append(r["seq"])
     if todo:
         spawn_runner(db_path, todo)
+    from . import tmux
+    tmux.after_commit(conn, rows)
 
 
 def spawn_runner(db_path, seqs) -> None:

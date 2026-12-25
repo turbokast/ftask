@@ -63,6 +63,14 @@ class FirstUseTests(CardCase):
         self.assertEqual(self.ev(tab, "(() => { const a = document.querySelector('.step-link a'); return [a.textContent, a.getAttribute('href'), a.target]; })()"),
                          ["Call +441632960123", "tel:+441632960123", ""])
 
+    def test_a_link_to_a_page_of_the_board_has_its_name_and_opens_here(self):
+        self.store.upsert({"project": "Web", "title": "Look at your asks", "key": "t/own", "steps": [{"text": "Open it", "link": "/x/ask"}]}, actor="t/agent")
+        tab, _ = self.open("#task=t/own")
+        self.assertEqual(self.ev(tab, "(() => { const a = document.querySelector('.step-link a'); return [a.textContent, a.getAttribute('href'), a.target]; })()"),
+                         ["Open Ask", "/x/ask", ""])
+        self.ev(tab, "document.querySelector('.step-link a').click(); true")
+        self.until(tab, "location.pathname === '/x/ask' && !!document.querySelector('textarea[name=text]')")
+
     def test_large_text_on_a_small_phone_cuts_nothing_off(self):
         self.board()
         tab, _ = self.open("#task=t/a", width=320, height=568)

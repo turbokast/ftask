@@ -78,7 +78,7 @@ class HttpTests(TempDbCase):
     # ---- writes ----
     def test_step_note_status_flow_and_version_bump(self):
         v0 = self.store.version()
-        s, _, raw = self.post(f"/api/tasks/{self.t['id']}/step", {"index": 1, "done": True})
+        s, _, raw = self.post(f"/api/tasks/{self.t['id']}/step", {"seen": self.t["steps"][1], "index": 1, "done": True})
         self.assertEqual(s, 200, raw)
         self.assertEqual(json.loads(raw)["task"]["steps_done"], [1])
         s, _, raw = self.post(f"/api/tasks/{self.t['id']}/note", {"note": "line1\nline2"})

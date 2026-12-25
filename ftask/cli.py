@@ -18,6 +18,7 @@ from . import files as fs
 from . import lines as ln
 from . import osdep, routing, settings
 from . import store as st
+from . import yours
 
 PROG = "ftask"
 
@@ -202,6 +203,10 @@ def cmd_add(store, args):
         elif r["reopened"]:
             extra = " (reopened)"
         print(f"{r['action']} {t['id']}{label}{extra}")
+        for p in r.get("left_out", []):
+            at = f" --step {p['step']}" if p["step"] and p["step"] <= len(t["steps"]) else ""
+            print(f"{PROG}: warning: not attached, the task is closed: {p['path']} (`{PROG} attach {t['id']} PATH{at}` adds a file to it all the same)",
+                  file=sys.stderr)
         for a in r.get("attached", []):
             f = a["file"]
             print(f"  attached #{f['id']} {f['name']} ({fs.format_size(f['size'])}) -> {f['path']}"
@@ -371,7 +376,7 @@ def _fmt_task(t, events):
                          + (f", subject {s['subject']!r}" if s.get("subject") else "")
                          + (f", not before {s['not_before']}" if s.get("not_before") else "") + ":")
                 L.append("       decision: " + {"as_written": "approved as written", "changed": "approved with their changes (see `ftask approved`)",
-                                                "refused": "NOT to be sent", "stale": "withdrawn: the text or link changed, or the task was cancelled, after they decided",
+                                                "refused": "NOT to be sent", "stale": "withdrawn: the text, link or a file changed, or the task was cancelled, after they decided",
                                                 "pending": "waiting for them"}.get(dec, str(dec)))
             if s.get("upload"):
                 L.append("       file wanted: " + (s.get("label") or "a file")
@@ -474,6 +479,7 @@ def _evidence_check(store, args, actor):
     ev = (getattr(args, "evidence", None) or "").strip()
     t = store.get(args.ref)
     if ev:
+        store.check_close(t["id"], actor)
         stamp = datetime.now().strftime("%d %b %H:%M")
         line = f"{stamp} evidence ({actor}): {ev}"
         store.add_to_note(t["id"], line, actor=actor)
@@ -661,6 +667,7 @@ def cmd_agent(store, args):
         t = store.get(args.ref)
         if not st.is_agent_task(t):
             raise st.ValidationError(f"{args.ref} is a human task; drop is for agent tasks")
+        store.check_close(t["id"], actor)
         store.add_to_note(t["id"], f"Dropped by {actor}: {args.reason}", actor=actor)
         store.set_status(t["id"], "cancelled", actor=actor)
         if not args.quiet:
@@ -729,10 +736,37 @@ def cmd_take(store, args):
     return 0
 
 
+def cmd_yours(store, args):
+    if args.json is None and not args.original:
+        print(json.dumps(yours.for_agents(store), ensure_ascii=False, indent=1))
+        return 0
+    changes, why = {}, args.why or ""
+    if args.json is not None:
+        try:
+            changes = json.loads(sys.stdin.read() if args.json == "-" else args.json)
+        except ValueError as e:
+            raise UsageError(f"--json is not valid JSON: {e}") from None
+        if not isinstance(changes, dict):
+            raise UsageError("--json must be one object")
+        why = changes.pop("why", "") or why
+    r = yours.propose(store, changes, why, _actor(args), original=args.original)
+    for w in r["would_change"]:
+        print(f"  {w['what']}: {w['text']}")
+    print(f"{r['task']['id']} asks the human, with a preview. Nothing has changed yet: `{PROG} wait {r['task']['id']} --for done`")
+    return 0
+
+
 def cmd_start_agent(store, args):
     from . import starter
     t = store.get(args.ref)
     starter.hooks._log(store.path, f"{st.now()} start-agent task={t['id']} seq={args.seq}: {starter.run(store.path, t['id'], args.seq)}")
+    return 0
+
+
+def cmd_wake_tmux(store, args):
+    from . import tmux
+    said = tmux.run(store.path, args.ref, args.seq)
+    tmux.hooks._log(store.path, f"{st.now()} wake-tmux task={args.ref} seq={args.seq}: {said}")
     return 0
 
 
@@ -996,7 +1030,7 @@ def cmd_budget(store, args):
 
 def _decision_text(info) -> str:
     return {"as_written": "approved as written", "changed": "approved with their changes", "refused": "NOT to be sent (refused)",
-            "pending": "not decided yet", "stale": "withdrawn: the text or link changed, or the task was cancelled, after they decided"}.get(info["decision"], info["decision"])
+            "pending": "not decided yet", "stale": "withdrawn: the text, link or a file changed, or the task was cancelled, after they decided"}.get(info["decision"], info["decision"])
 
 
 def _not_ready_reason(info) -> str:
@@ -1095,6 +1129,8 @@ def cmd_backfill_lines(store, args):
 
 def cmd_serve(store, args):
     from . import server
+    if args.db:
+        os.environ["FTASK_DB"] = str(store.path)      # a page of the human's own that runs `ftask` reads this board, not the default one
     return server.serve(store.path, args.host, args.port, allow_hosts=args.allow_host,
                         max_upload=int(args.max_upload_gb * 1024 ** 3) if args.max_upload_gb else None)
 
@@ -1350,6 +1386,7 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
         epilog="examples:\n  ftask show k3m9xq\n  ftask show shop/stripe/webhook --json\n")
     p.add_argument("ref", metavar="ID|KEY")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--by", metavar="LABEL", help="which agent reads it, so that a new message counts as read by you (or set FTASK_BY)")
     p.set_defaults(func=cmd_show)
 
     for name, status, past, hlp in (
@@ -1388,10 +1425,31 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
     p.add_argument("--step", default="", metavar="TEXT", help="what you are doing now, in a few plain words")
     p.set_defaults(func=cmd_take)
 
+    p = sub.add_parser("yours", parents=[by], formatter_class=raw,
+        help="change how the human's board looks and opens, and its saved lists (they get a preview and decide)",
+        description="Without options: how the board is set now. With --json: propose a change. A card with a preview comes up on the board, and "
+                    "nothing changes until the human presses Use it. Each part you give replaces that part:\n"
+                    "  look      device, light or dark\n"
+                    "  colours   {\"light\": {\"background\": \"#rrggbb\", \"accent\": \"#rrggbb\"}, \"dark\": {...}}\n"
+                    "  open_on   todo, waiting, done, ask or the name of a list\n"
+                    "  lists     all their lists: [{\"name\", \"show\": \"todo\", \"projects\": [], \"kinds\": [], \"words\", \"max_minutes\"}]",
+        epilog="examples:\n  ftask yours\n"
+               "  ftask yours --why \"You asked for dark green\" --json '{\"look\": \"dark\", \"colours\": {\"dark\": {\"background\": \"#0a1f14\"}}}'\n"
+               "  ftask yours --why \"You asked for the original back\" --original\n")
+    p.add_argument("--json", metavar="JSON|-", help="the change, or - to read it from stdin")
+    p.add_argument("--why", metavar="TEXT", help="what the human asked for, in one sentence; shown on the card")
+    p.add_argument("--original", action="store_true", help="everything back to the original first")
+    p.set_defaults(func=cmd_yours)
+
     p = sub.add_parser("_start-agent", help=argparse.SUPPRESS)  # internal (starter.py): start an agent for an ask nobody took
     p.add_argument("ref")
     p.add_argument("--seq", type=int, required=True)
     p.set_defaults(func=cmd_start_agent)
+
+    p = sub.add_parser("_wake-tmux", help=argparse.SUPPRESS)  # internal (tmux.py): type a line into the pane of an agent that has stopped
+    p.add_argument("ref")
+    p.add_argument("--seq", type=int, required=True)
+    p.set_defaults(func=cmd_wake_tmux)
 
     p = sub.add_parser("handled", parents=[by], formatter_class=raw,
         help="confirm you acted on the human's close (done/cancelled) or message on a task, and say what you did",

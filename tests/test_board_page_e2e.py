@@ -60,12 +60,32 @@ class CardCase(ChromeCase):
         self.press("document.querySelector(%s)" % json.dumps(selector))
         self.tab.call("Input.insertText", text=text)
 
+    def on_air(self, off=False):
+        self.js("document.documentElement.hasAttribute('data-stream') === %s || document.dispatchEvent(new KeyboardEvent('keydown', "
+                "{altKey: true, shiftKey: true, code: 'KeyS', key: 'S', bubbles: true})), 1" % ("false" if off else "true"))
+        self.until(self.tab, "document.documentElement.hasAttribute('data-stream') === %s && (document.querySelector('.note label') || {textContent: ''}).textContent.startsWith('%s')"
+                   % (("false", "Note for") if off else ("true", "Add to the note")))
+
     def kinds(self, *wanted):
         return [e["kind"] for e in self.store.task_events(self.KEY) if e["actor"] == "founder" and e["kind"] in wanted]
 
 
 class WordsAndDoneTests(CardCase):
     """An agent hears of a card when he closes it (notify-on = close), so whatever he wrote has to be there by then."""
+
+    def test_done_and_cancel_say_so_and_go_on_with_no_hook_set_up(self):
+        """As on a fresh install: nothing tells an agent, and the page has to say what happened all the same."""
+        self.make(key="t/next", title="The next one", priority=200)
+        for word, status, said in (("Mark done", "done", "Done."), ("Cancel task", "cancelled", "Cancelled.")):
+            self.make(key="t/" + status)
+            self.open("t/" + status, script="window.confirm = () => true; window.__said = []; addEventListener('DOMContentLoaded', () => new MutationObserver("
+                      "l => l.forEach(m => __said.push(m.target.textContent))).observe(document.body, {childList: true, subtree: true}));")
+            self.press(self.button(word))
+            self.until(self.tab, "document.querySelector('.card h3').textContent.includes('The next one')", timeout=4)
+            self.assertEqual(self.store.get("t/" + status)["status"], status)
+            words = "\n".join(self.js("__said"))
+            self.assertIn(said, words)
+            self.assertNotIn("Could not", words)
 
     def slow(self, name):
         real = getattr(self.store, name)
@@ -119,6 +139,9 @@ class WordsAndDoneTests(CardCase):
         self.until(self.tab, "/did not send it/.test(%s)" % self.SAID)
         self.assertEqual(self.store.get(self.KEY)["status"], "open")
         self.assertEqual(self.js("document.querySelector('.chat textarea').value"), "wait for my call first")
+        self.js("(e => { e.value = ''; e.dispatchEvent(new Event('input')); })(document.querySelector('.chat textarea'))")
+        self.assertTrue(self.js("document.querySelector('.not-closed').hidden"))       # emptied, as it said: nothing left to say
+        self.type_in(".chat textarea", "wait for my call first")
         self.press(self.button("Send"))
         self.js(self.button("Mark done") + ".click()")             # straight after: the message still arrives first
         helpers.eventually(lambda: self.store.get(self.KEY)["status"] == "done")
@@ -186,6 +209,7 @@ class WordsAndDoneTests(CardCase):
           window.fetch = (u, o) => String(u).startsWith('/api/tasks?') ? new Promise(() => {}) : real(u, o); return true; })()""")
         self.make(ask("Monday", "Tuesday", "Friday"))
         self.press(self.button("Tuesday"))
+        self.until(self.tab, "/Not saved/.test(document.querySelector('.card').textContent)")   # that line moves the button too
         self.press(self.button("Mark done"))
         self.until(self.tab, "/step 1 was not saved .the agent has just changed it/.test(%s)" % self.SAID)
         self.assertEqual(self.store.get(self.KEY)["status"], "open")
@@ -259,6 +283,7 @@ class WordsAndDoneTests(CardCase):
         self.open(self.KEY, self.ASKED)
         ask("Monday", "Tuesday", "Friday")
         self.press(self.button("Tuesday"))
+        self.until(self.tab, "document.querySelectorAll('.choice').length === 3")      # drawn again: a press measured before it misses the button
         self.press(self.button("Mark done"))
         self.until(self.tab, "/step 1 was not saved .the agent has just changed it/.test(%s)" % self.SAID)
         self.assertEqual(self.js("document.querySelectorAll('.choice').length"), 3)
@@ -293,11 +318,6 @@ class WordsAndDoneTests(CardCase):
         self.press(self.button("Mark done"))
         helpers.eventually(lambda: self.store.get(self.KEY)["status"] == "done")
         self.assertEqual(self.store.get(self.KEY)["answers"][0], ["Friday"])
-
-    def on_air(self):
-        self.js("document.documentElement.hasAttribute('data-stream') || document.dispatchEvent(new KeyboardEvent('keydown', "
-                "{altKey: true, shiftKey: true, code: 'KeyS', key: 'S', bubbles: true})), 1")
-        self.until(self.tab, "document.documentElement.hasAttribute('data-stream') && /Add to the note/.test((document.querySelector('.note label') || {}).textContent)")
 
     def lose_the_first_reply(self):
         """The note is stored and the line breaks before the page hears so."""
@@ -339,7 +359,145 @@ class WordsAndDoneTests(CardCase):
         self.tab.call("Input.insertText", text=", then pay")
         self.press(self.button("Mark done"))
         helpers.eventually(lambda: self.store.get(self.KEY)["status"] == "done")
-        self.assertEqual(self.store.get(self.KEY)["note"], "ring first\n, then pay")
+        self.assertEqual(self.store.get(self.KEY)["note"], "ring first, then pay")
+
+    def test_on_air_a_corrected_note_takes_the_place_of_the_one_whose_reply_was_lost_also_after_a_restart(self):
+        self.make()
+        self.store.set_note(self.KEY, "earlier", actor="founder")
+        self.open(self.KEY, self.ASKED)
+        self.on_air()
+        self.lose_the_first_reply()
+        self.type_in(".note textarea", "ring frist")
+        self.press("document.querySelector('.card h3')")
+        self.until(self.tab, "/Not saved/.test(document.querySelector('.note .save-state').textContent)")
+        self.srv.app.store = st.Store(self.db)                     # what a restart does: nothing remembered
+        self.js("(e => { e.focus(); e.value = 'ring first'; e.dispatchEvent(new Event('input')); })(document.querySelector('.note textarea'))")
+        self.press(self.button("Mark done"))
+        helpers.eventually(lambda: self.store.get(self.KEY)["status"] == "done")
+        self.assertEqual(self.store.get(self.KEY)["note"], "earlier\nring first")
+
+    def test_on_air_words_written_on_after_a_refusal_stay_one_line(self):
+        self.make()
+        self.open(self.KEY, self.ASKED)
+        self.on_air()
+        with mock.patch.object(self.store, "set_note", side_effect=st.DatabaseBusy("database is busy")):
+            self.type_in(".note textarea", "pay Sam")
+            self.press("document.querySelector('.card h3')")
+            self.until(self.tab, "/Not saved/.test(document.querySelector('.note .save-state').textContent)")
+        self.js("(e => { e.focus(); e.value += 'my 100'; e.dispatchEvent(new Event('input')); })(document.querySelector('.note textarea'))")
+        self.press(self.button("Mark done"))
+        helpers.eventually(lambda: self.store.get(self.KEY)["status"] == "done")
+        self.assertEqual(self.store.get(self.KEY)["note"], "pay Sammy 100")
+
+    def test_on_air_a_note_whose_reply_was_lost_and_that_was_then_refused_is_stored_once(self):
+        self.make()
+        self.open(self.KEY, self.ASKED)
+        self.on_air()
+        self.lose_the_first_reply()
+        self.type_in(".note textarea", "ring first")
+        leave = lambda said: (self.press("document.querySelector('.card h3')"),
+                              self.until(self.tab, "/%s/.test(document.querySelector('.note .save-state').textContent)" % said))
+        leave("Failed to fetch")
+        with mock.patch.object(self.store, "set_note", side_effect=st.DatabaseBusy("database is busy")):
+            self.js("document.querySelector('.note textarea').focus()")
+            leave("database is busy")
+        self.js("document.querySelector('.note textarea').focus()")
+        leave("Saved")
+        self.assertEqual(self.store.get(self.KEY)["note"], "ring first")
+
+    def test_on_air_a_refused_correction_does_not_block_the_next_one(self):
+        self.make()
+        self.open(self.KEY, self.ASKED)
+        self.on_air()
+        self.lose_the_first_reply()
+        self.type_in(".note textarea", "ring first")
+        for words, said in ((None, "Not saved"), ("x" * 30000, "too long"), ("ring first, then pay", "Saved")):
+            if words:
+                self.js("(e => { e.focus(); e.value = %s; e.dispatchEvent(new Event('input')); })(document.querySelector('.note textarea'))" % json.dumps(words))
+            self.press("document.querySelector('.card h3')")
+            self.until(self.tab, "/%s/.test(document.querySelector('.note .save-state').textContent)" % said)
+        self.assertEqual(self.store.get(self.KEY)["note"], "ring first, then pay")
+
+    def test_done_says_why_when_its_own_try_finds_the_question_changed(self):
+        ask = lambda v: self.make([{"text": "Pay this?", "value": v, "choices": ["Yes", "No"]}])
+        ask("10 pounds")
+        self.open(self.KEY, self.ASKED)
+        with mock.patch.object(self.store, "set_answer", side_effect=st.DatabaseBusy("database is busy")):
+            self.type_in(".q-own input", "yes, go ahead")
+            self.press("document.querySelector('.card h3')")
+            self.until(self.tab, "document.querySelector('.q-own .save-state').textContent === 'Not saved'")
+        ask("1000 pounds")
+        self.js(self.button("Mark done") + ".click()")
+        self.until(self.tab, "/changed the question in step 1/.test(%s)" % self.SAID)
+        self.assertEqual((self.store.get(self.KEY)["status"], self.store.get(self.KEY)["answers"]), ("open", {}))
+
+    def held(self, multi=False):
+        ask = lambda v: self.make([{"text": "Pay this?", "value": v, "choices": ["Yes", "No"], "multi": multi}])
+        ask("10 pounds")
+        self.make(key="t/other")
+        self.open(self.KEY, self.ASKED)
+        self.type_in(".q-own input", "yes, go ahead")
+        ask("1000 pounds")
+        self.press(self.button("Mark done"))
+        self.until(self.tab, "/changed the question in step 1/.test(%s) && !document.querySelector('.choice').disabled" % self.SAID)
+
+    OWN = "((document.querySelector('.q-own input') || {}).value)"
+
+    def test_words_held_for_a_changed_question_are_there_after_leaving_and_a_reload(self):
+        self.held()
+        for go in ("location.hash = '#task=t/other'; 1", "location.reload(); 1"):
+            self.js(go)
+            self.until(self.tab, "document.readyState === 'complete' && !!document.querySelector('.card')")
+            self.js("location.hash = '#task=t/card'; 1")
+            self.until(self.tab, self.OWN + " === 'yes, go ahead'")
+            self.press("document.querySelector('.card h3')")
+            time.sleep(0.4)
+            self.assertEqual(self.store.get(self.KEY)["answers"], {})
+        self.make([{"text": "Something else?", "choices": ["Yes", "No"]}])
+        self.js("location.reload(); 1")
+        self.until(self.tab, "document.readyState === 'complete' && [...document.querySelectorAll('.step-gone pre')].filter(p => p.textContent === 'yes, go ahead').length === 1")
+        self.assertEqual(self.js(self.OWN), "")
+
+    def test_held_words_beside_a_picked_option_say_unsaved_and_go_when_they_are_sent(self):
+        self.held(multi=True)
+        self.js(self.button("Yes") + ".click()")
+        helpers.eventually(lambda: self.store.get(self.KEY)["answers"])
+        self.until(self.tab, "!document.querySelector('.choice').disabled")
+        self.assertRegex(self.js("document.querySelector('.q-own .save-state').textContent"), "^Unsaved")
+        self.js("location.reload(); 1")
+        self.until(self.tab, "document.readyState === 'complete' && " + self.OWN + " === 'yes, go ahead'")
+        self.until(self.tab, "(e => { if (e) e.focus(); return !!e && document.activeElement === e; })(document.querySelector('.q-own input'))")
+        for kind in ("keyDown", "keyUp"):
+            self.tab.call("Input.dispatchKeyEvent", type=kind, key="Enter", code="Enter", windowsVirtualKeyCode=13)
+        helpers.eventually(lambda: self.store.get(self.KEY)["answers"][0] == ["Yes", "yes, go ahead"])
+        self.until(self.tab, "!sessionStorage.getItem('ftask_drafts')")
+
+    def test_the_reason_goes_when_they_have_dealt_with_it(self):
+        self.make()
+        self.make(key="t/other")
+        self.open(self.KEY, self.ASKED)
+        self.type_in(".chat textarea", "Ring me")
+        self.press(self.button("Mark done"))
+        self.until(self.tab, "/did not send it/.test(%s)" % self.SAID)
+        self.js(self.button("Send") + ".click()")
+        self.until(self.tab, "document.querySelector('.chat textarea').value === '' && document.querySelector('.not-closed').hidden")
+        for key in ("t/other", "t/card"):
+            self.js("location.hash = '#task=%s'; 1" % key)
+            self.until(self.tab, "!!document.querySelector('.card[data-id=\"%s\"]')" % self.store.get(key)["id"])
+        self.assertFalse(self.js(self.SAID))
+
+    def test_a_reply_the_page_has_not_shown_yet_keeps_its_badge(self):
+        self.make()
+        self.store.add_message(self.KEY, "is it live")
+        self.store.add_reply(self.KEY, "Building it", actor="p/claude")
+        self.open(self.KEY, "", "document.querySelectorAll('.card .thread .msg.agent').length === 1")
+        # the list is not read again from here on, so the page cannot know about the next reply
+        self.js("(() => { const f = window.fetch; window.fetch = (u, o) => /\\/api\\/(tasks(\\?|$)|version|stream)/.test(String(u)) ? new Promise(() => {}) : f(u, o); return true; })()")
+        self.store.add_reply(self.KEY, "It is live", actor="p/claude")
+        self.js("document.querySelector('.card .badge.reply-new').click(), 1")
+        read = lambda: [e for e in self.store.task_events(self.KEY) if e["kind"] == "read" and not e["detail"].get("opened")]
+        helpers.eventually(read)
+        self.assertEqual(self.store.get(self.KEY)["unread_replies"], 1)
 
     def test_picking_an_option_does_not_send_the_words_typed_before_the_question_changed(self):
         ask = lambda v: self.make([{"text": "Pay which?", "value": v, "choices": ["A", "B"], "multi": True}])
@@ -429,6 +587,25 @@ class CopyAndFilesTests(CardCase):
         self.js(self.button("Mark done") + ".click()")
         helpers.eventually(lambda: self.store.get(self.KEY)["status"] == "done")
 
+    def test_mark_done_works_as_soon_as_the_board_has_the_file(self):
+        self.make()
+        self.open(self.KEY)
+        (self.tmp / "a.txt").write_text("the file")
+        self.js("(() => { const f = window.fetch; window.fetch = async (u, o) => { if (String(u).startsWith('/api/tasks?') && !window.__go) await new Promise(r => setTimeout(r, 4000)); return f(u, o); }; return 1; })()")
+        self.choose(".attach input[type=file]", self.tmp / "a.txt")
+        self.until(self.tab, "document.getElementById('toast').textContent.startsWith('Uploaded')")
+        self.press(self.button("Mark done"))                 # the list is still being read again
+        helpers.eventually(lambda: self.store.get(self.KEY)["status"] == "done")
+
+    def test_a_file_the_board_has_is_not_called_not_uploaded(self):
+        self.make()
+        self.open(self.KEY)
+        (self.tmp / "a.txt").write_text("the file")
+        self.js("(() => { const f = window.fetch; window.fetch = (u, o) => String(u).startsWith('/api/tasks?') && (window.__n = (window.__n || 0) + 1) < 3 ? Promise.reject(new TypeError('offline')) : f(u, o); return 1; })()")
+        self.choose(".attach input[type=file]", self.tmp / "a.txt")
+        self.until(self.tab, "window.__n >= 1 && !!document.querySelector('.frow')")
+        self.assertFalse(self.js("!!document.querySelector('.uprow')"))
+
     def test_an_upload_cancelled_before_its_turn_does_not_hold_the_card_open(self):
         self.make()
         self.open(self.KEY)
@@ -456,8 +633,10 @@ class CopyAndFilesTests(CardCase):
         self.until(self.tab, "!!document.querySelector('.uprow .err')")
         self.assertEqual(self.js("document.querySelector('.uprow .err').textContent"), "Not uploaded: big.bin is 5.0 KB; the limit is 1.0 KB.")
         self.press(self.button("Mark done"))
-        self.until(self.tab, "/a file was not uploaded/.test(%s)" % self.SAID)
+        self.until(self.tab, "/a file was not uploaded .big.bin./.test(%s)" % self.SAID)
         self.assertEqual((self.store.list_files(self.KEY), self.store.get(self.KEY)["status"]), ([], "open"))
+        self.make(why="the agent wrote more")                      # the card is drawn again: the file is still said
+        self.until(self.tab, "/the agent wrote more/.test(document.querySelector('.card').textContent) && document.querySelectorAll('.uprow').length === 1")
         (self.tmp / "small.txt").write_text("ok")                  # another file that is taken does not make this one arrive
         self.choose(".attach input[type=file]", self.tmp / "big.bin", self.tmp / "small.txt")
         self.until(self.tab, "!!document.querySelector('.frow') && document.querySelectorAll('.uprow').length === 2")
@@ -466,6 +645,99 @@ class CopyAndFilesTests(CardCase):
         self.assertEqual(self.store.get(self.KEY)["status"], "open")
         self.press(self.button("Mark done"))
         helpers.eventually(lambda: self.store.get(self.KEY)["status"] == "done")
+
+    def test_a_file_that_failed_off_air_is_not_named_on_air(self):
+        self.make([{"text": "Ring them", "link": "tel:+447700900123"}])
+        self.srv.app.max_upload = 1000
+        self.open(self.KEY, WordsAndDoneTests.ASKED)
+        (self.tmp / "salary-sam.bin").write_bytes(b"x" * 5000)
+        self.choose(".attach input[type=file]", self.tmp / "salary-sam.bin")
+        self.until(self.tab, "!!document.querySelector('.uprow .err')")
+        self.press(self.button("Mark done"))
+        self.until(self.tab, "/was not uploaded .salary-sam.bin./.test(%s)" % self.SAID)
+        self.on_air()
+        self.until(self.tab, "document.querySelectorAll('.uprow .err').length === 1")
+        self.assertNotIn("salary", self.js("document.body.innerText"))
+        self.assertIn("Call (number hidden on stream)", self.js("document.querySelector('.card').innerText"))
+        self.on_air(off=True)
+        self.until(self.tab, "/salary-sam.bin/.test((document.querySelector('.uprow') || {}).textContent)")
+
+    def hold_uploads(self):
+        """An upload waits in the page, at the question how large a file may be, until window.__go()."""
+        self.js("""(() => { const real = window.fetch, held = []; window.__go = () => held.splice(0).forEach(f => f());
+          window.fetch = (u, o) => String(u) === '/api/config' ? new Promise(r => held.push(() => r(real(u, o)))) : real(u, o); return true; })()""")
+
+    def test_a_file_on_its_way_when_streaming_starts_holds_the_card_open_and_is_not_named(self):
+        for size, end in ((5000, "document.querySelectorAll('.uprow .err').length === 1"), (10, "/Uploaded a file/.test(document.getElementById('toast').textContent)")):
+            with self.subTest(size):
+                self.make(key="t/%d" % size)
+                self.srv.app.max_upload = 1000
+                self.open("t/%d" % size, WordsAndDoneTests.ASKED)
+                self.hold_uploads()
+                (self.tmp / "salary-sam.bin").write_bytes(b"x" * size)
+                self.choose(".attach input[type=file]", self.tmp / "salary-sam.bin")
+                self.on_air()
+                self.until(self.tab, "document.querySelectorAll('.uprow progress').length === 1 && /^A file/.test(document.querySelector('.uprow').textContent)")
+                self.press(self.button("Mark done"))
+                self.until(self.tab, "/a file is still uploading/.test(%s)" % self.SAID)
+                self.assertEqual(self.store.get("t/%d" % size)["status"], "open")
+                self.js("window.__go(), 1")
+                self.until(self.tab, end)
+                self.until(self.tab, "document.querySelector('.not-closed').hidden")
+                if size == 5000:
+                    self.assertNotIn("salary", self.js("document.body.innerText"))
+                    self.press(self.button("Mark done"))
+                    self.until(self.tab, "/was not uploaded .A file./.test(%s)" % self.SAID)
+                self.on_air(off=True)                              # the browser remembers it: the next one starts off air
+
+    def test_a_failed_file_goes_with_its_step_and_its_reason_goes_with_it(self):
+        want = {"text": "Your export", "upload": True}
+        self.make([want])
+        self.srv.app.max_upload = 1000
+        self.open(self.KEY, WordsAndDoneTests.ASKED)
+        (self.tmp / "big.bin").write_bytes(b"x" * 5000)
+        self.choose(".attach[data-step='0'] input[type=file]", self.tmp / "big.bin")
+        self.until(self.tab, "!!document.querySelector('.attach[data-step=\"0\"] .uprow .err')")
+        self.make([{"text": "Another file", "upload": True}, want])
+        self.until(self.tab, "!!document.querySelector('.attach[data-step=\"1\"] .uprow .err') && document.querySelectorAll('.uprow').length === 1")
+        self.make(["Something else"])                              # its step has gone: with the files of the task
+        self.until(self.tab, "!!document.querySelector('.attach[data-step=\"\"] .uprow .err') && document.querySelectorAll('.uprow').length === 1")
+        self.press(self.button("Mark done"))
+        self.until(self.tab, "/a file was not uploaded .big.bin./.test(%s)" % self.SAID)
+        self.js("document.querySelector('.uprow button').click(), 1")
+        self.until(self.tab, "document.querySelector('.not-closed').hidden && !document.querySelector('.uprow')")
+
+    def test_a_file_attached_again_after_its_step_changed_is_not_called_missing(self):
+        for i, steps in enumerate(([{"text": "Your export, as CSV", "upload": True}], [{"text": "Another file", "upload": True}, {"text": "Your export", "upload": True}])):
+            with self.subTest(i):
+                key = "t/%d" % i
+                self.make([{"text": "Your export", "upload": True}], key=key)
+                self.srv.app.max_upload = 1000
+                self.open(key, WordsAndDoneTests.ASKED)
+                (self.tmp / "big.bin").write_bytes(b"x" * 5000)
+                self.choose(".attach[data-step='0'] input[type=file]", self.tmp / "big.bin")
+                self.until(self.tab, "!!document.querySelector('.uprow .err')")
+                self.make(steps, key=key)
+                self.until(self.tab, "document.querySelector('.card').textContent.includes(%s) && !!document.querySelector('.uprow .err')" % json.dumps(steps[0]["text"]))
+                (self.tmp / "big.bin").write_bytes(b"x" * 10)
+                self.choose(".attach[data-step='%d'] input[type=file]" % i, self.tmp / "big.bin")
+                self.until(self.tab, "!!document.querySelector('.frow') && !document.querySelector('.uprow')")
+                self.press(self.button("Mark done"))
+                helpers.eventually(lambda: self.store.get(key)["status"] == "done")
+
+    def test_an_upload_can_be_cancelled_on_the_card_that_was_drawn_again(self):
+        self.make()
+        self.open(self.KEY, WordsAndDoneTests.ASKED)
+        self.hold_uploads()
+        (self.tmp / "a.txt").write_text("x")
+        self.choose(".attach input[type=file]", self.tmp / "a.txt")
+        self.on_air()
+        self.until(self.tab, "document.querySelectorAll('.uprow progress').length === 1")
+        self.js("document.querySelector('.uprow button').click(), window.__go(), 1")
+        self.until(self.tab, "!document.querySelector('.uprow')")
+        self.press(self.button("Mark done"))
+        helpers.eventually(lambda: self.store.get(self.KEY)["status"] == "done")
+        self.assertEqual(self.store.list_files(self.KEY), [])
 
     def test_after_a_restart_he_signs_in_once_and_the_file_and_the_note_he_was_on_go_through(self):
         auth.store_passphrase("a long enough passphrase")

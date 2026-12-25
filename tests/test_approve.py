@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
 
 from helpers import TempDbCase, eventually
@@ -684,7 +685,7 @@ class ReAddTests(Base):
         self.assertEqual(self.ftask("approved", "a/mail", "2", "--text-only").returncode, 1)
         ev = self.s.task_events("a/mail")[-1]
         self.assertEqual((ev["kind"], ev["detail"]["approvals_cleared"]), ("updated", [2]))
-        self.assertIn("the text or link changed", self.ftask("approved", "a/mail", check=0).stdout)
+        self.assertIn("the text, link or a file changed", self.ftask("approved", "a/mail", check=0).stdout)
         # they approve the new text: the note goes away and the decision is on the new text
         t = self.approve("as_written")
         self.assertEqual((t["answers"][1]["decision"], t["answers"][1]["text"]), ("as_written", TEXT + "\nP.S. new line"))
@@ -814,6 +815,59 @@ class HookTests(Base):
                        "steps": ["Read the brief", approve_step(value="new")]}, actor="agent/claude")
         time.sleep(1.0)
         self.assertFalse(out.exists())
+
+
+class FileSwapTests(TempDbCase):
+    """What was approved with a file in sight is not approved with another one in its place."""
+
+    def setUp(self):
+        super().setUp()
+        self.s = st.Store(self.db)
+        self.s.upsert({"project": "P", "title": "T", "key": "k", "steps": [{"text": "Approve this email", "value": "Hello", "approve": True}]}, "a")
+        self.f = self.tmp / "invoice.pdf"
+        self.attach("first")
+
+    def attach(self, words):
+        self.f.write_text(words)
+        return self.s.attach_path("k", str(self.f), by="a")["file"]
+
+    def decision(self):
+        return self.s.get("k")["answers"][0]["decision"]
+
+    def approve(self):
+        self.s.set_approval("k", 0, "as_written")
+
+    def test_replaced_or_removed(self):
+        self.approve()
+        self.attach("first")                          # the same file again changes nothing
+        self.assertEqual(self.decision(), "as_written")
+        f = self.attach("another")
+        a = self.s.get("k")["answers"][0]
+        self.assertEqual((a["decision"], a["why"], a["was"]), ("stale", "file", "as_written"))
+        self.assertNotIn(0, self.s.get("k")["steps_done"])
+        self.approve()
+        self.s.remove_file(f["id"], actor="a")
+        self.assertEqual(self.decision(), "stale")
+
+    def test_on_a_done_task_it_is_refused_until_the_task_is_open_again(self):
+        self.approve()
+        self.s.set_status("k", "done", "founder")
+        with self.assertRaises(st.ValidationError):
+            self.attach("another")
+        with self.assertRaises(st.ValidationError):
+            self.s.remove_file(self.s.get("k")["files"][0]["id"], actor="a")
+        self.assertEqual((self.decision(), Path(self.s.get("k")["files"][0]["path"]).read_text()), ("as_written", "first"))
+        self.s.set_status("k", "open", "a")
+        self.attach("another")
+        self.assertEqual(self.decision(), "stale")
+
+    def test_a_press_is_about_the_files_on_the_screen(self):
+        shown = [f["id"] for f in self.s.get("k")["files"]]
+        self.attach("another")
+        with self.assertRaises(st.ValidationError):
+            self.s.set_approval("k", 0, "as_written", files=shown)
+        self.assertEqual(self.s.get("k")["answers"], {})
+        self.s.set_approval("k", 0, "as_written", files=[f["id"] for f in self.s.get("k")["files"]])
 
 
 if __name__ == "__main__":

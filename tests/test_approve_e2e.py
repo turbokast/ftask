@@ -114,6 +114,8 @@ class FitTests(ApproveUiCase):
     def test_the_box_grows_while_typing_and_never_shrinks(self):
         self.open_board()
         self.until(self.tab, FITS)
+        # The box is measured again when its typeface arrives or its width changes: on a slow computer that can still be to come.
+        self.js("document.fonts.load('1rem \"Mona Sans\"').then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))))")
         before = self.height()
         self.type_text(LONG + "\n\nOne more paragraph.\n\nAnd another.")
         self.until(self.tab, FITS)
@@ -196,6 +198,22 @@ class DecisionTests(ApproveUiCase):
 
 
 class StateTests(ApproveUiCase):
+    def test_a_file_swapped_under_their_eyes_is_said_before_they_press(self):
+        f = self.tmp / "invoice.pdf"
+        f.write_text("first")
+        self.store.attach_path("t/mail", str(f), by="a")
+        self.open_board()
+        f.write_text("another")
+        self.store.attach_path("t/mail", str(f), by="a")
+        self.until(self.tab, "document.querySelector('li.approve-step .ap-state').textContent.startsWith('The agent changed the files')")
+        self.assertEqual(self.store.get("t/mail")["answers"], {})
+        self.click("Approve as written")                       # they looked, and it goes through
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+        f.write_text("a third")
+        self.store.attach_path("t/mail", str(f), by="a")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'pending'")
+        self.assertIn("changed or removed a file", self.js("document.querySelector('li.approve-step .banner').textContent"))
+
     def test_the_agent_changing_the_text_shows_approve_again(self):
         self.store.set_approval("t/mail", 1, "as_written", actor="founder")
         self.make(steps=["Read the brief", self.step(value=TEXT + "\nP.S. one more thing")])

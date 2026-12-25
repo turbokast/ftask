@@ -1,6 +1,6 @@
 # ftask reference
 
-Full command, data-model, file, notification and security reference. For the 60-second tour see the [README](../README.md).
+Full command, data-model, file, notification and security reference. For the 60-second tour see the [README](../README.md); to add things of your own, [Change anything](EXTEND.md).
 
 ## CLI
 
@@ -16,7 +16,7 @@ ftask add --project P --title T [--why ..] [--minutes N] [--priority N] [--key K
           [--lane LANE] [--size chore|build|watch|recurring] [--defer-reason TEXT]   # agent-queue tasks
 ftask add --json FILE|-            # whole task (or an array of tasks) as JSON; best for long values
 ftask list [--project P] [--line ID] [--kind KIND] [--status open|waiting|done|cancelled|active|all] [--json]
-ftask show ID|KEY [--json]         # steps, ticks, answers, thread, note, full history
+ftask show ID|KEY [--json] [--by A] # steps, ticks, answers, thread, note, full history
 ftask done ID|KEY [--evidence TEXT]   # agent builds need --evidence
 ftask open|cancel ID|KEY           ftask wait ID|KEY --on TEXT      ftask note ID|KEY TEXT
 
@@ -56,6 +56,7 @@ ftask serve [--host 127.0.0.1] [--port 4747] [--allow-host NAME]... [--max-uploa
 ftask service install|uninstall|status [--allow-host NAME]... [--print] [--no-start] [--manager systemd|launchd|windows]
 ftask mcp          # the board as an MCP server on stdin/stdout, started by the client
 ftask snippet [--append FILE]      # CLAUDE.md / AGENTS.md instructions for agents
+ftask yours [--why TEXT --json JSON|- | --original]   # propose how the board looks and opens; the human decides
 ftask backup [DEST]   ftask path   ftask --version
 ```
 
@@ -72,7 +73,7 @@ Semantics worth knowing:
   and the note are kept unless the *number* of steps changes (then ticks reset). Re-adding identical data is a no-op
   (no event, no UI refresh). A done/cancelled task is left exactly as it is
   (fields, steps and files) unless you pass `--reopen`; only a `notice`, which is made already done, can still be corrected.
-* `--step` starts a step; the `--value` / `--link` after it attach to that step. Links must be `http(s)://`, `mailto:`, `tel:` or `sms:`.
+* `--step` starts a step; the `--value` / `--link` after it attach to that step. Links must be `http(s)://`, `mailto:`, `tel:` or `sms:`, or a page of the board itself, such as `/x/ask`.
 * Any command accepts an id, a unique id prefix (3+ chars) or the key.
 * `--waiting-on` makes the task `waiting`; clearing it (JSON `"waiting_on": ""`) makes it `open` again.
 * **History**: every change appends an event (`created`, `updated`, `waiting`, `done`, `cancelled`, `reopened`, `note`,
@@ -95,6 +96,7 @@ board. It speaks MCP 2026-07-28 and the earlier versions that start with `initia
 | `ftask_reply`, `ftask_handled` | write in the thread; confirm you acted | the same |
 | `ftask_approved`, `ftask_used` | the approved text; record that it was used | the same |
 | `ftask_attach` | give the human a file | `ftask attach` |
+| `ftask_customise` | propose how the board looks and opens, and its saved lists; the human decides | `ftask yours` |
 | `ftask_close` | `finished` (you did it yourself) or `withdrawn`, with a message in the thread | `ftask done`, `ftask cancel` |
 
 * **Waiting.** `ftask_wait` returns after 25 seconds unless told otherwise (`timeout_seconds`, up to an hour), because some
@@ -165,7 +167,8 @@ that last acted on the task. The context is taken from these environment variabl
 | `claude_session` | `CLAUDE_CODE_SESSION_ID` |
 | `codex_thread` | `CODEX_THREAD_ID` |
 | `ai_agent` | `AI_AGENT` |
-| `<name>` (lower case) | any `FTASK_OWNER_<NAME>` you set in the agent's environment, e.g. `FTASK_OWNER_PANE=$TMUX_PANE` gives `pane` |
+| `tmux_pane`, `tmux`, `tmux_agent` | `TMUX_PANE` and `TMUX`, and the process number of the agent; only while [`wake_tmux`](#wake-an-agent-in-tmux) is on, and only when the command runs below a program named there that is in front of a terminal |
+| `<name>` (lower case) | any `FTASK_OWNER_<NAME>` you set in the agent's environment, e.g. `FTASK_OWNER_CHAT=42` gives `chat` |
 | `cwd` | the working directory (only recorded together with at least one of the above) |
 
 If none of those variables is set, nothing is recorded. Human events never change the owner. Hooks and `--notify-cmd` commands
@@ -177,7 +180,8 @@ Two example hooks use it (copy and edit them; they are not installed by default)
 * `docs/hooks/on-any.push.example` (install as `<config dir>/hooks/on-any`). Merges events that arrive together,
   skips bare step ticks, then delivers one message by running `FTASK_PUSH_CMD`, a command line you choose (split like a
   shell line but run without a shell; each part may name owner keys in braces plus `{text}`, e.g.
-  `tmux send-keys -t {pane} {text} Enter`). If it is unset, needs a key the owner lacks, or fails, the message becomes a JSON
+  `/usr/local/bin/my-notify --to {chat} {text}`). For tmux use [the setting below](#wake-an-agent-in-tmux) instead: a bare `tmux send-keys ... Enter`
+  approves whatever question is open in that pane, and types your words into a shell when the agent has quit. If it is unset, needs a key the owner lacks, or fails, the message becomes a JSON
   line appended to `inbox.jsonl` in the database's directory. Environment: `FTASK_PUSH_CMD`, `FTASK_INBOX` /
   `FTASK_INBOX_DIR` (inbox location), `FTASK_PUSH_SETTLE` (seconds to wait for follow-up events, default 4).
 * `docs/hooks/inbox-hook.example` (any path, e.g. `<config dir>/inbox-hook`). A Claude Code / Codex hook for `SessionStart`
@@ -212,6 +216,44 @@ your home directory instead of `/home/you`):
 ```
 
 The pushed message tells the agent to run `ftask show <id>` and act on the reply.
+
+## Wake an agent in tmux
+
+Off by default, for Linux and macOS, and only for the per-user database of a local board. In `settings.json` in the config folder, name the programs to wake:
+
+```json
+{"wake_tmux": ["agy"]}
+```
+
+The name is that of the program: `agy` for Antigravity, `claude`, `codex`. One that runs in Node or Python goes by the name of its script. Leave Claude Code and Codex out when the
+[ftask plugin](https://github.com/turbokast/ftask-plugin) wakes them, or they hear it twice. The setting counts at once, for tasks an agent makes or works on inside
+tmux from then on.
+
+When you press Done, cancel, reopen, write a note or a message, or send a file, and the agent of that task sits in a tmux pane and is not
+waiting with `ftask wait`, ftask types one line into the pane and presses Enter:
+
+```
+---- ftask 0ced: your human marked task nhhrkr done. Run ftask show nhhrkr (or the tool ftask_show) and act on it.
+```
+
+* **Your words are never typed**, only that line. The agent reads them on the board.
+* **It is made not to answer a question that is open in the pane.** It waits while it sees one, while the screen is changing, while somebody has just typed there,
+  and while the pane is in copy mode. First it types four dashes. Only when they are all there is behind the lowest prompt (`>`, `❯` or `›`) does it
+  type the rest, and it presses Enter only when nothing else has turned up on the screen since. Otherwise it erases its own line, if that stands there alone, and tries later.
+* **A draft of yours is not sent**: with other words in the input box it takes its dashes out again and waits. It does not recognise
+  two rare ones: a draft whose last line is only a `>`, and one with the cursor on an empty first line and a blank line under it, in a box without an edge.
+* **An agent that has quit gets nothing**, and nor does the shell that is there now: the very process that worked on the task must be in front.
+* What it cannot tell: a question that opens in the instant between the last look and the key; a question with a text field that looks like the input
+  box, which gets the line as your reply; a question in words it does not know, already open, that leaves the input box in use but takes Enter for itself; and an
+  editor or another program the agent opened in its own place. If that worries you with your agent, leave it off: the answer waits on the board.
+* It keeps trying for three days, and stops when an agent has dealt with the task. Restarting the board's service ends a try; your answer
+  stays on the board. `hooks.log` beside the database says what became of each try, and after a minute why one is still waiting.
+* When in doubt it leaves the agent alone, and your answer waits on the board: an agent with another kind of prompt, or with a status line directly under the prompt; and when
+  something turned up on the screen while it was typing, until that has scrolled away.
+* So is an agent whose sandbox hides the programs around it (Codex when it runs the `ftask`
+  command). An agent that starts `ftask mcp` must hand on `TMUX` and `TMUX_PANE`.
+* Tried by us on Linux with tmux 3.4: Antigravity, Claude Code, and Codex through `ftask mcp`. Not tried on macOS.
+* Nothing on the board, in a task or in an agent's tools can switch this on.
 
 ## Windows
 
@@ -329,6 +371,9 @@ the product to the board, it asks the `claude` CLI to pick one if it is installe
 {"fallback": "shop", "products": [{"line": "shop", "name": "Shop", "project": "Shop", "about": "the online shop"}]}
 ```
 
+Your own pages: `plugins.json` in the config folder (or the file `FTASK_PLUGINS_FILE` names), read when the board starts. How to make one, with an
+example: [Your own page](EXTEND.md#your-own-page).
+
 `notify-on` (or `FTASK_NOTIFY_ON`): the first word `close` means hooks and `ftask wait` wake agents only when the human
 marks a task done or cancelled (everything else they did rides along); `all` (the default) wakes them on every action.
 A chat message always wakes them at once.
@@ -345,15 +390,61 @@ sends the title, project or any detail. Choose a long random topic (at least 12 
 Only `ntfy_topic` is required; the other values shown are the defaults, except `board_url` (empty), the page a tap opens. The
 address it opens contains the task's id.
 
+### Alerts on your computer
+
+*Tell me when an agent needs me* on the board is off until you switch it on, in each browser you want it in. The browser then shows an alert when
+a task arrives for you, an agent asks a question or asks again, or an agent replies, and you are not looking at the board. A press on it opens the task.
+
+* A tab with the board has to be open; it may be behind other windows. The Ask page alone does not count. Browsers slow such a tab down after a
+  few minutes, so an alert can then take about a minute. A tab the browser has put to sleep
+  tells you nothing, and what came while no tab was open is not told afterwards: it is on the board.
+* What comes within 30 seconds of an alert is told in one more alert. Two tabs with the board tell you once.
+* The alert is made by the page in your browser: ftask sends nothing to any other server for it. It shows the task's title, which your
+  computer may keep in its list of notifications, also after you sign out. In streaming mode none comes up.
+* A tab you cannot see does not lengthen your sign-in. When the sign-in has run out and there is news, one alert says so.
+* With alerts on, a reply on the open task stays new until you work in the board's window.
+* What you do yourself does not alert, also when you do it on another device.
+* The agents' own tasks and "Done for you" cards do not alert. Browsers on phones cannot show these alerts: use `alerts.json` above.
+* It needs `http://localhost:4747` or an `https` address (`tailscale serve` gives one).
+* A hosted board has its own alerts instead, which also reach your phone: *Alerts on this device* on its account page.
+
 Measured time (`ftask stats`, `ftask budget`): the human's own events on the board are sorted by time and the gaps between
 them added up, each gap counted as at most five minutes. It is an estimate of attention, not a stopwatch.
+
+## Make it yours
+
+The human says to their agent what they want; the agent proposes it with `ftask yours --why "..." --json '{...}'` (or `ftask_customise`). A card comes up
+on the board, written by the board itself, with a preview. Only the signed-in human can press Use it, and that applies exactly what they
+saw. Each part given replaces that part; `ftask yours` alone prints how the board is set.
+
+```json
+{"look": "dark",
+ "colours": {"light": {"background": "#ffe9f1", "accent": "#a8174f"}, "dark": {"background": "#0a1f14", "accent": "#7fd1a0"}},
+ "open_on": "Quick ones",
+ "lists": [{"name": "Quick ones", "max_minutes": 5},
+           {"name": "Shop decisions", "show": "todo", "projects": ["Shop"], "kinds": ["decide", "approve"], "words": "price"}]}
+```
+
+* `look`: `device` (follows the device, the original), `light` or `dark`.
+* `colours`: a background and an accent for each look; the greys, tints and button texts are worked out from them, and
+  the warning, link and focus colours stay. When text or buttons would be hard to see the change is refused, and the message names the nearest
+  colour that works.
+* `open_on`: `todo`, `waiting`, `done`, `ask` or the name of a list. It comes before the choice in Your defaults on the Ask page; choosing another page
+  there takes its place.
+* `lists`: at most 6, all of them each time. A task is in a list when everything the list names fits it. `show` is `todo` (the default),
+  `waiting` or `done`. A name the board uses itself, or that reads like an approval, is refused.
+* **What it cannot touch**: the step where the human approves a text, the sign-in, the preview's own bar and the Make it yours window keep the
+  original colours. It is settings only: no CSS, HTML or script is accepted. The card is the board's own: `ftask add` with
+  its key is refused.
+* *Make it yours* in the board's menu undoes up to 10 changes, one at a time, or goes back to the original (which can be undone too).
+* In streaming mode the lists and what a proposal would change are hidden, and it cannot be decided; the colours stay.
 
 ## Who does an ask
 
 * **The choice** (agent, model, effort) is kept with the ask. `ftask show`, `ftask unhandled`, `ftask_show` and `ftask_news` tell every agent
   that reads it. Only the signed-in human can set it. Names, models and efforts are checked for shape, not against what is installed.
 * **Defaults** (`/x/ask/defaults`): your agents, up to 10 kinds of work with an agent, model and effort each, whether an agent may hand an ask to the
-  one you wanted, and whether the board opens on To do or Ask.
+  one you wanted, and whether the board opens on To do or Ask (see also [Make it yours](#make-it-yours)).
 * **`ftask take ID [--step TEXT]`** shows on the board as "NAME is working on it: TEXT". The line goes when that agent answers, and comes back
   when it runs `ftask take` again. The task stays its own until it confirms (`ftask handled`), the task is closed, or 15 minutes pass without a sign of
   life from it: then the board says so and another agent may take it. What another agent does on the task changes none of this.
@@ -389,9 +480,11 @@ an ask that no agent has read, taken or answered 20 seconds after you sent it:
   that folder. For less, name a script of your own that passes on only the `ftask` commands you allow, or start the agent as another user or in a container (hand on `FTASK_DB`, `FTASK_BY` and `FTASK_SESSION`: by those the board knows it). It uses your own plan or API key.
 * Codex refuses a folder that is not a git repository unless you add `"--skip-git-repo-check"`, and `--add-dir` must be the folder of your board's
   database ([where things live](../README.md#where-things-live)).
+* AGY stops at the first command you have not allowed, also in the middle of its work, and the ask then says that it ended without an answer. The example allows
+  only `ftask`, which is enough for questions. For more, add what it needs, such as `"command(python3)"`, to `allow`.
 * One message starts one agent, once. If it ends without an answer the ask says so, and your next message can start another.
 * On Windows an agent installed as a `.cmd` file cannot be given a double quote or any of `& | < > ^ % !`: ftask then says so on the ask and starts nothing.
-* `minutes` (60) is how long one may run; two run at once. Its output is in `agents/` beside the database.
+* `minutes` (60) is how long one may run; two run at once (when the part of ftask that looks after one is killed outright, that one is not counted until you write on its ask again). Its output is in `agents/` beside the database.
 * Nothing on the board, in a task or in an agent's tools can switch this on or change the command.
 
 ## Backup
@@ -403,13 +496,15 @@ damaged database is refused, so the good ones before it stay. Schema changes are
 migrations in `ftask/store.py`), so an older copy opens in a newer version.
 
 Restore with the board stopped, in the data folder (the folder of `ftask path`). `COPY` is the backup; with `ftask backup --rotate` it is
-the newest `tasks-<time>.db` in that folder. What was there is moved aside, not deleted, and nothing moves when the backup is missing:
+the newest `tasks-<time>.db` in that folder. What was there is moved aside, not deleted, and nothing moves when its backup is missing.
+Leave out the last line (on Windows, the three lines about `files`, not the `}`) when `files` itself is still whole or you have no copy of it:
 
 ```sh
 COPY=~/backups/tasks.db
 OLD=before-restore-$(date +%Y%m%d-%H%M%S)
 cp "$COPY" restored.db && mkdir "$OLD" && find . -maxdepth 1 -name 'tasks.db*' -exec mv {} "$OLD"/ \; &&
-  mv restored.db tasks.db && cp -a ~/backups/files .
+  mv restored.db tasks.db
+[ -d "$OLD" ] && cp -a ~/backups/files "$OLD.files" && { [ ! -e files ] || mv files "$OLD"/; } && mv "$OLD.files" files
 ```
 
 `tasks.db*` takes the `-wal` file along: one left by a board that was killed would undo the restore. Delete the `before-restore-...` folder
@@ -418,14 +513,18 @@ once the board looks right.
 On Windows, in PowerShell:
 
 ```powershell
-$copy = "$HOME\backups\tasks.db"
-$old = "before-restore-$(Get-Date -Format yyyyMMdd-HHmmss)"
-$ErrorActionPreference = "Stop"      # the first thing that goes wrong ends it
-Copy-Item $copy restored.db
-New-Item -ItemType Directory $old | Out-Null
-Get-ChildItem tasks.db* | Move-Item -Destination $old
-Move-Item restored.db tasks.db
-Copy-Item "$HOME\backups\files" . -Recurse -Force
+& {
+  $ErrorActionPreference = "Stop"      # the first thing that goes wrong ends it
+  $copy = "$HOME\backups\tasks.db"
+  $old = "before-restore-$(Get-Date -Format yyyyMMdd-HHmmss)"
+  Copy-Item $copy restored.db
+  New-Item -ItemType Directory $old | Out-Null
+  Get-ChildItem tasks.db* | Move-Item -Destination $old
+  Move-Item restored.db tasks.db
+  Copy-Item "$HOME\backups\files" "$old.files" -Recurse      # from here on: the uploaded files
+  if (Test-Path files) { Move-Item files $old }
+  Move-Item "$old.files" files
+}
 ```
 
 ## Tests

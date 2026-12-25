@@ -87,7 +87,7 @@ class SignedOutLinkTests(ft.FormTokenUiTests):
         self.ev(tab, "document.querySelector('#list .row a').click(); 1")
         self.until(tab, "!!document.querySelector('.card .actions')")
         self.assertEqual(self.ev(tab, "getComputedStyle(document.querySelector('.card .actions')).position"), "static")
-        self.assertEqual(self.ev(tab, "document.getElementById('side').offsetHeight"), 0)
+        self.until(tab, "document.getElementById('side').offsetHeight === 0")      # Chrome on Windows needs a moment after the turn
         # a low but wide window keeps its sidebar, and Previous, 1 of 1 and Next stay on one line on a laptop
         tab.call("Emulation.setDeviceMetricsOverride", width=1280, height=480, deviceScaleFactor=1, mobile=False)
         self.assertGreater(self.ev(tab, "document.getElementById('tab-todo').getBoundingClientRect().height"), 40)

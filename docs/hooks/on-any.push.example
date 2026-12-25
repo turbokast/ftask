@@ -17,15 +17,15 @@ ftask runs it for every human event (done, cancelled, reopened, note, step, uplo
 stdin and
   FTASK_OWNER  JSON describing the agent that last acted on the task from the agent side, recorded automatically:
                {"claude_session": ..., "codex_thread": ..., "cwd": ..., plus one key per FTASK_OWNER_<NAME> variable
-               that was set in the agent's environment, e.g. FTASK_OWNER_PANE=%3 gives "pane": "%3"}
+               that was set in the agent's environment, e.g. FTASK_OWNER_CHAT=42 gives "chat": "42"}
                ("{}" if nothing identified an agent).
 plus FTASK_DB, FTASK_KEY, FTASK_TITLE, FTASK_EVENT and friends.
 
 Delivery, in order:
   1. If FTASK_PUSH_CMD is set, run it once with the message. It is split like a shell line (no shell is used) and each
      part may name owner keys in braces plus {text}. A part naming a key the owner lacks skips this step. Examples:
-         FTASK_PUSH_CMD='tmux send-keys -t {pane} {text} Enter'       (agent started with FTASK_OWNER_PANE=$TMUX_PANE)
-         FTASK_PUSH_CMD='/usr/local/bin/my-notify --to {pane} {text}'
+         FTASK_PUSH_CMD='/usr/local/bin/my-notify --to {chat} {text}'
+     For tmux use the setting wake_tmux instead (docs/REFERENCE.md): a bare `tmux send-keys ... Enter` approves an open question.
   2. Otherwise, or if that command fails, append a JSON line to an inbox file (default: inbox.jsonl next to the
      database, or $FTASK_INBOX). Pair it with inbox-hook.example, which shows queued messages when an agent session
      starts or the next prompt is submitted, so a closed or restarted session still hears about it.

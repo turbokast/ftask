@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ftask"
-version = "0.5.2"
+version = "0.6.0"
 description = "A human-in-the-loop task inbox for AI coding agents: hand the human exact steps, get notified when they are done."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -27,7 +27,7 @@ classifiers = [
 dependencies = ["tzdata; sys_platform == 'win32'"]   # standard library only; Windows has no time zone list of its own
 
 [project.urls]
-Homepage = "https://ftask.pages.dev"
+Homepage = "https://ftask.dev"
 Source = "https://github.com/turbokast/ftask"
 Issues = "https://github.com/turbokast/ftask/issues"
 

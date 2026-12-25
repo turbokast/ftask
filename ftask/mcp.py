@@ -26,6 +26,7 @@ from . import files as fs
 from . import lines as ln
 from . import routing, settings
 from . import store as st
+from . import yours
 
 MODERN = ("2026-07-28",)
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -157,6 +158,24 @@ TOOLS = [
      "inputSchema": _obj({"task": _TASK, "path": _s("Absolute path of the file"), "step": _STEP_NO,
                           "label": _s("What the file is")}, ["task", "path"]),
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
+    {"name": "ftask_customise", "title": "Change how the human's board looks",
+     "description": "When the human wants their ftask board to look or open differently, or wants a saved list on it. You propose; a card with "
+                    "a preview comes up on the board, and nothing changes until they press Use it. Each part you give replaces that part. "
+                    "Without changes: how the board is set now. Then ftask_wait on the task.",
+     "inputSchema": _obj({
+         "why": _s("With changes: what the human asked for, in one sentence. Shown on the card"),
+         "look": _s("device follows their device (the original)", enum=list(yours.LOOKS)),
+         "colours": _obj({m: _obj({"background": _s("As #rrggbb"), "accent": _s("As #rrggbb: the main buttons and what is done")}) for m in ("light", "dark")}),
+         "open_on": _s("What the board opens on: todo, waiting, done, ask, or the name of one of the lists. Empty: as before"),
+         "lists": {"type": "array", "maxItems": yours.MAX_LISTS, "description": "All their saved lists, also the ones that stay as they are",
+                   "items": _obj({"name": _s("Short, at most 24 characters"), "show": _s("Default todo", enum=list(yours.VIEWS)),
+                                  "projects": {"type": "array", "items": _s("A project's name")},
+                                  "kinds": {"type": "array", "items": _s("A kind of task", enum=list(st.KINDS))},
+                                  "words": _s("Only tasks with all these words in them"),
+                                  "max_minutes": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Only tasks of this estimate or less"}}, ["name"])},
+         "original": {"type": "boolean", "description": "Everything back to the original first"},
+     }),
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "ftask_close", "title": "Close a task yourself",
      "description": "withdrawn: the human no longer needs to do a task you added. finished: you completed it yourself, or you "
                     "have answered something the human asked for on the Ask page. Only the human's own Done counts as their word.",
@@ -257,6 +276,9 @@ def _full(store, t) -> dict:
     if on:
         out["taken_by"] = {"agent": on["by"], "step": on["step"], "minutes_ago": int(on["age"] // 60)}
     out["files"] = [_file(f) for f in store.list_files(t["id"])]
+    change = yours.outcome(store, t)
+    if change:
+        out["change_to_the_board"] = change
     if t.get("moved_to"):
         out["moved_to"] = {"task": t["moved_to"]["ask"], "why": "the human carries this chat on in that ask" + ("; closing this one was not their Done" if t["moved_to"]["closed"] else "")}
     if t.get("from_task"):
@@ -282,6 +304,9 @@ def t_add(store, a, call):
     out = dict(_brief(t), action=r["action"], cursor=cursor)
     if r["closed"] and r["action"] == "unchanged":
         out["warning"] = f"this task is already {t['status']} and was left as it is; pass reopen true if it must be done again"
+        if r["left_out"]:
+            left = [p["path"] + (f" (step {p['step']})" if p["step"] and p["step"] <= len(t["steps"]) else "") for p in r["left_out"]]
+            out["warning"] += f". Not attached: {', '.join(left)}. ftask_attach adds a file to a closed task"
     elif a.get("line") and ln.unknown(a["line"], store.path):
         out["warning"] = f"unknown line {a['line']!r}; saved anyway"
     if r["attached"]:
@@ -373,7 +398,7 @@ def t_approved(store, a, call):
         raise st.ValidationError(f"{where} was already used ({info['used_at']} by {info['used_by']}): do not send it again")
     if not info["approved"]:
         why = {"refused": "the human refused it: do not send it", "pending": "the human has not decided yet",
-               "stale": "the text or link changed, or the task was cancelled, after they decided, so they must be asked again"}
+               "stale": "the text, link or a file changed, or the task was cancelled, after they decided, so they must be asked again"}
         raise st.ValidationError(f"{where} is not approved: {why.get(info['decision'], info['decision'])}")
     if not info["intact"]:
         raise st.ValidationError(f"{where}: the stored approval does not match its hash; do not send it")
@@ -398,6 +423,16 @@ def t_attach(store, a, call):
                    if r.get("moved_from") else {}))
 
 
+def t_customise(store, a, call):
+    changes = {k: a[k] for k in yours.FIELDS if k in a}
+    if not changes and not a.get("original"):
+        return yours.for_agents(store)
+    cursor = store.version()
+    r = yours.propose(store, changes, a.get("why", ""), call.actor, original=a.get("original", False))
+    return dict(_brief(r["task"]), would_change=[f"{w['what']}: {w['text']}" for w in r["would_change"]], cursor=cursor,
+                next="nothing has changed yet: the human sees a preview and decides. ftask_wait on this task", **({"replaced": r["replaced"]} if r["replaced"] else {}))
+
+
 def t_close(store, a, call):
     t = store.get(a["task"])
     if t["status"] in st.CLOSED:
@@ -406,13 +441,14 @@ def t_close(store, a, call):
         raise st.ValidationError("the human asked for this one, so it cannot be withdrawn: do it, or reply and close it as finished")
     if a["outcome"] == "finished" and st.is_agent_task(t) and (t.get("size") or "chore") == "build":
         raise st.ValidationError("an agent build is closed on the command line, with ftask done --evidence")
+    store.check_close(t["id"], call.actor)                  # before the reply: a second try would post it twice
     store.add_reply(t["id"], a["text"], actor=call.actor)
     return _brief(store.set_status(t["id"], "done" if a["outcome"] == "finished" else "cancelled", actor=call.actor)["task"])
 
 
 HANDLERS = {"ftask_add": t_add, "ftask_wait": t_wait, "ftask_show": t_show, "ftask_list": t_list, "ftask_news": t_news,
             "ftask_reply": t_reply, "ftask_take": t_take, "ftask_handled": t_handled, "ftask_approved": t_approved, "ftask_used": t_used,
-            "ftask_attach": t_attach, "ftask_close": t_close}
+            "ftask_attach": t_attach, "ftask_customise": t_customise, "ftask_close": t_close}
 
 
 # --------------------------------------------------------------------------

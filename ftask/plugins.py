@@ -4,6 +4,8 @@ Off unless a config file lists them: $FTASK_PLUGINS_FILE, or plugins.json in the
 
     [{"mount": "calls", "label": "Calls", "module": "my_calls.boardview", "path": "/home/me/work/my-calls"}]
 
+`path` may start with "~"; one that is not absolute starts at the folder of plugins.json. A guide with an example to copy: docs/EXTEND.md.
+
 `module` (importable once `path` is on sys.path) must define
 
     board_page(sub: str, query: dict[str, list[str]]) -> tuple[int, str]
@@ -122,8 +124,13 @@ class Plugins:
                 continue
             mount, label, module = str(p.get("mount", "")), str(p.get("label", "")).strip(), str(p.get("module", ""))
             path = str(p.get("path", ""))
+            if path:            # "~" is your home folder; a path that is not absolute starts at the folder of this file
+                path = str(self.path.parent / os.path.expanduser(path))
             if not MOUNT_RE.fullmatch(mount) or not label or len(label) > 24 or not MODULE_RE.fullmatch(module):
                 self.errors.append(f"plugin {i}: needs mount [a-z0-9-], a label of 1-24 characters and a module name")
+                continue
+            if mount == "ask":
+                self.errors.append(f"plugin {i}: the mount 'ask' is the board's own Ask page; choose another")
                 continue
             if path and not Path(path).is_dir():
                 self.errors.append(f"plugin {mount}: path {path} is not a folder")

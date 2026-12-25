@@ -138,7 +138,7 @@ class StreamTests(TempDbCase):
 
     def test_write_responses_are_clean(self):
         tid = self.t["id"]
-        for path, body in ((f"/api/tasks/{tid}/step", {"index": 0, "done": True}),
+        for path, body in ((f"/api/tasks/{tid}/step", {"seen": {"rev": redact.step_rev(self.store.get(self.t["id"])["steps"][0])}, "index": 0, "done": True}),
                            (f"/api/tasks/{tid}/note", {"note": f"more {EMAIL}", "append": True}),
                            (f"/api/tasks/{tid}/answer", {"seen": {"rev": redact.step_rev(self.store.get(self.t["id"])["steps"][2])}, "index": 2, "chosen_idx": [1], "keep_other": True}),
                            (f"/api/tasks/{tid}/status", {"status": "waiting"})):
@@ -170,7 +170,7 @@ class StreamTests(TempDbCase):
 
     def test_ticking_a_step_still_works(self):
         tid = self.t["id"]
-        s, _, raw = self.post(f"/api/tasks/{tid}/step", {"index": 1, "done": True})
+        s, _, raw = self.post(f"/api/tasks/{tid}/step", {"seen": {"rev": redact.step_rev(self.store.get(self.t["id"])["steps"][1])}, "index": 1, "done": True})
         self.assertEqual(s, 200)
         self.assertIn(1, self.store.get(tid)["steps_done"])
 

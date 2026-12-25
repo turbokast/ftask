@@ -2,6 +2,7 @@
 going back to the list and a reload, never land in another text or on air, and an edit is never thrown away by the main button.
 Also the small faults found by using the board on a phone ."""
 import json
+import time
 import unittest
 
 import helpers  # noqa: F401
@@ -277,6 +278,298 @@ class HalfTypedTests(ApproveUiCase):
         self.until(self.tab, "(document.querySelector('.card h3') || {}).textContent === 'Brand new'")
         self.js("location.hash = '#task=t/nothing'; true")     # one that does not exist: the list, not a dead page
         self.until(self.tab, "!location.hash.includes('nothing')")
+
+    HOLD = ("(() => { const f = window.fetch; window.fetch = async (u, o) => { if (String(u).includes('/api/version')) return new Promise(() => {}); "
+            "if (%s) await new Promise(k => { window.__go = k; }); return f(u, o); }; return true; })()")
+    NEW = "(document.querySelector('.card h3') || {}).textContent === 'Brand new'"
+
+    def follow_new(self):
+        self.store.upsert({"project": "Studio", "title": "Brand new", "key": "t/new"}, actor="agent")
+        self.js("location.hash = '#task=t/new'; true")
+
+    def test_a_link_to_a_new_task_opens_it_while_a_save_is_running(self):
+        self.open_question()
+        self.js(self.HOLD % "String(u).endsWith('/note')")
+        self.js("(() => { const n = document.querySelector('.note textarea'); n.value = 'call Bob'; n.dispatchEvent(new Event('input')); n.dispatchEvent(new Event('blur')); return true; })()")
+        self.until(self.tab, "!!window.__go")
+        self.follow_new()
+        time.sleep(1)                                        # the list was read, and dropped because of the save
+        self.assertIn("t/new", self.js("location.hash"))
+        self.js("window.__go(); true")
+        self.until(self.tab, self.NEW)
+        self.assertEqual(self.store.get("t/q")["note"], "call Bob")
+
+    def test_a_link_to_a_new_task_opens_it_when_the_page_is_drawn_again_meanwhile(self):
+        self.open_question()
+        self.js(self.HOLD % "!window.__go && String(u).includes('/api/tasks?')")
+        self.follow_new()
+        self.until(self.tab, "!!window.__go")
+        self.js("window.dispatchEvent(new Event('hashchange')); true")
+        self.assertIn("t/new", self.js("location.hash"))
+        self.js("window.__go(); true")
+        self.until(self.tab, self.NEW)
+
+    def test_a_link_to_a_new_task_opens_it_after_a_read_that_failed(self):
+        self.open_question()
+        self.js("(() => { const f = window.fetch; window.fetch = (u, o) => String(u).includes('/api/tasks?') && !window.__failed ? (window.__failed = true, Promise.reject(new TypeError('offline'))) : f(u, o); return true; })()")
+        self.follow_new()
+        self.until(self.tab, "!!window.__failed")
+        self.until(self.tab, self.NEW)                       # the next poll reads it again
+
+    def test_a_link_followed_too_early_opens_the_task_once_it_is_there(self):
+        self.open_question()
+        self.js(self.HOLD % "false")
+        self.js("location.hash = '#task=t/new'; true")
+        self.until(self.tab, "!location.hash.includes('t/new')")
+        self.follow_new()
+        self.until(self.tab, self.NEW)
+
+    def test_a_link_to_the_open_task_keeps_it_open_in_any_view(self):
+        t = self.store.upsert({"project": "Studio", "title": "Brand new", "key": "t/new", "waiting_on": "Sam"}, actor="agent")["task"]
+        self.open_board("#task=t/new", ready=self.NEW)
+        for ref in ("t/new", t["id"]):
+            self.js("location.hash = '#task=%s'; true" % ref)
+            self.until(self.tab, "location.hash.includes('view=')")
+            self.assertTrue(self.js(self.NEW))
+            self.assertIn("view=waiting", self.js("location.hash"))
+
+    def test_a_link_looked_up_signed_out_asks_for_the_sign_in_once(self):
+        self.open_question()
+        self.js("(() => { const f = window.fetch; window.__asked = 0; window.fetch = async (u, o) => /^.api.tasks([?]|$)/.test(String(u)) ? new Response('{}', { status: 401 })"
+                " : String(u) === '/api/session' ? new Response('{\"signed_in\": false, \"passphrase_set\": true}') : f(u, o); "
+                "const d = document.getElementById('signin'), show = d.showModal.bind(d); d.showModal = () => { window.__asked++; show(); setTimeout(() => document.getElementById('signin-cancel').click(), 50); }; "
+                "location.hash = '#task=t/nothing'; return true; })()")
+        self.until(self.tab, "window.__asked === 1")
+        time.sleep(7)                                        # a poll later
+        self.assertEqual(self.js("window.__asked"), 1)
+        self.assertNotIn("nothing", self.js("location.hash"))
+
+    TITLE = "(document.querySelector('.card h3') || {}).textContent"
+    CUT = ("(() => { const f = window.fetch; window.__f = f; window.fetch = (u, o) => o && o.method === 'POST' ? Promise.reject(new TypeError('offline')) : f(u, o); return true; })()")
+
+    def test_a_link_to_a_task_that_does_not_exist_opens_no_other_one(self):
+        self.open_question()
+        self.js("location.hash = '#task=zzzzzz'; true")
+        self.until(self.tab, "!location.hash.includes('zzzzzz') && !document.querySelector('.card')")
+        self.until(self.tab, "document.getElementById('toast').textContent.includes('not on this board')")
+
+    def test_a_link_to_a_finished_task_the_list_no_longer_holds_opens_it(self):
+        old = self.store.upsert({"project": "Studio", "title": "The old one", "key": "t/old"}, actor="agent")["task"]
+        self.store.set_status(old["id"], "done", actor="founder")
+        for i in range(301):
+            self.store.set_status(self.store.upsert({"project": "Studio", "title": "n%d" % i, "key": "n/%d" % i}, actor="agent")["task"]["id"], "done", actor="founder")
+        self.open_question()
+        for ref in ("t/old", old["id"]):
+            self.js("location.hash = '#task=%s'; true" % ref)
+            self.until(self.tab, self.TITLE + " === 'The old one'")
+        self.store.add_reply(old["id"], "One more thing", actor="agent")                # a change is read, and the task stays open
+        self.until(self.tab, "/One more thing/.test(document.querySelector('.card').textContent)")
+        self.assertEqual(self.js(self.TITLE), "The old one")
+        self.js("location.hash = '#view=todo'; true")
+        self.until(self.tab, "!document.querySelector('.card') && !!document.querySelector('.row')")
+
+    def test_a_note_and_an_answer_that_could_not_be_saved_are_there_again(self):
+        self.open_question()
+        self.js(self.CUT)
+        for box, text in ((".note textarea", "call Bob first"), (".q-own input", "neither")):
+            self.js("(() => { const n = document.querySelector(%s); n.focus(); n.value = %s; n.dispatchEvent(new Event('input', {bubbles: true})); n.dispatchEvent(new Event('blur')); return true; })()" % (json.dumps(box), json.dumps(text)))
+        self.until(self.tab, "[...document.querySelectorAll('.card .save-state')].filter(x => x.textContent.startsWith('Not saved')).length === 2")
+        self.js("location.hash = '#view=todo'; true")
+        self.until(self.tab, "!document.querySelector('.card')")
+        self.js("window.fetch = window.__f; location.hash = '#task=t/q'; true")
+        self.until(self.tab, "!!document.querySelector('.card .q-own input')")
+        self.assertEqual(self.js("document.querySelector('.q-own input').value"), "neither")
+        helpers.eventually(lambda: self.store.get("t/q")["note"] == "call Bob first")      # the note is tried again by itself
+        self.js("document.querySelector('.q-own input').dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true})); true")
+        helpers.eventually(lambda: "neither" in json.dumps(self.store.get("t/q")["answers"]))
+        self.until(self.tab, KEPT + " === null")
+
+    SLOW_NOTE = ("(() => { const f = window.fetch; window.__f = f; window.fetch = async (u, o) => { if (String(u).endsWith('/note') && !window.__done) { window.__sent = true; "
+                 "await new Promise(k => { window.__go = k; }); window.__done = true; throw new TypeError('offline'); } return f(u, o); }; return true; })()")
+
+    def note(self, text, leave=True):
+        self.js("(() => { const n = document.querySelector('.note textarea'); n.value = %s; n.dispatchEvent(new Event('input', {bubbles: true})); if (%s) n.dispatchEvent(new Event('blur')); return true; })()"
+                % (json.dumps(text), json.dumps(leave)))
+
+    def back_to_list(self):
+        self.js("location.hash = '#view=todo'; true")
+        self.until(self.tab, "!document.querySelector('.card')")
+
+    def reopen(self):
+        self.js("location.hash = '#task=t/q'; true")
+        self.until(self.tab, "!!document.querySelector('.card .note textarea')")
+
+    def test_a_task_opened_again_before_the_save_failed_shows_the_note_and_loses_nothing(self):
+        self.open_question()
+        self.js(self.SLOW_NOTE)
+        self.note("call Bob first")
+        self.until(self.tab, "window.__sent === true")
+        self.back_to_list()
+        self.reopen()
+        self.assertEqual(self.js("document.querySelector('.note textarea').value"), "call Bob first")
+        self.note("call Bob first and Ann", leave=False)
+        self.js("window.__go(); true")
+        self.until(self.tab, "window.__done === true")
+        self.js("document.querySelector('.note textarea').dispatchEvent(new Event('blur')); true")
+        helpers.eventually(lambda: self.store.get("t/q")["note"] == "call Bob first and Ann")
+        self.until(self.tab, KEPT + " === null")
+
+    def test_an_emptied_note_and_one_without_a_blur_are_saved_later(self):
+        self.ask()
+        self.store.set_note("t/q", "old words", actor="founder")
+        self.open_board(task="t/q", ready="document.querySelectorAll('.choice').length === 2")
+        self.note("", leave=False)                            # a browser that does not say that the box was left
+        self.back_to_list()
+        self.assertEqual(self.store.get("t/q")["note"], "old words")
+        self.reopen()
+        helpers.eventually(lambda: self.store.get("t/q")["note"] == "")
+        self.until(self.tab, KEPT + " === null")
+
+    def test_a_note_cleared_elsewhere_does_not_come_back_by_itself(self):
+        self.open_question()
+        self.js(self.CUT)
+        self.note("call Bob first")
+        self.back_to_list()
+        self.store.set_note("t/q", "call Bob first", actor="founder")      # it had arrived, and was cleared on another device
+        self.store.set_note("t/q", "", actor="founder")
+        self.js("window.fetch = window.__f; true")
+        self.until(self.tab, "true")
+        time.sleep(4)
+        self.reopen()
+        time.sleep(1)
+        self.assertEqual(self.store.get("t/q")["note"], "")
+        self.assertEqual(self.js("document.querySelector('.card .banner pre').textContent"), "call Bob first")          # offered, not put back
+        self.assertEqual(self.js("document.querySelector('.note textarea').value"), "")
+
+    HOLD_NOTE = ("(() => { let n = 0; const f = window.fetch; window.__f = f; window.fetch = async (u, o) => { if (String(u).endsWith('/note') && ++n === 1) { %s } return f(u, o); }; return true; })()")
+    REPLY_LATE = "const r = await f(u, o); await new Promise(k => { window.__go = k; }); return r;"
+    REPLY_LOST = "await f(u, o); throw new TypeError('offline');"
+
+    def stays(self, note):
+        helpers.eventually(lambda: self.store.get("t/q")["note"] == note)
+        time.sleep(1.5)
+        self.assertEqual(self.store.get("t/q")["note"], note)
+        self.assertIsNone(self.js(KEPT))
+
+    def test_on_air_a_task_opened_again_while_its_note_is_saving_adds_it_once(self):
+        for more, want in (("", "ring the bank"), ("ring the bank now", "ring the bank now")):
+            with self.subTest(more):
+                self.ask()
+                self.store.set_note("t/q", "", actor="founder")
+                self.open_board("?stream=1#task=t/q", ready="document.documentElement.hasAttribute('data-stream') && !!document.querySelector('.card .note textarea')")
+                at = self.js("location.hash")
+                self.js(self.HOLD_NOTE % self.REPLY_LATE)
+                self.note("ring the bank")
+                self.until(self.tab, "!!window.__go")
+                self.back_to_list()
+                self.js("location.hash = %s; true" % json.dumps(at))
+                self.until(self.tab, "!!document.querySelector('.card .note textarea')")
+                if more:
+                    self.note(more)
+                self.js("window.__go(); true")
+                self.stays(want)
+
+    def test_an_older_save_that_arrives_late_does_not_double_the_note(self):
+        self.open_question()
+        self.js(self.HOLD_NOTE % "await new Promise(k => { window.__go = k; });")
+        self.note("call Bob")
+        self.until(self.tab, "!!window.__go")
+        self.back_to_list()
+        self.reopen()
+        self.note("call Bob and Ann")
+        self.js("window.__go(); true")
+        self.stays("call Bob and Ann")
+
+    def test_a_note_on_air_whose_answer_was_lost_is_never_added_twice(self):
+        self.ask()
+        self.open_board("?stream=1#task=t/q", ready="document.documentElement.hasAttribute('data-stream') && !!document.querySelector('.card .note textarea')")
+        self.js(self.HOLD_NOTE % self.REPLY_LOST)
+        self.note("ring the bank")
+        self.until(self.tab, "/Not saved/.test(document.querySelector('.note .save-state').textContent)")
+        self.js("window.confirm = () => true; document.getElementById('stream-toggle').click(); true")
+        self.until(self.tab, "!document.documentElement.hasAttribute('data-stream') && !!document.querySelector('.card .banner button')")
+        self.js("document.querySelector('.card .banner button').click(); true")
+        self.stays("ring the bank")
+
+    def test_a_dismissed_note_from_on_air_is_not_replaced_by_the_next_one(self):
+        self.ask()
+        self.open_board("?stream=1#task=t/q", ready="document.documentElement.hasAttribute('data-stream') && !!document.querySelector('.card .note textarea')")
+        self.js("window.confirm = () => true; true")
+        self.js(self.HOLD_NOTE % self.REPLY_LOST)
+        self.note("ring the bank")
+        self.until(self.tab, "/Not saved/.test(document.querySelector('.note .save-state').textContent)")
+        self.js("document.getElementById('stream-toggle').click(); true")
+        self.until(self.tab, "!document.documentElement.hasAttribute('data-stream') && !!document.querySelector('.card .banner button')")
+        self.js("[...document.querySelectorAll('.card .banner button')].find(b => b.textContent === 'Dismiss').click(); true")
+        self.until(self.tab, "!document.querySelector('.card .banner')")
+        self.js("document.getElementById('stream-toggle').click(); true")
+        self.until(self.tab, "document.documentElement.hasAttribute('data-stream') && !!document.querySelector('.card .note textarea')")
+        self.note("second thought")
+        helpers.eventually(lambda: "second thought" in self.store.get("t/q")["note"])
+        self.assertIn("ring the bank", self.store.get("t/q")["note"])
+
+    def test_a_note_replaced_on_another_device_stays_replaced(self):
+        self.open_question()
+        self.js(self.HOLD_NOTE % self.REPLY_LOST)
+        self.note("call Bob first")
+        self.back_to_list()
+        helpers.eventually(lambda: self.store.get("t/q")["note"] == "call Bob first")
+        self.store.set_note("t/q", "call Ann", actor="founder")
+        self.until(self.tab, "true")
+        time.sleep(4)
+        self.reopen()
+        self.until(self.tab, "!!document.querySelector('.card .banner button')")
+        self.js("[...document.querySelectorAll('.card .banner button')].find(b => b.textContent === 'Dismiss').click(); true")
+        self.stays("call Ann")
+
+    def test_words_typed_on_while_saving_are_saved_later_without_a_false_word(self):
+        self.open_question()
+        self.js(self.HOLD_NOTE % self.REPLY_LATE)
+        self.note("one")
+        self.until(self.tab, "!!window.__go")
+        self.note("one two", leave=False)
+        self.js("window.__go(); window.fetch = (u, o) => o && o.method === 'POST' ? Promise.reject(new TypeError('offline')) : window.__f(u, o); true")
+        self.until(self.tab, "/Unsaved/.test(document.querySelector('.note .save-state').textContent)")
+        self.js("document.querySelector('.note textarea').dispatchEvent(new Event('blur')); true")
+        self.until(self.tab, "/Not saved/.test(document.querySelector('.note .save-state').textContent)")
+        self.back_to_list()
+        self.js("window.fetch = window.__f; true")
+        self.reopen()
+        self.stays("one two")
+
+    def test_a_note_that_failed_on_air_is_offered_off_air(self):
+        self.open_question()
+        self.js("sessionStorage.setItem('ftask_drafts', JSON.stringify({['air:' + document.querySelector('.card').dataset.id + ':note']: {text: 'said on air', base: ''}})); true")
+        self.js("window.__old = true; location.reload(); true")
+        self.until(self.tab, "!window.__old && !!document.querySelector('.card .banner button')")
+        self.assertIn("said on air", self.js("document.querySelector('.card .banner pre').textContent"))
+        self.js("document.querySelector('.card .banner button').click(); true")
+        helpers.eventually(lambda: self.store.get("t/q")["note"] == "said on air")
+        self.until(self.tab, KEPT + " === null")
+
+    def test_the_mode_switched_while_a_link_is_looked_up_leaves_no_empty_page(self):
+        self.open_question()
+        self.js("(() => { const f = window.fetch; window.fetch = async (u, o) => { if (String(u).endsWith('/zzzzzz') && !window.__go) await new Promise(k => { window.__go = k; }); return f(u, o); }; "
+                "location.hash = '#task=zzzzzz'; return true; })()")
+        self.until(self.tab, "!!window.__go")
+        self.js("document.getElementById('stream-toggle').click(); true")
+        self.until(self.tab, "document.documentElement.hasAttribute('data-stream')")
+        self.js("window.__go(); true")
+        self.until(self.tab, "!!document.querySelector('#list .row') && !location.hash.includes('zzzzzz')")
+
+    def test_a_note_kept_while_an_agent_wrote_one_keeps_both(self):
+        self.open_question()
+        self.js(self.CUT)
+        self.js("(() => { const n = document.querySelector('.note textarea'); n.focus(); n.value = 'call Bob first'; n.dispatchEvent(new Event('blur')); return true; })()")
+        self.until(self.tab, KEPT + " !== null")
+        self.js("location.hash = '#view=todo'; true")
+        self.until(self.tab, "!document.querySelector('.card')")
+        self.store.set_note("t/q", "agent wrote this", actor="agent")
+        time.sleep(5)                                         # the list has read it
+        self.js("window.fetch = window.__f; location.hash = '#task=t/q'; true")
+        self.until(self.tab, "!!document.querySelector('.card .banner button')")      # it may have arrived before the agent wrote: they decide
+        self.js("document.querySelector('.card .banner button').click(); true")
+        helpers.eventually(lambda: all(x in self.store.get("t/q")["note"] for x in ("call Bob first", "agent wrote this")))
 
     def test_a_secret_is_not_kept(self):
         self.open_board()

@@ -147,6 +147,15 @@ class RestoreTests(TempDbCase):
         shutil.copytree(self.data_dir, spare)
         subprocess.run([*(shell if WINDOWS else ["/bin/sh", "-c"]), script], cwd=spare, env=self.env({"HOME": str(home), "USERPROFILE": str(home), "HOMEDRIVE": os.path.splitdrive(str(home))[0], "HOMEPATH": os.path.splitdrive(str(home))[1]}), capture_output=True)
         self.assertEqual(len(st.Store(spare / "tasks.db").list(("open", "waiting"))), 41)
+        self.assertFalse([p.name for p in spare.iterdir() if p.name.startswith(("before", "restored"))])
+        if not WINDOWS:                                              # only the database's backup is missing: the files stay too
+            (spare / "files").mkdir()
+            (spare / "files" / "mine.txt").write_text("x")
+            (home / "backups").mkdir()
+            shutil.copytree(home / "away" / "files", home / "backups" / "files")
+            subprocess.run(["/bin/sh", "-c", script], cwd=spare, env=self.env({"HOME": str(home)}), capture_output=True)
+            self.assertTrue((spare / "files" / "mine.txt").exists())
+            shutil.rmtree(home / "backups")
         (home / "away").rename(home / "backups")
         again = self.tmp / "new-machine"                             # no database there at all, and a second time
         again.mkdir()
@@ -154,6 +163,9 @@ class RestoreTests(TempDbCase):
             subprocess.run([*shell, script.replace("%S)", "%S%N)").replace("HHmmss", "HHmmssfffffff")], check=True, cwd=again, env=self.env({"HOME": str(home), "USERPROFILE": str(home), "HOMEDRIVE": os.path.splitdrive(str(home))[0], "HOMEPATH": os.path.splitdrive(str(home))[1]}))
             self.assertEqual([t["key"] for t in st.Store(again / "tasks.db").list(("open", "waiting"))], ["k"])
             st.Store(again / "tasks.db").upsert({"project": "P", "title": "Newer", "key": "newer"}, actor="a")
+            (again / "files" / "newer.txt").write_text("made after the backup")
+        self.assertFalse(list(again.glob("*.files")))
+        self.assertEqual(len(list(again.glob("before-restore-*/files/newer.txt"))), 1)      # moved aside whole, not written over
         subprocess.run([*shell, script], check=True, cwd=self.data_dir, env=self.env({"HOME": str(home), "USERPROFILE": str(home), "HOMEDRIVE": os.path.splitdrive(str(home))[0], "HOMEPATH": os.path.splitdrive(str(home))[1]}))
         back = json.loads(self.ftask("show", "k", "--json", check=0).stdout)
         self.assertEqual({k: back[k] for k in ("id", "title", "answers", "events") if k in shown},

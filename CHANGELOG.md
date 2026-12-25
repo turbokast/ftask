@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.6.0 - 2026-12-26
+
+* **The board tells you when an agent needs you.** Switch on *Tell me when an agent needs me*, keep the board open in a tab, and your browser shows
+  an alert when a task, a question or a reply comes in while you work in another window. No other program and no other service. See
+  [the reference](docs/REFERENCE.md#alerts-on-your-computer).
+* The number in the tab's title is right while the tab is in the background. Before, it stood still until you opened the tab.
+* **Your agent can do the whole set-up.** Paste one line to it; it installs ftask, keeps the board running and connects itself. You choose the
+  passphrase and press one button. The steps are written for the agent: [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md). An agent has been through
+  them on Linux; on macOS and Windows not yet.
+* `ftask service install` writes nothing when the computer has nothing to keep the board running (a container, or WSL without systemd), and says
+  to run `ftask serve` instead. Before, it left a file behind that started nothing.
+* **The first task has a guide beside it:** open the task, answer it, press Mark done. It goes away once you have closed a task. *Start* is now
+  *Open first*, and is not shown while a task is open, where it did nothing.
+* **A link to a task your agent has just added opens that task.** When the board was saving something at that moment, or drew itself again, it
+  sometimes opened another task instead.
+* **A link never opens another task instead.** A link to a task that is not on the board says so and shows the list; before, it opened the first task
+  there was. A link to an old finished task, which the list no longer holds, opens that task.
+* **A note or an answer that could not be saved is not lost.** When the line was down and you left the task, the words were gone. They are kept in the
+  tab now, a note from the first letter, and it is saved by itself when you open the task again.
+* A file that is on the board is no longer called "Not uploaded" when the list could not be read just after it.
+* The first reply on a finished task that you have open is shown. Before, it said "New reply", did not show it, and counted it as read.
+* *Mark done* works as soon as a file is uploaded. For a moment after "Uploaded" it was refused, and the reason went away at once.
+* *Mark done* on a task with an unanswered question says so on the card. Before, nothing happened if the browser's question was refused or blocked.
+* On the Ask page, files picked in two goes are all sent. Before, the second pick replaced the first.
+* **Make it yours.** Tell your agent how you want your board: "make it dark green", "give me a list with everything under 5 minutes", "open on
+  Waiting". It proposes, you see a preview on the board, and nothing changes until you press Use it. *Make it yours* in the menu has Undo and
+  Back to the original. A colour that would make text hard to read is refused, and the text you approve and the sign-in always keep the
+  original look. For agents: `ftask_customise`, or `ftask yours`. See [the reference](docs/REFERENCE.md#make-it-yours).
+* **A guide to changing anything, with three examples that run:** a page of your own on the board, a message in your chat app when you answer, and a
+  queue your agents work through by themselves. See [docs/EXTEND.md](docs/EXTEND.md). In `plugins.json`, `path` may now start with `~` or be counted
+  from the folder of that file.
+* **An approval ends when the agent swaps a file.** When an agent replaces or removes a file on a task after you approved a text there, the
+  approval is withdrawn and the board asks you to look and decide again. Before, it stayed good for the new file.
+* **The Ask page is shorter.** The link to your defaults is with the other settings, and Send is beside Add files on a phone.
+* **Sign out asks before it drops a note or an answer.** Words typed in a note or in "Your own answer" and not saved, here or in another tab, were
+  dropped without a question. A note that the click on Sign out itself saves is now saved first.
+* **Nothing added to a note at the same moment is lost.** In streaming mode, words added to a note could replace a line an agent wrote just
+  then, and be stored twice when the board restarted at the wrong moment. Two agents adding to one note could lose a line too.
+* **An agent that ftask started is never doubled, and its end holds nothing up.** On Linux and macOS, when the part of ftask that looks after a
+  started agent was killed outright, your next message started a second agent beside the first. It now waits until the first has ended. And a
+  message that an agent had not answered when it stopped, or not even read, now starts another; before, it could stay unanswered without a word.
+* **A message you add while an agent is working is not lost.** An agent could answer your first message and close the ask without having read the
+  second. ftask now refuses to close it, and tells the agent to read what you wrote. That holds for any task on which the agent had opened an earlier message
+  with `ftask show` or confirmed it, and `ftask handled` alone no longer counts as reading the new one. `ftask show` now takes `--by`.
+* **With a keyboard you stay where you are.** After an answer, an approval, Undo or a sent message, the focus went back to the top of
+  the page. In Safari the shortcuts did nothing until you clicked somewhere after signing in.
+* **Mark done can be pressed at once on a phone.** While a task slid into view the button was off the screen for a third of a second, and a quick tap did nothing.
+* **Streaming mode stands a restart.** The first click after the board restarted was refused with "the agent changed this step".
+* **A file for a closed task is not dropped in silence.** `ftask add` and `ftask_add` say it was left out, and which command adds it.
+* **A note you correct in streaming mode stays one note.** When the board did not answer in time and you changed or added to the words before
+  the next try, the note was split over two lines or held both versions.
+* **A file that was not uploaded stays on the card** until you attach it again or dismiss it, also when the agent changes the task meanwhile.
+  Mark done names the file. After you cancel an upload, it works at once.
+* **Mark done says why.** When your answer cannot be sent because the agent changed the question at that moment, it says so, and a reason you
+  have dealt with goes away.
+* **A reply that arrives while you read keeps its New badge** until it has been on your screen.
+* **`ftask service install` says "running" only when the board runs.** It looks first whether something has the port on either address of
+  `localhost`, says so and leaves the board you had running. If the new board does not come up, it fails and names the log; on Linux and macOS the board you
+  had starts again.
+* **Restoring a backup moves the old `files` folder aside** instead of copying the backup's files into it. The commands are in the reference.
+* On a full disk, an old sign-in from before a new passphrase no longer costs you the live ones at the next restart.
+* A step can link to a page of the board itself (`--link /x/ask`), whatever address you open the board on.
+* In streaming mode a phone link says that its number is hidden.
+* **A script cannot replace your passphrase by accident.** `ftask passphrase` always asked for the current one, but a script that called ftask's
+  own code for it was not asked. Now nothing in ftask replaces your passphrase without the current one, and the old file stays beside the
+  new one as `founder-auth.json.previous`.
+* A tick has to say which step it is about, as an answer already did (a very old open page has to be reloaded). An agent's name that
+  holds nothing you can see is recorded as `cli`.
+* **An agent that stopped in tmux wakes up when you answer.** Off until you name the programs to wake in `settings.json`, for example
+  `{"wake_tmux": ["agy"]}`. ftask then types one line of its own into the agent's pane, never your words. It waits while it sees a question open
+  there, leaves a half-typed draft alone, and types nothing when the agent has quit. A few rare cases remain:
+  [the reference](docs/REFERENCE.md#wake-an-agent-in-tmux) names them.
+* The push example no longer suggests a bare `tmux send-keys ... Enter`: that approves an open question. If you use it, change to the setting above.
+
 ## 0.5.2 - 2026-12-24
 
 * **Security: on a computer with several users, another user could take over `localhost`.** The board listened on `127.0.0.1` only, and a

@@ -109,3 +109,20 @@ class PluginReloadTests(TempDbCase):
         st = (pkg / "helper.py").stat()
         os.utime(pkg / "helper.py", ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
         self.assertEqual(p.page("demo", "", {}), (200, "word=second"))
+
+    def test_a_path_is_counted_from_the_file_and_may_start_at_home(self):
+        (self.tmp / "addons").mkdir()
+        cfg = self.tmp / "own.json"
+        cfg.write_text(json.dumps([{"mount": "a", "label": "A", "module": "m", "path": "addons"}, {"mount": "b", "label": "B", "module": "m", "path": "~"},
+                                   {"mount": "c", "label": "C", "module": "m", "path": "gone"}, {"mount": "ask", "label": "Q", "module": "m"}]))
+        p = plugins.Plugins(cfg)
+        self.assertEqual({k: Path(v["path"]) for k, v in p.items.items()}, {"a": self.tmp / "addons", "b": Path.home()})
+        self.assertEqual(len(p.errors), 2)          # no such folder; and "ask" is the board's own page
+
+    def test_a_page_that_runs_ftask_reads_the_board_named_with_db(self):
+        from unittest import mock
+        from ftask import cli
+        other = str(self.tmp / "other" / "tasks.db")
+        with mock.patch.dict(os.environ), mock.patch.object(server, "serve", lambda path, *a, **k: 0):
+            cli.main(["--db", other, "serve"])
+            self.assertEqual(os.environ["FTASK_DB"], other)

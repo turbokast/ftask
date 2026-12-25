@@ -17,7 +17,7 @@ _LIST = json.loads(Path(_WORDS).read_text(encoding="utf-8")) if _WORDS else {}
 PRIVATE, PATTERNS = set(_LIST.get("sha256", ())), [re.compile(p, re.I) for p in _LIST.get("patterns", ())]
 PUBLISHER = "5708ada349f6d2cf2adee6c30aa0203d6761a42d067b3dab7be1fbf825b3fa74"  # allowed only in these files
 PUBLISHER_FILES = {"LICENSE", "pyproject.toml", "README.md", "site/index.html", "docs/BUSINESS.md", "docs/LAUNCH.md", "CHANGELOG.md", "server.json",
-                   "docs/REFERENCE.md", "vault/README.md", "vault/ftask_vault/logins.py",
+                   "docs/REFERENCE.md", "docs/EXTEND.md", "docs/AGENT-SETUP.md", "vault/README.md", "vault/ftask_vault/logins.py",
                    "vault/pyproject.toml", "vault/ftask_vault/systemd/ftask-vault.service"}
 SKIP_DIRS = {".pytest_cache", ".git", "__pycache__", "build", "dist", ".venv", "node_modules", "ftask.egg-info"}
 HOME_PATH = re.compile(r"(?:/home/|/Users/)(?!you\b|user\b|name\b|me\b|\$)[A-Za-z0-9_.-]+")

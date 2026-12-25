@@ -27,6 +27,11 @@ class SmallFixesTests(TempDbCase):
     def test_tel_and_sms_links(self):
         t = self.add([{"text": "Ring", "link": "tel:+447700900123"}, {"text": "Text", "link": "sms:07700900123"}])
         self.assertEqual([x["link"] for x in t["steps"]], ["tel:+447700900123", "sms:07700900123"])
+        self.assertEqual([x["link"] for x in self.add([{"text": "Look", "link": "/x/ask"}, {"text": "Look", "link": "/x/my-week/older"}])["steps"]],
+                         ["/x/ask", "/x/my-week/older"])            # a page of the board itself
+        for bad in ("/api/logout", "//evil.example", "/x//evil.example", "/x/../api/tasks", "/x/ask?do=1", "/x/ask#x", "x/ask"):
+            with self.assertRaises(st.ValidationError):
+                self.add([{"text": "Look", "link": bad}])
         for bad in ("tel:call-me", "sms:", "javascript:alert(1)", "ftp://x"):
             with self.subTest(link=bad), self.assertRaises(st.ValidationError) as e:
                 self.add([{"text": "x", "link": bad}])

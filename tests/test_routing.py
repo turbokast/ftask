@@ -472,7 +472,8 @@ class StarterTests(RoutingCase):
         t = self.ask()
         self.s.add_message(t["id"], "and the buses")
         seqs = [m["seq"] for m in self.s.get(t["id"])["thread"]]
-        starter._start(self.s, self.s.get(t["id"]), "Codex", starter.config(self.db)["agents"]["Codex"], self.tmp, seqs[0], "s1")
+        with starter._locked(self.tmp / "ask.lock", 0) as lock:
+            starter._start(self.s, self.s.get(t["id"]), "Codex", starter.config(self.db)["agents"]["Codex"], self.tmp, seqs[0], "s1", lock)
         self.assertEqual(self.go(self.s.get(t["id"])), "Codex ended with code 1")
 
     def test_a_follow_up_after_an_answer_that_left_it_open_starts_one_again(self):
@@ -629,13 +630,109 @@ class StarterTests(RoutingCase):
         p.kill()
         p.wait()
         self.configure(self.REPLY)
+        if not WINDOWS:                                              # only there does the agent end together with a starter that is killed
+            with mock.patch.object(starter, "WAIT_FOR_SLOT_S", 0):
+                self.assertIn("gave up", self.go(self.s.get(t["id"])))       # it is alive: nobody is started beside it
+            self.assertEqual(len(self.ran()), 1)
+            os.killpg(self.ran()[0]["pid"], signal.SIGKILL)
         self.assertEqual(self.go(self.s.get(t["id"])), "Codex ended with code 0")
         self.assertEqual(self.s.get(t["id"])["thread"][-1]["text"], "here you are")
         self.assertIsNone(self.s.taken(t["id"]))
         ends = [e["detail"].get("text", "") for e in self.s.task_events(t["id"]) if e["kind"] == "start-failed"]
         self.assertEqual(ends, ["Codex was started for this and was stopped without an answer."])
-        if not WINDOWS:                                              # only there does the agent end together with a starter that is killed
-            os.killpg(self.ran()[0]["pid"], signal.SIGKILL)
+
+    def test_a_message_that_a_started_agent_only_read_before_it_ended_starts_another(self):
+        t = self.ask()
+        first = t["thread"][0]["seq"]
+        self.assertTrue(self.s.start_claim(t["id"], first, "Codex", "started/codex", "one"))
+        self.s.add_message(t["id"], "and now?")
+        self.setenv(FTASK_SESSION="one", FTASK_BY="started/codex")
+        self.s.mark_seen(t["id"], "started/codex")
+        os.environ.pop("FTASK_SESSION"), os.environ.pop("FTASK_BY")
+        self.s.start_ended(t["id"], first, "one", "ended without an answer")
+        newest = self.s.get(t["id"])["thread"][-1]["seq"]
+        self.assertFalse(self.s.start_claim(t["id"], newest, "x"))
+        self.configure(self.REPLY)
+        self.assertEqual(self.go(self.s.get(t["id"])), "Codex ended with code 0")
+        self.assertEqual(self.s.get(t["id"])["thread"][-1]["text"], "here you are")
+
+    def test_an_agent_does_not_close_an_ask_over_a_message_it_has_not_read(self):
+        """Seen with real Codex: it read the first message, they wrote again, it answered the first and closed the ask."""
+        t = self.ask()
+        ftask = lambda *a, by="started/codex", session="one": subprocess.run(                                         # noqa: E731
+            [sys.executable, FTASK, "--db", str(self.db), *a], capture_output=True, text=True, env=dict(os.environ, FTASK_BY=by, FTASK_SESSION=session))
+        ftask("show", t["id"])
+        self.s.add_message(t["id"], "and April?")
+        ftask("reply", t["id"], "March has 31 days")
+        r = ftask("done", t["id"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("wrote again", r.stderr)
+        self.assertEqual(self.s.get(t["id"])["status"], "open")
+        self.assertIn("and April?", ftask("show", t["id"]).stdout)
+        ftask("reply", t["id"], "April has 30")
+        self.assertEqual(ftask("done", t["id"]).returncode, 0)
+        u = self.ask("another")                                      # the human's own Done, and an agent that never read it, are as before
+        ftask("show", u["id"])
+        self.s.add_message(u["id"], "more")
+        self.s.record_delivery(u["id"], "pushed", self.s.get(u["id"])["thread"][-1]["seq"], actor="board/push")      # to some other agent
+        self.assertNotEqual(ftask("cancel", u["id"]).returncode, 0)
+        self.assertEqual(ftask("done", u["id"], by="else", session="two").returncode, 0)
+        self.s.set_status(u["id"], "open", actor="founder")
+        self.s.add_message(u["id"], "never mind")
+        self.assertTrue(self.s.set_status(u["id"], "done", actor="founder")["changed"])
+
+    def test_a_person_at_a_terminal_is_never_refused(self):
+        t = self.ask()
+        self.s.add_handled(t["id"], "looked at it", actor="cli")
+        self.s.add_message(t["id"], "more")
+        self.assertTrue(self.s.set_status(t["id"], "done", actor="cli")["changed"])
+
+    def test_a_message_that_a_started_agent_never_read_starts_another_although_it_answered_the_one_before(self):
+        self.configure(self.REPLY)
+        t = self.ask()
+        self.assertTrue(self.s.start_claim(t["id"], t["thread"][0]["seq"], "Codex", "started/codex", "one"))
+        self.s.add_message(t["id"], "and now?")
+        token = st.AGENT_SESSION.set("one")
+        self.s.add_reply(t["id"], "to the first", actor="started/codex")
+        st.AGENT_SESSION.reset(token)
+        self.s.start_ended(t["id"], t["thread"][0]["seq"], "one")
+        newest = [m["seq"] for m in self.s.get(t["id"])["thread"] if m["kind"] == "message"][-1]
+        self.assertEqual(starter.run(self.db, t["id"], newest, grace=0), "Codex ended with code 0")
+        self.assertEqual(starter.run(self.db, t["id"], newest, grace=0).split(":")[0], "not needed")      # it has its answer now
+        self.assertEqual(len(self.ran()), 1)
+
+    def test_an_agent_whose_starter_was_killed_is_ended_when_its_time_is_up(self):
+        if WINDOWS:
+            self.skipTest("there it ends with the starter")
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        with open(self.tmp / "l", "w+b") as f:
+            for ends, gone in ((time.time() + 60, False), (time.time(), True)):
+                starter._write_down(f, {"pid": p.pid, "born": starter._born(p.pid), "ends": ends})
+                f.seek(0)
+                self.assertEqual(starter._outlived(f, time.monotonic() + (20 if gone else 0)), gone)
+            starter._write_down(f, {"pid": os.getpid(), "born": "another time", "ends": 0})          # the number was given out again
+            f.seek(0)
+            self.assertTrue(starter._outlived(f, 0))
+
+    def test_what_an_agent_leaves_running_does_not_keep_the_ask(self):
+        """In a session of its own, that the end of the agent does not reach."""
+        if WINDOWS:
+            self.skipTest("there it ends with the starter")
+        left = self.tmp / "left"
+        self.configure("import pathlib\np = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True, close_fds=False)\n"
+                       "pathlib.Path(%r).write_text(str(p.pid))\n" % str(left) + self.REPLY)
+        t = self.ask()
+        try:
+            self.go(t)
+            os.kill(int(left.read_text()), 0)
+            self.s.add_message(t["id"], "and now?")
+            self.configure(self.REPLY)
+            with mock.patch.object(starter, "WAIT_FOR_SLOT_S", 0):
+                self.assertEqual(self.go(self.s.get(t["id"])), "Codex ended with code 0")
+        finally:
+            os.kill(int(left.read_text()), signal.SIGKILL)
 
     def test_9_one_message_starts_one_agent(self):
         self.configure("")

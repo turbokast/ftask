@@ -95,6 +95,8 @@ html[data-stream] nav.views a.plugin-link, html[data-stream] #tab-ask { display:
 .stream-btn .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--surface); transition: transform .2s var(--ease); }
 .stream-btn[aria-pressed="true"] { color: var(--hot); font-weight: 700; }
 .stream-btn[aria-pressed="true"] .sw { background: var(--on-air); }
+.tell-btn[aria-pressed="true"] { color: var(--ink); font-weight: 500; }
+.tell-btn[aria-pressed="true"] .sw { background: var(--go); }
 .stream-btn[aria-pressed="true"] .sw::after { transform: translateX(14px); }
 
 /* ---------- on air ---------- */
@@ -113,6 +115,7 @@ html[data-stream] body::after { content: ""; position: fixed; inset: 0; border: 
 .listpane { min-width: 0; }
 .list-top { display: flex; flex-direction: column; gap: var(--s3); }
 .toolbar { display: flex; gap: var(--s2); align-items: center; }
+.toolbar .btn { flex: none; white-space: nowrap; }
 .search { flex: 1 1 auto; min-width: 0; position: relative; display: flex; align-items: center; }
 .search svg.i { position: absolute; left: 12px; color: var(--ink-3); pointer-events: none; width: 18px; height: 18px; }
 .search input { width: 100%; min-width: 0; min-height: 44px; padding: 8px 12px 8px 38px; color: var(--ink); background: var(--surface);
@@ -138,6 +141,11 @@ p.claude-hidden .btn { min-height: 32px; padding: 2px 4px; font-size: var(--t-xs
 .later { margin: var(--s3) 0 0; }
 .whatsnew { display: flex; gap: var(--s2); align-items: center; justify-content: space-between; margin: var(--s3) 0 0; padding: 10px 6px 10px 14px; border-radius: var(--r2); background: var(--go-soft); color: var(--ink); font-size: var(--t-sm); }
 .whatsnew .btn { flex: none; }
+.first-steps { margin: 0; padding: 0; list-style: none; counter-reset: fs; }
+.first-steps li { counter-increment: fs; display: flex; gap: 8px; padding: 3px 0; }
+.first-steps li::before { content: counter(fs); flex: none; width: 1.2em; font-weight: 700; }
+.first-steps li.past::before { content: "\2713"; }
+.first-steps li[aria-current] { font-weight: 700; }
 .wn-desk { display: none; }
 @media (min-width: 760px) { .wn-desk { display: inline; } .wn-phone { display: none; } }
 .btn.more { width: 100%; margin-top: var(--s3); color: var(--ink-2); }
@@ -223,6 +231,7 @@ h3.title:focus { outline: none; }
 .why.tried { font-size: var(--t-sm); background: var(--sunken); border-radius: var(--r2); padding: 10px 12px; }
 .banner { margin: var(--s2) 0 var(--s3); padding: 10px 14px; background: var(--ask-soft); color: var(--ask-text); border-radius: var(--r2); overflow-wrap: anywhere; border: 1px solid var(--ask-line); }
 .banner b { font-weight: 700; }
+[data-back] { scroll-margin: 5rem 0; }
 .c-main, .c-side { min-width: 0; }
 
 /* steps */
@@ -644,6 +653,9 @@ ul.login-list li:first-child { border-top: 0; }
 @media (prefers-reduced-motion: no-preference) {
   .detail .card.arrive { animation: arrive .32s var(--ease); }
   @keyframes arrive { from { opacity: 0; transform: translateY(8px); } }
+  /* where Mark done is fixed to the screen: a card that moves would take it along, out of reach until it stands still */
+  @media (max-width: 759px) { .detail .card.arrive { animation-name: arrive-still; } }
+  @keyframes arrive-still { from { opacity: 0; } }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
@@ -655,7 +667,40 @@ ul.login-list li:first-child { border-top: 0; }
   .step-main input[type=checkbox] { appearance: auto; }
 }
 @media print { .side, nav.views, .pager, .actions, .toolbar { display: none !important; } }
+/* ---------- make it yours (yours.py): a proposal on its card, the preview's bar, the window with Undo ---------- */
+.yours-what { margin: var(--s4) 0 0; padding: var(--s4); border-radius: var(--r3); background: var(--sunken); color: var(--ink); }
+.yours-what h4, #yours h3 { font: 700 var(--t-md)/1.3 var(--sans); margin: 0 0 var(--s2); }
+.yours-what p, #yours p { margin: var(--s3) 0 0; color: var(--ink-2); }
+.y-rows, dialog.help .y-rows { display: block; margin: 0; }
+.y-rows > div { padding: 8px 0; border-top: 1px solid var(--rule-2); display: flex; flex-wrap: wrap; gap: 2px var(--s3); align-items: baseline; }
+.y-rows > div:first-child { border-top: 0; }
+.y-rows dt, dialog.help .y-rows dt { flex: 0 1 11rem; max-width: 100%; text-align: left; white-space: normal; color: var(--ink-2); font-size: var(--t-sm); }
+.y-rows dd, dialog.help .y-rows dd { flex: 1 1 min(14rem, 100%); min-width: 0; margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+.y-sw { display: inline-block; width: 1.1em; height: 1.1em; border-radius: 50%; border: 1px solid var(--ctl); vertical-align: -.2em; margin-right: 6px; }
+.yours-bar { position: fixed; z-index: var(--z-toast); left: 50%; transform: translateX(-50%); bottom: calc(18px + env(safe-area-inset-bottom)); width: max-content; max-width: min(94vw, 40rem);
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--s2) var(--s3); padding: 10px 10px 10px 18px; border-radius: var(--r3); background: var(--surface); color: var(--ink); border: 1px solid var(--rule-2); box-shadow: var(--shadow-2); }
+.yours-bar[hidden] { display: none; }
+.yours-bar p { margin: 0; font-size: var(--t-sm); line-height: 1.35; }
+.yours-bar .btn { flex: none; min-height: 44px; }
+dialog.help .y-try { list-style: none; margin: 0; padding: 0; }
+.y-try li { display: flex; gap: var(--s3); align-items: center; justify-content: space-between; border-top: 1px solid var(--rule); padding: 6px 0; }
+.y-try li:first-child { border-top: 0; }
+.y-try .btn { flex: none; min-height: 44px; }
+#yours h3 { margin-top: var(--s5); }
+#yours .dlg-actions { flex-wrap: wrap; }
+html[data-stream] #yours-open, html[data-stream] #mine-sec { display: none; }
+.chip-btn .li { width: 14px; height: 14px; flex: none; }
+@media (max-width: 759px) {
+  .yours-bar { bottom: calc(var(--tabbar) + 10px + env(safe-area-inset-bottom)); width: 94vw; }
+  .yours-bar p { flex: 1 1 7rem; }
+  .detail .card[data-yours] .actions { flex-wrap: wrap; }
+  .detail .card[data-yours] .actions .btn.primary { min-width: max-content; }
+  .yours-bar .y-more { display: none; }
+  html[data-preview] body { padding-bottom: 90px; }
+}
 </style>
+<script nonce="__NONCE__">/* the look they chose, before the first paint; the server made it, and sign-out forgets it */
+try { const c = localStorage.getItem('ftask_look'); if (c) { const s = new CSSStyleSheet(); s.replaceSync(c); document.adoptedStyleSheets = [s]; } } catch (e) {}</script>
 </head>
 <body>
 <svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false">
@@ -670,8 +715,11 @@ ul.login-list li:first-child { border-top: 0; }
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l2.5 2.5M14 9l2 2"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></symbol>
   <symbol id="i-air" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7M5.6 18.4a9 9 0 0 1 0-12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.5H5zM10 20.5h4"/></symbol>
   <symbol id="i-out" viewBox="0 0 24 24"><path d="M14 4.5H6.5v15H14M10.5 12H20M16.5 8.5 20 12l-3.5 3.5"/></symbol>
   <symbol id="i-kbd" viewBox="0 0 24 24"><rect x="3" y="6.5" width="18" height="11" rx="2"/><path d="M7 10.5h.01M10.5 10.5h.01M14 10.5h.01M17 10.5h.01M8 14h8"/></symbol>
+  <symbol id="i-yours" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 7h12M8 12h12M8 17h12M4 7h.01M4 12h.01M4 17h.01"/></symbol>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
 </svg>
@@ -690,7 +738,11 @@ ul.login-list li:first-child { border-top: 0; }
       <a href="/x/ask" id="tab-ask"><svg class="i" aria-hidden="true"><use href="#i-ask"/></svg><span class="lbl">Ask</span> <span class="count hot" id="cnt-ask" hidden></span></a>
       __PLUGINS__
     </nav>
-    <button type="button" class="icon-btn menu-btn" id="menu-btn" popovertarget="tools" aria-label="More: shortcuts, streaming mode, sign out"><svg class="i"><use href="#i-more"/></svg></button>
+    <button type="button" class="icon-btn menu-btn" id="menu-btn" popovertarget="tools" aria-label="More: shortcuts, alerts, streaming mode, sign out"><svg class="i"><use href="#i-more"/></svg></button>
+    <section class="projects" id="mine-sec" aria-labelledby="mine-h" hidden>
+      <h2 id="mine-h">Your lists</h2>
+      <ul class="chips" id="mine"></ul>
+    </section>
     <section class="projects" aria-labelledby="chips-h">
       <h2 id="chips-h">Projects</h2>
       <ul class="chips" id="chips"></ul>
@@ -699,6 +751,8 @@ ul.login-list li:first-child { border-top: 0; }
       <div class="budget-slot" id="budget-slot"></div>
       <div class="tools" id="tools" popover>
         <button type="button" id="help-open" class="tool" aria-keyshortcuts="?"><svg class="i" aria-hidden="true"><use href="#i-kbd"/></svg><span>Shortcuts</span></button>
+        <button type="button" id="yours-open" class="tool"><svg class="i" aria-hidden="true"><use href="#i-yours"/></svg><span>Make it yours</span></button>
+        <button type="button" id="tell-toggle" class="tool stream-btn tell-btn" aria-pressed="false" hidden><svg class="i" aria-hidden="true"><use href="#i-bell"/></svg><span>Tell me when an agent needs me</span><span class="sw" aria-hidden="true"></span></button>
         <button type="button" id="stream-toggle" class="tool stream-btn" aria-pressed="false" aria-keyshortcuts="Alt+Shift+S" title="Hide emails, keys, IDs, links, paths and notes while you are live. Shortcut: Alt+Shift+S"><svg class="i" aria-hidden="true"><use href="#i-air"/></svg><span id="stream-label">Streaming mode: off</span><span class="sw" aria-hidden="true"></span></button>
         <button type="button" id="sign-out" class="tool"><svg class="i" aria-hidden="true"><use href="#i-out"/></svg><span>Sign out</span></button>
         <div class="budget-in-menu" id="budget-menu"></div>
@@ -715,7 +769,7 @@ ul.login-list li:first-child { border-top: 0; }
             <input type="search" id="q" placeholder="Search tasks" autocomplete="off" enterkeyhint="search" aria-keyshortcuts="/">
             <span class="kbd" aria-hidden="true">/</span>
           </span>
-          <button type="button" class="btn" id="focus-start" aria-keyshortcuts="f" title="Open the first task, then go through them with Next (f)"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg>Start</button>
+          <button type="button" class="btn" id="focus-start" aria-keyshortcuts="f" title="Open the first task, then go through them with Next (f)"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg>Open first</button>
         </div>
         <ul class="chips chips-top" id="chips-top" aria-label="Filter by project"></ul>
         <span class="seg" id="order" role="group" aria-label="Order of the To do list" hidden>Order:
@@ -724,7 +778,7 @@ ul.login-list li:first-child { border-top: 0; }
           <button type="button" class="chip-btn" id="order-kind" aria-pressed="false" title="Same kinds of ask together (approvals, then decisions, ...): fewer switches">kind</button>
         </span>
       </div>
-      <p class="whatsnew" id="whatsnew" hidden><span><b>How it works.</b> <span class="wn-phone">Tap a task to open it; Previous and Next move through them, Done sits at the bottom.</span><span class="wn-desk">Pick a task on the left and it opens beside the list. <span class="kbd">j</span> <span class="kbd">k</span> move through them.</span></span><button type="button" class="btn quiet small" id="whatsnew-ok">Got it</button></p>
+      <div class="whatsnew" id="whatsnew" hidden><ol class="first-steps" id="first-steps" aria-label="Your first task" hidden><li>Open the task in this list.</li><li>Answer it: press a choice, or type your own.</li><li>Press Mark done. Your agent reads your answer and carries on.</li></ol><span id="first-tip"><b>How it works.</b> <span class="wn-phone">Tap a task to open it; Previous and Next move through them, Done sits at the bottom.</span><span class="wn-desk">Pick a task on the left and it opens beside the list. <span class="kbd">j</span> <span class="kbd">k</span> move through them.</span></span><button type="button" class="btn quiet small" id="whatsnew-ok">Got it</button></div>
       <div class="list-head"><h2 class="list-h" id="list-h" tabindex="-1">To do</h2><span class="list-sum" id="list-sum"></span></div>
       <p class="claude-hidden" id="claude-hidden" hidden><span id="claude-hidden-txt"></span> <button type="button" class="btn quiet" id="claude-hidden-btn">Show them</button></p>
       <p class="claude-hidden" id="notice-hidden" hidden><span id="notice-hidden-txt"></span> <button type="button" class="btn quiet" id="notice-hidden-btn" aria-pressed="false">Hide them</button></p>
@@ -747,9 +801,9 @@ ul.login-list li:first-child { border-top: 0; }
       <div class="detail-empty" id="detail-empty">
         <p class="greet" id="de-greet"></p>
         <p class="big" id="de-big">Nothing open</p>
-        <p id="de-sub">Pick a task on the left, or start at the top and go through them one by one.</p>
-        <button type="button" class="btn primary" id="de-start"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg>Start at the top</button>
-        <p class="keys"><span><span class="kbd">f</span> start</span><span><span class="kbd">j</span> <span class="kbd">k</span> next, previous</span><span><span class="kbd">/</span> search</span><span><span class="kbd">1</span> <span class="kbd">2</span> <span class="kbd">3</span> views</span><span><span class="kbd">?</span> all shortcuts</span></p>
+        <p id="de-sub">Pick a task on the left, or open the first and go through them one by one.</p>
+        <button type="button" class="btn primary" id="de-start"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg>Open the first task</button>
+        <p class="keys"><span><span class="kbd">f</span> open the first</span><span><span class="kbd">j</span> <span class="kbd">k</span> next, previous</span><span><span class="kbd">/</span> search</span><span><span class="kbd">1</span> <span class="kbd">2</span> <span class="kbd">3</span> views</span><span><span class="kbd">?</span> all shortcuts</span></p>
       </div>
     </section>
   </main>
@@ -769,6 +823,21 @@ ul.login-list li:first-child { border-top: 0; }
   </dl>
   <div class="dlg-actions"><button class="btn primary" type="button" id="help-close">Close</button></div>
 </dialog>
+<dialog class="help" id="yours" aria-labelledby="yours-h">
+  <h2 id="yours-h">Make it yours</h2>
+  <p>Tell your agent how you want this board. You get a preview, and nothing changes until you press Use it.</p>
+  <h3>Say to your agent</h3>
+  <ul class="y-try" id="y-try"></ul>
+  <h3>Your board now</h3>
+  <dl class="y-rows" id="y-now"></dl>
+  <p class="err" id="y-err" role="alert" hidden></p>
+  <div class="dlg-actions">
+    <button class="btn primary" type="button" id="y-close">Close</button>
+    <button class="btn" type="button" id="y-undo">Undo the last change</button>
+    <button class="btn" type="button" id="y-original">Back to the original</button>
+  </div>
+</dialog>
+<div class="yours-bar" id="yours-bar" role="region" aria-label="Preview" hidden><p><b>Preview.</b> Only you see this<span class="y-more">, and only here</span>.</p><button type="button" class="btn" id="yb-stop">Stop preview</button><button type="button" class="btn primary" id="yb-use">Use it</button></div>
 <dialog class="help" id="signin" aria-labelledby="signin-h">
   <form method="dialog" id="signin-form">
     <h2 id="signin-h">Sign in</h2>
@@ -812,17 +881,22 @@ try {                                                     // a sign-out while th
 // Which tabs hold words that are not sent: a time per tab, never the words. Sign out asks when there is one, so no other tab needs to be
 // awake to say so. A tab that was closed for good is forgotten after a week.
 const TYPED = 'ftask-typed-', TYPED_FOR = 7 * 86400000;
-function markTyped() {
+// An own answer that is typed and not saved is in its box only (a note also in drafts), so it counts for as long as the box is there, and then until
+// the save it set off has ended. (A tab that crashed cannot take its mark away: there the question comes once for nothing.)
+const BOXES = '.note textarea, .q-own input';
+const inBoxes = () => [...document.querySelectorAll(BOXES)].some(x => x.value.trim() !== (x.dataset.saved || '').trim());
+const saving = () => [...saves.values()].some(s => s.size);
+function markTyped(boxes = inBoxes() || saving()) {
   try {
     let id = sessionStorage.getItem('ftask_tab'); if (!id) sessionStorage.setItem('ftask_tab', id = Date.now() + '-' + Math.random());
-    drafts.size ? localStorage.setItem(TYPED + id, Date.now()) : localStorage.removeItem(TYPED + id);
+    drafts.size || boxes ? localStorage.setItem(TYPED + id, Date.now()) : localStorage.removeItem(TYPED + id);
   } catch (e) {}
 }
 function halfTyped() {
-  try { return !!drafts.size || Object.keys(localStorage).some(k => k.startsWith('ftask-ask-') || (k.startsWith(TYPED) && Date.now() - localStorage.getItem(k) < TYPED_FOR)); }
-  catch (e) { return !!drafts.size; }
+  try { return !!drafts.size || inBoxes() || saving() || Object.keys(localStorage).some(k => k.startsWith('ftask-ask-') || (k.startsWith(TYPED) && Date.now() - localStorage.getItem(k) < TYPED_FOR)); }
+  catch (e) { return !!drafts.size || inBoxes(); }
 }
-function forgetTyped() { drafts.clear(); try { sessionStorage.removeItem(DRAFTS_KEY); } catch (e) {} markTyped(); }   // this tab's words; the asks, which all tabs share, go with the click on Sign out
+function forgetTyped() { drafts.clear(); try { sessionStorage.removeItem(DRAFTS_KEY); } catch (e) {} markTyped(false); }   // this tab's words; the asks, which all tabs share, go with the click on Sign out
 function leftElsewhere() {
   if (outMark() === outSeen) return false;
   forgetTyped();
@@ -832,7 +906,10 @@ function leftElsewhere() {
 }
 window.addEventListener('storage', leftElsewhere);
 window.addEventListener('pageshow', leftElsewhere);
-window.addEventListener('storage', e => { if (e.key && e.key.startsWith(TYPED) && !e.newValue && drafts.size) markTyped(); });   // a copy of this tab has the same name and is done with its words
+document.addEventListener('input', e => { if (e.target.matches && e.target.matches(BOXES)) markTyped(); });
+window.addEventListener('pagehide', () => markTyped(false));
+window.addEventListener('pageshow', e => { if (e.persisted) markTyped(); });
+window.addEventListener('storage', e => { if (e.key && e.key.startsWith(TYPED) && !e.newValue && (drafts.size || inBoxes())) markTyped(); });   // a copy of this tab has the same name and is done with its words
 const $list = document.getElementById('list');
 const $chips = document.getElementById('chips'), $chipsTop = document.getElementById('chips-top');
 const $detail = document.getElementById('detail'), $detailBody = document.getElementById('detail-body'), $detailEmpty = document.getElementById('detail-empty');
@@ -949,13 +1026,14 @@ function stepCount(t) { const n = t.steps.length; return n && pressDone(t.steps[
 function doneCount(t) { const n = stepCount(t); return t.steps_done.filter(i => i < n).length; }
 function openDays(t) { return t.status === 'open' ? Math.floor((Date.now() - Date.parse(t.created_at)) / 86400000) : 0; }
 function structSig(t) {
-  return JSON.stringify([t.key, t.project, t.title, t.why, t.tried, t.minutes, t.priority, t.status, t.waiting_on, t.steps, t.created_by, t.created_at, t.done_at, t.upload, t.accept, t.upload_label, t.line, t.kind, t.line_group, undoAsked(t), t.moved_to]);
+  return JSON.stringify([t.key, t.project, t.title, t.why, t.tried, t.minutes, t.priority, t.status, t.waiting_on, t.steps, t.created_by, t.created_at, t.done_at, t.upload, t.accept, t.upload_label, t.line, t.kind, t.line_group, undoAsked(t), t.moved_to,
+    CLOSED.includes(t.status) && !!(t.thread || []).length]);      // a finished task has a place for messages from the first one on
 }
 
 // ---------- API ----------
 async function api(path, body, opts) {
   const doFetch = () => fetch(path, body === undefined
-    ? { cache: 'no-store', headers: { 'X-Ftask-Session': getSession(), 'X-Ftask-Stream': streamOn ? '1' : '0' } }
+    ? { cache: 'no-store', headers: { 'X-Ftask-Session': getSession(), 'X-Ftask-Stream': streamOn ? '1' : '0', ...(document.hidden ? { 'X-Ftask-Away': '1' } : {}) } }
     : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.token, 'X-Ftask-Session': getSession(), 'X-Ftask-Stream': streamOn ? '1' : '0' }, body: JSON.stringify(body) });
   if (body !== undefined) {                               // a save: lists read while it runs are stale (loadOnce)
     writesInFlight++;
@@ -976,7 +1054,7 @@ async function apiCall(doFetch, path, body, opts) {
   }
   if (r.status === 401 && path !== '/api/login') {   // not signed in as the human (reads need it too)
     if (getSession() !== sent && getSession()) r = await doFetch();      // another tab signed in while this was on its way
-    if (r.status === 401 && !(opts && opts.quiet)) { await signIn(); r = await doFetch(); }
+    if (r.status === 401 && !(opts && opts.quiet)) { if (!signingIn) tellSignedOut(); await signIn(); r = await doFetch(); }
   }
   let data = null;
   try { data = await r.json(); } catch (e) { /* non-JSON */ }
@@ -1020,7 +1098,8 @@ function signIn() {                                       // one dialog at a tim
 // - A list read before a save finished is stale (it would put back the old tick), so it is dropped and read again.
 // - After the first full list only the changed tasks come down (/api/tasks?since=version); the whole list again every
 //   5 minutes, on air (masked ids), after a mode switch, or when a delta does not fit.
-let loading = null, loadAgain = false, writesInFlight = 0, writeEpoch = 0, lastFull = 0, droppedForWrite = false;
+let loading = null, loadAgain = false, writesInFlight = 0, writeEpoch = 0, lastFull = 0, droppedForWrite = false, reads = 0;
+let linked = '';                                          // the id of a task that is open and not in the list the server sends (askForIt)
 const byId = new Map();
 function load(opts) {
   if (loading) { loadAgain = true; return loading; }
@@ -1031,10 +1110,14 @@ function load(opts) {
   })();
   return loading;
 }
+function readAgain() {                                    // they closed the sign-in: a link still being looked up is given up, not asked for at every poll
+  return load().catch(e => { if (e.message === 'not signed in' && look && !look.done) { look.done = look.out = true; render(); } throw e; });
+}
 async function loadOnce(opts) {
-  const g = gen, epoch = writeEpoch;
+  const g = gen, epoch = writeEpoch, n = ++reads;
   const full = (opts && opts.full) || streamOn || !state.loaded || !state.version || Date.now() - lastFull > 300000;
   const snap = await api(full ? '/api/tasks' : '/api/tasks?since=' + encodeURIComponent(state.version));
+  const was = linked && state.tasks.find(t => t.id === linked), extra = was && await oneTask(linked).catch(() => was);
   if (g !== gen) return;                                  // the mode changed while this was in flight: drop it
   if (writesInFlight) { droppedForWrite = true; return; }     // a save is running: read again when it lands (api)
   if (epoch !== writeEpoch) { loadAgain = true; return; }     // read before a save landed: stale
@@ -1051,26 +1134,32 @@ async function loadOnce(opts) {
     byId.clear(); for (const t of snap.tasks) byId.set(t.id, t);
     state.tasks = snap.tasks; lastFull = Date.now();
   }
+  if (linked && byId.has(linked)) linked = '';
+  else if (linked && extra) state.tasks = [...state.tasks, extra];
   for (const [id, r] of Object.entries(snap.ranks || {})) {   // the server's budget rank of every open task (also the ones not re-sent)
     const t = byId.get(id);
     if (t) { t.rank = r.rank; t.rank_why = r.rank_why; t.rank_later = r.rank_later; }
   }
   state.counts = snap.counts; state.version = snap.version; state.loaded = true;
-  render();
+  if (look && n > look.after) look.done = true;
+  render(); tell();
   refreshBudget();                                        // their hours move with every action they take
 }
 function enterMode(on) {                                  // switch the page to the other mode, wiping what it showed
   if (document.activeElement && document.activeElement.blur) document.activeElement.blur();   // first: leaving a box saves it, still in the old mode
-  gen++;
+  gen++; known = null; hush();
+  notClosed.clear();                                      // what it says was written for the other mode: it can name a file
   streamOn = on;
   document.documentElement.toggleAttribute('data-stream', on);
-  state.tasks = []; state.counts = {}; state.version = null; state.loaded = false;
+  state.tasks = []; state.counts = {}; state.version = null; state.loaded = false; linked = '';
+  yours = { ...NO_LOOK, css: yours.css }; preview = ''; wearLook(); if ($yours.open) $yours.close();      // their lists and proposals are never on air
   $list.replaceChildren(); $chips.replaceChildren(); $chipsTop.replaceChildren(); $detailBody.replaceChildren(); $empty.hidden = true;
+  markTyped();
   $toast.hidden = true; $toast.textContent = ''; $live.textContent = ''; $conn.textContent = '';
   document.title = on ? '\u25CF LIVE \u2013 ftask' : 'ftask';
-  updateToggleUi();
+  updateToggleUi(); tellUi();
   announce(on ? 'Streaming mode on' : 'Streaming mode off');
-  load().catch(e => { setConn(false); $empty.hidden = false; $empty.textContent = 'Could not load tasks: ' + e.message; });
+  loadYours().catch(() => {}).then(load).catch(e => { setConn(false); $empty.hidden = false; $empty.textContent = 'Could not load tasks: ' + e.message; });
 }
 function syncMode() { const want = readPersisted(); if (want !== streamOn) enterMode(want); }
 function toggleStream() {
@@ -1084,9 +1173,11 @@ async function poll() {
   try {
     const v = await api('/api/version');
     setConn(true);
-    if (v.version !== state.version) await load();
+    if ((v.yours || 0) !== yours.rev || (yours.ask && v.version !== state.version)) await loadYours();   // its card may be closed
+    if (v.version !== state.version || (look && !look.done)) await readAgain();
     else if (budget && Date.now() - budgetAt > 300000) refreshBudget();   // the week turns over without any event
-  } catch (e) { setConn(false); }
+  } catch (e) { setConn(false); return; }
+  tell();
 }
 let wasOffline = false;
 function setConn(ok) {
@@ -1094,25 +1185,246 @@ function setConn(ok) {
   else { wasOffline = true; $conn.textContent = 'Offline, retrying'; }
 }
 
+// ---------- alerts on this computer ----------
+// The browser itself shows them, from this page, so nothing leaves the computer and a tab with the board has to be open (behind other
+// windows is fine). Off until they switch it on, per browser. A hosted board sends its own to every device (it has a manifest): not here.
+// News is what has come to need them since they last looked at the board: a task, a question asked (again), a reply. `known` is what they
+// have seen or been told of; news that cannot be told yet stays news until the next poll. Nothing pops up on air.
+const TELL = 'ftask_tell', TOLD = 'ftask_told', HERE = 'ftask_here', TOLD_AT = 'ftask_told_at', TELL_GAP = 30000, TAB = String(Math.random());
+const canTell = 'Notification' in window && isSecureContext && !/Android/i.test(navigator.userAgent) && !document.querySelector('link[rel=manifest]');
+const stored = (k, none) => { try { return JSON.parse(localStorage.getItem(k)) ?? none; } catch (e) { return none; } };
+const telling = () => canTell && Notification.permission === 'granted' && stored(TELL, 0) === 1;
+const watching = () => !document.hidden && document.hasFocus();
+const amHere = () => { if (watching()) try { localStorage.setItem(HERE, JSON.stringify([TAB, Date.now()])); } catch (e) {} };
+let known = null, knownAt = 0, alertUp = null, alertFor = [], testTill = 0;   // alertFor: the tasks it is about; testTill: the test alert stays up until then
+// Which of these marks no other tab with this board told, or showed, in the last minutes; from here on they are this tab's.
+const TOLD_FOR = 180000;                                  // ms
+function firstTo(marks, look) {                           // look: only ask, take none
+  const now = Date.now(), told = stored(TOLD, []).filter(x => now - x[2] < TOLD_FOR), others = new Set(told.filter(x => x[1] !== TAB).map(x => x[0]));
+  const mine = marks.filter(m => !others.has(m));
+  if (mine.length && !look) try { localStorage.setItem(TOLD, JSON.stringify([...told, ...mine.map(m => [m, TAB, now])])); } catch (e) {}
+  return mine;
+}
+function hush() { if (alertUp) { alertUp.close(); alertUp = null; } alertFor = []; testTill = 0; }
+const short = v => { let x = 7; for (const c of JSON.stringify(v)) x = (x * 31 + c.charCodeAt(0)) >>> 0; return x.toString(36); };   // a mark never holds the words
+// What in this task is for them now: one mark for each. A mark that starts with x is a question or a file that is settled or cannot be
+// answered now: if they take their answer back, or put the task back in To do, it is no news. An approval that the agent's own change
+// has cancelled has a mark of its own, so that one is.
+function wantsThem(t) {
+  if ((isAsk(t) ? t.status === 'cancelled' : isAgentTask(t)) && !needsHuman(t)) return [];
+  const marks = [];
+  if (t.kind !== 'notice' && (needsHuman(t) || !isAsk(t))) {
+    const now = t.status === 'open' && !offCall(t);
+    if (now) marks.push('open');
+    const file = i => (t.files || []).some(f => f.direction !== 'agent' && (i === undefined || f.step_index === i));
+    const put = (m, wanted) => marks.push(now && wanted ? m : asSettled(t, m));
+    (t.steps || []).forEach((s, i) => {
+      const a = s.approve && approvalOf(t, i), again = a && a.decision === 'stale' ? '-' + short(a.at) : '';
+      if (s.approve || (s.choices || []).length) put('q' + short([s.text, s.choices, s.value, s.to, s.subject]) + again, s.approve ? !approveDecided(t, i) : !pickedIdx(t, i).length && !ownText(t, i));
+      if (s.upload) put('f' + short(s.text), !file(i));
+    });
+    if (t.upload) put('f', !file());
+  }
+  if (t.unread_replies) marks.push('reply' + Math.max(0, ...(t.thread || []).filter(m => m.kind === 'reply').map(m => m.seq)));
+  return marks;
+}
+function asSettled(t, m) { return 'x' + m + '/' + (t.steps || []).length; }     // with another number of steps an answer can be gone without them
+function newIn(t, was, cur) {                             // was, cur: its marks when last looked at, and now
+  const theirs = t.opened_by_human > knownAt;             // since then they put it back in To do themselves, maybe on another device
+  return cur.filter(m => m[0] !== 'x' && !was.includes(m) && !was.includes(asSettled(t, m)) && !(theirs && m === 'open'));
+}
+// What has ended is no longer "told": if it comes back, it is news again, also for a page that was loaded again since.
+function forgetEnded(was, cur) {
+  const told = stored(TOLD, []), all = new Set(state.tasks.map(t => t.id));
+  const left = told.filter(([m]) => {
+    const at = m.indexOf(':'), id = m.slice(0, at), mark = m.slice(at + 1);
+    return at < 0 || !all.has(id) || (cur.get(id) || []).includes(mark) || (was && !(was.get(id) || []).includes(mark));
+  });
+  if (left.length < told.length) try { localStorage.setItem(TOLD, JSON.stringify(left)); } catch (e) {}
+}
+function tell() {
+  if (!canTell || !state.loaded || streamOn) return;
+  const now = Date.now(), seen = watching(), was = known, cur = new Map(state.tasks.map(t => [t.id, wantsThem(t)]).filter(x => x[1].length));
+  known = cur;
+  if (seen ? now > testTill : alertFor.length && !alertFor.some(id => (cur.get(id) || []).some(m => m[0] !== 'x'))) hush();   // seen, or nothing in it needs them any more
+  forgetEnded(was, cur);
+  const newly = !was || !telling() ? [] : state.tasks.map(t => [t, newIn(t, was.get(t.id) || [], cur.get(t.id) || [])]).filter(x => x[1].length);
+  knownAt = state.version;
+  if (!newly.length) return;
+  // They look at the board in another tab, or on the Ask page (there only the asks are on their screen), or an alert has just been: later.
+  const [tab, at, ask] = stored(HERE, ['', 0]), there = tab !== TAB && now - at < 10000, soon = now - stored(TOLD_AT, 0) < TELL_GAP;
+  const news = [];
+  for (const [t, marks] of newly) {
+    const ours = look => firstTo(marks.map(m => t.id + ':' + m), look).map(m => m.slice(t.id.length + 1));
+    let fresh = ours(true);                               // first, or one put off for longer than TOLD_FOR would come up after all
+    if (!fresh.length) continue;
+    if (!seen && (soon || (there && (!ask || isAsk(t))))) { cur.set(t.id, cur.get(t.id).filter(m => !fresh.includes(m))); continue; }
+    fresh = ours();
+    if (fresh.length) news.push({ t, fresh });
+  }
+  if (seen || !news.length) return;
+  try { localStorage.setItem(TOLD_AT, now); } catch (e) {}
+  const one = news.length === 1 && news[0].t, reply = one && news[0].fresh.every(m => m.startsWith('reply'));
+  popUp(reply ? 'An agent replied' : one ? 'An agent needs you' : news.length + ' things need you', news.slice(0, 3).map(x => x.t.title).join('\n'), () => {
+    if (one && isAsk(one) && !needsHuman(one)) window.open('/x/ask', 'ftask_ask');     // its replies are read there; this tab stays, it tells them
+    else if (one) location.hash = '#task=' + encodeURIComponent(one.id);
+  });
+  alertFor = news.map(x => x.t.id);
+}
+function popUp(title, body, onclick) {                    // false: this browser shows none from a page
+  try {
+    const n = new Notification(title, { body, tag: 'ftask', renotify: true });
+    n.onclick = () => { window.focus(); n.close(); if (onclick) onclick(); };
+    alertUp = n; alertFor = []; testTill = 0;
+    return true;
+  } catch (e) { return false; }
+}
+function tellSignedOut() {                                // it ran out by itself: after Sign out the page starts afresh, and says nothing
+  if (!state.loaded || streamOn || !telling() || watching() || outMark() !== outSeen || !firstTo(['signed-out']).length) return;
+  popUp('Sign in to your board', 'Your sign-in has ended, so alerts have stopped.');
+}
+function tellUi() {
+  const $t = document.getElementById('tell-toggle'), on = telling();
+  document.getElementById('menu-btn').setAttribute('aria-label', 'More: shortcuts, ' + (canTell ? 'alerts, ' : '') + 'streaming mode, sign out');
+  $t.hidden = !canTell; $t.setAttribute('aria-pressed', String(on));
+  document.querySelectorAll('.tell-offer').forEach(p => { p.hidden = !canTell || on || streamOn || Notification.permission === 'denied'; });
+}
+function tellOffer() {
+  const b = h('button', { type: 'button', class: 'btn small' }, 'Tell me when something does');
+  b.addEventListener('click', switchTell);
+  setTimeout(tellUi, 0);
+  return h('p', { class: 'tell-offer', hidden: true }, b);
+}
+async function switchTell() {
+  const save = v => { try { localStorage.setItem(TELL, v); } catch (e) {} tellUi(); };
+  if (streamOn) return toast('Switch streaming mode off first: nothing may pop up on air.');
+  if (telling()) { save('0'); hush(); toast('Alerts are off in this browser.'); return; }
+  let may = Notification.permission;
+  if (may !== 'granted') try { may = await Notification.requestPermission(); } catch (e) {}
+  if (may === 'denied') { toast('Your browser blocks alerts from this board. Allow notifications for this address in its settings, then switch this on.'); return tellUi(); }
+  if (may !== 'granted') return toast('Alerts stay off until you allow notifications.');
+  save('1');
+  if (!telling() || !popUp('Alerts are on', 'Keep the board open in a tab. It can be behind other windows.')) { save('0'); return toast('This browser cannot show alerts from the board.'); }
+  testTill = Date.now() + 10000;                          // they are looking at the board, and that would close it at once
+  toast('Alerts are on, and a test is on your screen now. If you see none, allow notifications for your browser in this computer\u2019s settings.');
+}
+document.getElementById('tell-toggle').addEventListener('click', switchTell);
+window.addEventListener('storage', e => { if (e.key === TELL) tellUi(); });
+window.addEventListener('focus', () => { amHere(); tellUi(); tell(); readOpen(); });
+window.addEventListener('pagehide', hush);
+
+// ---------- make it yours (yours.py): the look, the first page, their lists, and an agent's proposal ----------
+const LOOK_KEY = 'ftask_look', NO_LOOK = { rev: -1, set: 0, last: null, css: '', open_on: '', lists: [], words: [], undo: false, changed: false, ask: null };
+let yours = NO_LOOK, preview = '';                        // preview: the id of the proposal this tab tries out
+function listIcon() {
+  const ns = 'http://www.w3.org/2000/svg', s = document.createElementNS(ns, 'svg'), u = document.createElementNS(ns, 'use');
+  s.setAttribute('class', 'i li'); s.setAttribute('aria-hidden', 'true'); u.setAttribute('href', '#i-list'); s.append(u);
+  return s;
+}
+const shownLook = () => preview && yours.ask && yours.ask.id === preview ? yours.ask : yours;
+const lists = () => shownLook().lists || [];
+const lookSheet = (() => { try { const s = document.adoptedStyleSheets[0] || new CSSStyleSheet(); document.adoptedStyleSheets = [s]; return s; } catch (e) { return null; } })();
+const $yours = document.getElementById('yours'), $yBar = document.getElementById('yours-bar');
+function wearLook() {
+  const css = shownLook().css;
+  if (lookSheet) lookSheet.replaceSync(css);              // what the server made; a browser without this keeps the original look
+  if (!preview) try { css ? localStorage.setItem(LOOK_KEY, css) : localStorage.removeItem(LOOK_KEY); } catch (e) {}
+  const paper = getComputedStyle(document.documentElement).getPropertyValue('--paper').trim();
+  document.querySelectorAll('meta[name=theme-color]').forEach(m => { m.dataset.was = m.dataset.was || m.content; m.content = css ? paper : m.dataset.was; });
+  $yBar.hidden = !preview; document.documentElement.toggleAttribute('data-preview', !!preview);
+}
+async function loadYours(got) {
+  const g = gen, y = got || await api('/api/yours');
+  if (g !== gen || y.rev < yours.rev) return;             // the mode changed meanwhile, or an older answer arrived late
+  const was = yours.ask, before = was && was.id;
+  yours = y;
+  if (preview && !(y.ask && y.ask.id === preview)) { preview = ''; if (!got) toast(y.last && was && y.last.task === was.task ? 'The preview has ended: you decided this in another tab.' : 'The preview has ended: your agent changed or withdrew it.'); }
+  wearLook();
+  if ((y.ask && y.ask.id) !== before) for (const c of $detailBody.querySelectorAll('.card[data-yours]')) c.dataset.sig = '';   // draw that card again
+  if ($yours.open) drawYours();
+  render();
+}
+function yoursRows(words) {
+  return words.map(w => h('div', null, h('dt', null, w.what), h('dd', null, ...w.swatches.map(c => { const s = h('span', { class: 'y-sw', 'aria-hidden': 'true' }); s.style.background = c; return s; }), w.text)));
+}
+function yoursPanel() {                                   // on the proposal's card, in the board's words: never the agent's
+  return h('section', { class: 'yours-what', 'aria-label': 'What would change' }, h('h4', null, 'What would change'), h('dl', { class: 'y-rows' }, ...yoursRows(yours.ask.words)),
+    h('p', null, 'Texts you approve and the sign-in keep the original look, whatever you choose. You can undo this at any time.'));
+}
+async function decideYours(what, btn, id) {               // id: the proposal that was in front of them when they pressed
+  if (!id || btn.disabled) return;
+  btn.disabled = true;
+  try {
+    const y = await api('/api/yours', { do: what, id });
+    preview = '';
+    await loadYours(y); await load();
+    toast(what === 'use' ? 'Your board has changed. Undo is under Make it yours.' : 'Left as it was. Your agent has been told.');
+  } catch (e) { toast('Not saved: ' + e.message); loadYours().catch(() => {}); }
+  finally { btn.disabled = false; }
+}
+function startPreview() {
+  preview = yours.ask.id; wearLook();
+  const f = yours.ask.open_on, m = lists().find(x => x.name === f) || lists().find(x => !yours.lists.some(o => o.name === x.name));
+  location.hash = m ? hashFor(m.show, '', '', m.name) : hashFor(VIEWS[f] ? f : 'todo');      // the list that is new, or the page it would open on
+  render(); announce('Preview on. Only you see this.');
+  document.getElementById('yb-use').focus({ preventScroll: true });
+}
+function stopPreview() {
+  const t = yours.ask && yours.ask.task;
+  preview = ''; wearLook();
+  if (t) location.hash = hashFor('todo', '', t);
+  render();
+}
+const Y_TRY = ['Make my ftask board dark green.', 'Add a list to my ftask board with everything under 5 minutes.', 'Open my ftask board on Waiting.'];
+function drawYours() {
+  document.getElementById('y-try').replaceChildren(...Y_TRY.map(s => {
+    const b = h('button', { type: 'button', class: 'btn small', 'aria-label': 'Copy: ' + s }, 'Copy');
+    const words = h('span', null, s);
+    b.addEventListener('click', async () => { b.textContent = await copyText(s, words) === false ? 'Select it and copy' : 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 2000); });
+    return h('li', null, words, b);
+  }));
+  document.getElementById('y-now').replaceChildren(...(yours.words.length ? yoursRows(yours.words) : [h('div', null, h('dd', null, 'The original look. No lists of your own yet.'))]));
+  document.getElementById('y-undo').hidden = !yours.undo;
+  document.getElementById('y-original').hidden = !yours.changed;
+  document.getElementById('y-err').hidden = true;
+}
+async function backYours(what, btn) {
+  const err = document.getElementById('y-err');
+  btn.disabled = true; err.hidden = true;
+  try { await loadYours(await api('/api/yours', { do: what, set: yours.set })); announce(what === 'undo' ? 'Undone' : 'Back to the original'); document.getElementById('y-close').focus(); }
+  catch (e) { await loadYours().catch(() => {}); err.textContent = 'Not changed: ' + e.message; err.hidden = false; }
+  finally { btn.disabled = false; }
+}
+document.getElementById('yours-open').addEventListener('click', () => { drawYours(); $yours.showModal(); });
+document.getElementById('y-close').addEventListener('click', () => $yours.close());
+document.getElementById('y-undo').addEventListener('click', e => backYours('undo', e.currentTarget));
+document.getElementById('y-original').addEventListener('click', e => backYours('original', e.currentTarget));
+document.getElementById('yb-stop').addEventListener('click', stopPreview);
+document.getElementById('yb-use').addEventListener('click', e => {
+  if (yours.ask && drafts.get(draftKey(yours.ask.task, 'chat'))) { stopPreview(); toast('Not saved yet: you typed a message on this task but did not send it. Press Send, or empty the box.'); return; }
+  decideYours('use', e.currentTarget, preview);
+});
+
 // ---------- routing ----------
 function route() {
   const p = new URLSearchParams(location.hash.slice(1));
   const view = VIEWS[p.get('view')] ? p.get('view') : 'todo';
-  return { view, project: p.get('project') || '', task: p.get('task') || '' };
+  const mine = streamOn ? null : lists().find(x => x.name === p.get('list'));      // one of their own lists (yours.py)
+  return { view: mine ? mine.show : view, project: mine ? '' : p.get('project') || '', task: p.get('task') || '', list: mine ? mine.name : '', mine };
 }
-function hashFor(view, project, task) {
+function hashFor(view, project, task, list) {
   const p = new URLSearchParams({ view });
-  if (project) p.set('project', project);
+  if (list) p.set('list', list); else if (project) p.set('project', project);
   if (task) p.set('task', task);
   return '#' + p.toString();
 }
 // one-at-a-time view: where we were, so a task that leaves the view (done, cancelled) is replaced by the next one
 const focus = { id: '', idx: 0 };
 let query = '';
-function openTask(id) { const r = route(); location.hash = hashFor(r.view, r.project, id); }
+function openTask(id) { const r = route(); location.hash = hashFor(r.view, r.project, id, r.list); }
 function closeFocus() {
   const r = route(), id = r.task;
-  location.hash = hashFor(r.view, r.project);
+  location.hash = hashFor(r.view, r.project, '', r.list);
   setTimeout(() => {                                      // back in the list: land on the task we were looking at
     const c = id && $list.querySelector('[data-id="' + CSS.escape(id) + '"] a');
     if (c) { c.focus({ preventScroll: true }); c.scrollIntoView({ block: 'nearest' }); }
@@ -1123,11 +1435,40 @@ function stepFocus(d) {
   const all = visibleTasks(r), i = all.findIndex(t => t.id === r.task);
   const j = i + d;
   if (i < 0 || j < 0 || j >= all.length) return;
-  location.hash = hashFor(r.view, r.project, all[j].id);
+  location.hash = hashFor(r.view, r.project, all[j].id, r.list);
 }
 
 // ---------- rendering ----------
-const lookedFor = new Set();                              // tasks a link named that the list did not hold: it was read again for them
+// A link to a task the list does not hold (added since it was read): the list is read again, and only a read that started after
+// that and was really used says the task is not there. One dropped because a save was running, or that failed, says nothing (poll
+// and api read again), and a redraw meanwhile leaves the address alone.
+let look = null;                                          // { task, after: the last read started before, done, out: they closed the sign-in, asking }
+// The list holds recent finished tasks only, so the task itself is asked for before the page says that there is none. Never another task in
+// its place: they would answer the wrong one.
+async function oneTask(ref) {
+  try { const t = await api('/api/tasks/' + encodeURIComponent(ref), undefined, { quiet: true }); return t.steps ? t : null; }
+  catch (e) { if (['NotFound', 'Ambiguous'].includes(e.code)) return null; throw e; }
+}
+async function askForIt() {
+  const l = look, g = gen;
+  if (l.asking) return;
+  l.asking = true;
+  let t = null;
+  try { if (!l.out) t = await oneTask(l.task); }
+  catch (e) { l.asking = l.done = false; return; }        // no answer says nothing: the next poll reads again
+  if (look !== l) return;
+  look = null;
+  if (g !== gen) return render();                         // the mode was switched meanwhile: ask again in this one
+  const r = route();
+  if (t) {                                                // by its id from here on: on air a key is masked, so the list cannot be searched for it
+    if (!state.tasks.some(x => x.id === t.id)) { linked = t.id; state.tasks = [...state.tasks, t]; }
+    history.replaceState(null, '', hashFor(r.view, r.project, t.id, r.list));
+    return render();
+  }
+  history.replaceState(null, '', hashFor(r.view, r.project, '', r.list));
+  if (!l.out) toast('That task is not on this board.');
+  render();
+}
 // The agents' own tasks: hidden from To do and Waiting unless one is overdue
 // or needs them (a question step or an upload; agents' status replies don't count); a count line shows how many are hidden and can show them.
 let showClaude = false;
@@ -1250,7 +1591,7 @@ function renderChrome(r) {
   for (const [name, v] of Object.entries(VIEWS)) {
     const a = document.getElementById('tab-' + name);
     a.href = hashFor(name, r.project);
-    if (name === r.view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    if (name === r.view && !r.mine) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     const n = sumCounts(v.statuses, '');
     const c = document.getElementById('cnt-' + name);
     c.textContent = n; c.classList.toggle('hot', name === 'todo' && n > 0);
@@ -1265,10 +1606,23 @@ function renderChrome(r) {
   const projects = Object.keys(state.counts).filter(p => sumCounts(view.statuses, p) > 0);
   if (r.project && !projects.some(p => p.toLowerCase() === r.project.toLowerCase())) projects.push(r.project);
   projects.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+  const mine = streamOn ? [] : lists();
+  document.getElementById('mine-sec').hidden = !mine.length;
+  const mineChip = m => {
+    const n = mineCount(m), on = r.list === m.name;
+    const b = h('button', { type: 'button', class: 'chip-btn', 'aria-pressed': String(on), dataset: { list: m.name } }, listIcon(), h('span', null, m.name), ' ', h('span', { class: 'n' }, String(n)));
+    b.setAttribute('aria-label', 'Your list ' + m.name + ', ' + n + (n === 1 ? ' task' : ' tasks'));
+    b.addEventListener('click', () => { location.hash = on ? hashFor(m.show) : hashFor(m.show, '', '', m.name); });
+    return h('li', null, b);
+  };
+  const $mine = document.getElementById('mine'), onMine = $mine.contains(document.activeElement) ? document.activeElement.dataset.list : null;
+  $mine.replaceChildren(...mine.map(mineChip));
+  if (onMine !== null) { const b = [...$mine.querySelectorAll('button')].find(x => x.dataset.list === onMine); if (b) b.focus(); }
   for (const box of [$chips, $chipsTop]) {
-    const focusedProject = document.activeElement && box.contains(document.activeElement) ? document.activeElement.dataset.project : null;
+    const was = document.activeElement && box.contains(document.activeElement) ? document.activeElement.dataset : null;
+    const focusedProject = was ? was.project ?? null : null, focusedList = was ? was.list ?? null : null;
     const mk = (label, project, n) => {
-      const pressed = project.toLowerCase() === r.project.toLowerCase();
+      const pressed = !r.mine && project.toLowerCase() === r.project.toLowerCase();
       const dot = project ? h('span', { class: 'dot', 'aria-hidden': 'true' }) : null;
       if (dot) dot.style.setProperty('--hue', hue(project));
       const b = h('button', { type: 'button', class: 'chip-btn', 'aria-pressed': pressed ? 'true' : 'false', dataset: { project } },
@@ -1278,19 +1632,21 @@ function renderChrome(r) {
       return h('li', null, b);
     };
     const items = [mk(box === $chips ? 'All projects' : 'All', '', sumCounts(view.statuses, ''))];
+    if (box === $chipsTop) items.push(...mine.map(mineChip));
     for (const p of projects) items.push(mk(p, p, sumCounts(view.statuses, p)));
     box.replaceChildren(...items);
+    if (focusedList !== null) { const b = [...box.querySelectorAll('button')].find(x => x.dataset.list === focusedList); if (b) b.focus(); }
     if (focusedProject !== null) {
       const again = [...box.querySelectorAll('button')].find(b => b.dataset.project === focusedProject);
       if (again) again.focus();
     }
-    if (box === $chipsTop && !focusedProject) {          // keep the chosen project in view in the scrolling row
+    if (box === $chipsTop && !focusedProject) {          // keep the chosen project or list in view in the scrolling row
       const on = box.querySelector('[aria-pressed="true"]');
-      if (on && on.dataset.project) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      if (on && (on.dataset.project || on.dataset.list)) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
   }
-  $listH.textContent = view.label + (r.project ? ' – ' + r.project : '');
-  const nh = hiddenCount(view.statuses, r.project);
+  $listH.textContent = r.list || view.label + (r.project ? ' – ' + r.project : '');
+  const nh = r.mine ? 0 : hiddenCount(view.statuses, r.project);
   const what = r.view === 'done' ? 'finished' : 'scheduled';
   const $ch = document.getElementById('claude-hidden');
   $ch.hidden = !nh;
@@ -1300,7 +1656,7 @@ function renderChrome(r) {
       : nh + ' of the agents’ own task' + (nh === 1 ? '' : 's') + ' hidden: ' + (r.view === 'done' ? 'finished, nothing for you.' : 'scheduled, nothing needed from you.');
     document.getElementById('claude-hidden-btn').textContent = showClaude ? 'Hide them' : 'Show them';
   }
-  const nn = r.view === 'todo' ? state.tasks.filter(t => freshNoticeAny(t) && (!r.project || t.project === r.project)).length : 0;
+  const nn = r.view === 'todo' && !r.mine ? state.tasks.filter(t => freshNoticeAny(t) && (!r.project || t.project === r.project)).length : 0;
   const $nh = document.getElementById('notice-hidden');
   $nh.hidden = !nn;
   if (nn) {
@@ -1318,11 +1674,17 @@ function haystack(t) {
   return [t.title, t.why, t.tried, t.project, t.key, t.id, t.waiting_on, t.note, t.created_by,
     ...t.steps.flatMap(s => [s.text, s.value, ...(s.choices || [])])].filter(Boolean).join('\n').toLowerCase();
 }
+const wordsOf = s => (s || '').toLowerCase().split(/\s+/).filter(Boolean);
+function inMine(t, m) {                                   // does this task belong in their list? (its view is checked by inView)
+  return (!m.projects || m.projects.some(p => p.toLowerCase() === t.project.toLowerCase())) && (!m.kinds || m.kinds.includes(t.kind)) &&
+    (!m.max_minutes || (t.minutes != null && t.minutes <= m.max_minutes)) && (!m.words || (hs => wordsOf(m.words).every(w => hs.includes(w)))(haystack(t)));
+}
+const mineCount = m => state.tasks.filter(t => inView(t, m.show) && !hiddenClaude(t) && inMine(t, m)).length;
 function visibleTasks(r) {
   const view = VIEWS[r.view];
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const words = wordsOf(query);
   const ts = state.tasks.filter(t => inView(t, r.view) && !hiddenClaude(t) &&
-    (!r.project || t.project.toLowerCase() === r.project.toLowerCase()) &&
+    (!r.project || t.project.toLowerCase() === r.project.toLowerCase()) && (!r.mine || inMine(t, r.mine)) &&
     (!words.length || (hs => words.every(w => hs.includes(w)))(haystack(t))));
   const byPri = (a, b) => a.priority - b.priority || a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id);
   if (r.view === 'done') ts.sort((a, b) => (b.done_at || b.updated_at).localeCompare(a.done_at || a.updated_at));
@@ -1366,7 +1728,7 @@ document.getElementById('order-kind').addEventListener('click', () => setOrder('
 
 const $pager = document.getElementById('pager');
 function renderPager(r, all, i) {
-  document.querySelector('#pg-back .lbl').textContent = VIEWS[r.view].label + (r.project ? ' \u00b7 ' + r.project : '');
+  document.querySelector('#pg-back .lbl').textContent = r.list || VIEWS[r.view].label + (r.project ? ' \u00b7 ' + r.project : '');
   document.getElementById('pg-pos').textContent = (i + 1) + ' of ' + all.length;
   document.getElementById('pg-prev').disabled = i <= 0;
   document.getElementById('pg-next').disabled = i >= all.length - 1;
@@ -1387,7 +1749,9 @@ document.getElementById('claude-hidden-btn').addEventListener('click', () => {
 function render() {
   if (!state.loaded) return;
   const r = route();
+  if (look && look.task !== r.task) look = null;
   const wanted = r.task && state.tasks.find(t => t.id === r.task || t.key === r.task);
+  if (linked && !(wanted && wanted.id === linked)) { state.tasks = state.tasks.filter(t => t.id !== linked); linked = ''; }   // they have left it
   if (!wanted || wanted.id !== noticeOpen) noticeOpen = wanted && r.view === 'todo' && freshNotice(wanted) ? wanted.id : '';
   renderChrome(r);
   const ts = visibleTasks(r);
@@ -1397,12 +1761,11 @@ function render() {
     if (i < 0) {
       const t = state.tasks.find(x => x.id === r.task || x.key === r.task);
       if (t && askHides(t)) { location.replace('/x/ask/' + t.id); return; }   // an ask lives on the Ask page
-      if (!t && !lookedFor.has(r.task)) {                 // a link to a task added since the list was read: read it once more
-        lookedFor.add(r.task);
-        load().catch(() => {}).then(render);
-        return;
-      }
-      if (t && focus.id !== t.id) {
+      if (!t && !look) { look = { task: r.task, after: reads, done: false }; readAgain().catch(() => {}); }
+      if (!t && !look.done) return;
+      if (!t && focus.id !== r.task) { askForIt(); return; }
+      if (!t) look = null;                                // it was open and has been deleted: the next one, as when it leaves this view
+      if (t && (focus.id !== t.id || r.task !== t.id || !location.hash.includes('view='))) {      // the board's own addresses hold the id and the view
         if (hiddenClaude(t)) showClaude = true;             // a link to one of the agents' own tasks: show them, or it could never open
         // a link straight to a task (by id or key): open it in the view it belongs to, unfiltered
         const v = Object.keys(VIEWS).find(k => inView(t, k));
@@ -1410,12 +1773,12 @@ function render() {
         history.replaceState(null, '', hashFor(v, '', t.id)); return render();
       }
       if (!ts.length) {                                   // nothing left here: back to the (empty) list
-        history.replaceState(null, '', hashFor(r.view, r.project)); focus.id = '';
-        if (t) toast('That was the last one in ' + VIEWS[r.view].label + '.');
+        history.replaceState(null, '', hashFor(r.view, r.project, '', r.list)); focus.id = '';
+        if (t) toast('That was the last one in ' + (r.list || VIEWS[r.view].label) + '.');
         return render();
       }
       i = Math.min(focus.idx, ts.length - 1);             // the task left this view: show the one that took its place
-      history.replaceState(null, '', hashFor(r.view, r.project, ts[i].id));
+      history.replaceState(null, '', hashFor(r.view, r.project, ts[i].id, r.list));
     }
     open = ts[i];
     moved = focus.id !== open.id;
@@ -1433,7 +1796,7 @@ function render() {
   if (budgetOrder()) { later = ts.filter(isLater); main = ts.filter(t => !later.includes(t)); }
   // a long list (the Done tab holds thousands) is drawn in pages: the first LIST_PAGE rows, then "Show more"; the open
   // task's row is always drawn, and a search runs over every task, not only the drawn ones
-  const key = r.view + '|' + r.project + '|' + query;
+  const key = r.view + '|' + r.project + '|' + r.list + '|' + query;
   if (listPage.key !== key) { listPage.key = key; listPage.n = LIST_PAGE; }
   let shown = main.slice(0, listPage.n);
   if (open && !shown.includes(open) && main.includes(open)) shown = main.slice(0, main.indexOf(open) + 1);
@@ -1449,7 +1812,7 @@ function render() {
   $empty.hidden = ts.length > 0;
   if (!ts.length) {
     const v = VIEWS[r.view];
-    const clear = !query && !r.project && r.view === 'todo';
+    const clear = !query && !r.project && !r.mine && r.view === 'todo';
     const svgNS = 'http://www.w3.org/2000/svg', mark = clear ? document.createElementNS(svgNS, 'svg') : null;
     if (mark) {
       mark.setAttribute('class', 'allclear'); mark.setAttribute('viewBox', '0 0 56 56'); mark.setAttribute('aria-hidden', 'true');
@@ -1459,24 +1822,26 @@ function render() {
     }
     const out = query ? h('button', { type: 'button', class: 'btn small' }, 'Clear the search') : null;
     if (out) out.addEventListener('click', () => { $q.value = ''; query = ''; render(); $q.focus(); });
-    if (!(clear && $empty.querySelector('.allclear'))) $empty.replaceChildren(mark || '', h('b', null, query ? 'No matches' : v.emptyBig),
-      query ? 'Nothing in ' + v.label + ' matches \u201c' + query + '\u201d.'
-            : r.project ? v.empty.replace(/\.$/, '') + ' for ' + r.project + '.' : v.empty, out ? h('p', null, out) : '');
+    if (!(clear && $empty.querySelector('.allclear'))) $empty.replaceChildren(mark || '', h('b', null, query ? 'No matches' : r.mine ? 'Nothing here now' : v.emptyBig),
+      r.mine && !query ? 'No task fits your list \u201c' + r.list + '\u201d at the moment.' : query ? 'Nothing in ' + (r.list || v.label) + ' matches \u201c' + query + '\u201d.'
+            : r.project ? v.empty.replace(/\.$/, '') + ' for ' + r.project + '.' : v.empty, out ? h('p', null, out) : '', clear ? tellOffer() : '');
   }
   const mins = ts.reduce((a, t) => a + (t.status === 'open' || t.status === 'waiting' ? (t.minutes || 0) : 0), 0);
-  const all = sumCounts(VIEWS[r.view].statuses, r.project);
+  const all = r.mine ? ts.length : sumCounts(VIEWS[r.view].statuses, r.project);
   $listSum.textContent = !ts.length ? '' : (r.view === 'done' && !query && all > ts.length)
     ? 'the latest ' + ts.length + ' of ' + all.toLocaleString()                // the server sends recent finished tasks only
     : ts.length + (ts.length === 1 ? ' task' : ' tasks') + (mins ? ' \u00b7 about ' + fmtMin(mins) : '');
-  document.getElementById('focus-start').disabled = !ts.length;
+  document.getElementById('focus-start').disabled = !ts.length; document.getElementById('focus-start').hidden = !!open;   // with a task open it would do nothing
+  firstRun(open);
   document.getElementById('de-start').hidden = $detailEmpty.querySelector('.keys').hidden = !ts.length;
   const hr = new Date().getHours();
   document.getElementById('de-greet').textContent = (hr < 5 ? 'Still up' : hr < 12 ? 'Good morning' : hr < 18 ? 'Good afternoon' : 'Good evening') + ', ' + new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
   const need = ts.filter(t => t.kind !== 'notice').length;       // a "Done for you" card asks for nothing
-  document.getElementById('de-big').textContent = ts.length ? (r.view === 'todo' ? (need || 'Nothing') + (need > 1 ? ' things need you' : need ? ' thing needs you' : ' needs you') : ts.length + ' in ' + VIEWS[r.view].label) : VIEWS[r.view].emptyBig;
-  document.getElementById('de-sub').textContent = ts.length ? (mins ? 'About ' + fmtMin(mins) + ' in all. ' : '') + 'Pick one on the left, or start at the top and go through them with Next.' : VIEWS[r.view].empty;
+  document.getElementById('de-big').textContent = ts.length ? (r.view === 'todo' ? (need || 'Nothing') + (need > 1 ? ' things need you' : need ? ' thing needs you' : ' needs you') : ts.length + ' in ' + (r.list || VIEWS[r.view].label)) : r.mine ? 'Nothing here now' : VIEWS[r.view].emptyBig;
+  document.getElementById('de-sub').textContent = ts.length ? (mins ? 'About ' + fmtMin(mins) + ' in all. ' : '') + (ts.length === 1 ? 'Open it, answer it, then press Mark done.' : 'Pick one on the left, or open the first and go through them with Next.') : r.mine ? 'No task fits this list at the moment.' : VIEWS[r.view].empty;
   // the open task
   placeCards($detailBody, open ? [open] : []);
+  if (moved || !open) markTyped();                         // another card, or none: boxes went with the one before
   $detailEmpty.hidden = !!open;
   if (open && moved) {
     const card = $detailBody.firstElementChild;
@@ -1488,13 +1853,14 @@ function render() {
       if (row && !isPhone()) row.scrollIntoView({ block: 'nearest' });
     }, 0);
   }
-  if (open && open.unread_replies) {                      // the task is open: they are reading it, so replies count as seen
-    const rid = open.id;
-    setTimeout(() => {
-      const cur = state.tasks.find(x => x.id === rid);
-      if (!document.hidden && focus.id === rid && cur && cur.unread_replies) markRead(rid, true);
-    }, 1500);
-  }
+  readOpen();
+}
+// The task that is open is being read, so its replies count as seen. With alerts on only while they work in this window: beside
+// another one they are told of a reply, and it stays new until they come back.
+const lookingOn = () => !document.hidden && (document.hasFocus() || !telling());
+function readOpen() {
+  const rid = focus.id, has = () => (state.tasks.find(x => x.id === rid) || {}).unread_replies;
+  if (rid && lookingOn() && has()) setTimeout(() => { if (lookingOn() && focus.id === rid && has()) markRead(rid, true); }, 1500);
 }
 
 // ---------- a task in the list: one short row; tapping it opens the task ----------
@@ -1551,7 +1917,13 @@ function buildRow(t, cur) {
   if (cur) row.setAttribute('aria-current', 'true');
   return row;
 }
-// the first visit: one line on how the board works, until they say "Got it"
+// the first visit: what to do with the first task, step by step, until one is closed; then one line on how the board works. Until they say "Got it"
+function firstRun(open) {
+  const ol = document.getElementById('first-steps'), t = sumCounts(['done', 'cancelled'], '') ? null : open || state.tasks.find(x => x.status === 'open');
+  ol.hidden = !t; document.getElementById('first-tip').hidden = !!t;
+  const at = !open ? 0 : unanswered(open).length ? 1 : 2;      // where they are now
+  [...ol.children].forEach((li, i) => { li.classList.toggle('past', i < at); if (i === at) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current'); });
+}
 (() => {
   const k = 'ftask.seen-first-tip', box = document.getElementById('whatsnew');
   let seen = true; try { seen = localStorage.getItem(k) === '1'; } catch (e) {}
@@ -1584,7 +1956,10 @@ function placeRows(box, ts, openId) {                     // `box` holds exactly
 function placeCards(box, ts) {                           // make `box` hold exactly these tasks' cards, in this order
   const existing = new Map([...box.children].map(c => [c.dataset.id, c]));
   const keep = new Set(ts.map(t => t.id));
-  for (const [id, el] of existing) if (!keep.has(id)) { el.remove(); existing.delete(id); }
+  for (const [id, el] of existing) if (!keep.has(id)) {
+    if (el.contains(document.activeElement)) document.activeElement.blur();      // leaving a box saves it; not every browser says so when it is removed
+    el.remove(); existing.delete(id);
+  }
   ts.forEach((t, idx) => {
     let el = existing.get(t.id);
     if (!el) el = buildCard(t);
@@ -1592,9 +1967,9 @@ function placeCards(box, ts) {                           // make `box` hold exac
       if (el.dataset.sig !== structSig(t)) {
         if (isBusy(el)) { patchCard(el, t); }          // don't yank the card from under the user; retry later
         else {
-          const onTitle = el.contains(document.activeElement), n = buildCard(t);
+          const inIt = el.contains(document.activeElement), at = placeIn(el), n = buildCard(t);
           el.replaceWith(n); el = n;
-          if (onTitle) n.querySelector('h3').focus({ preventScroll: true });
+          if (inIt) backToPlace(n, at);
         }
       } else patchCard(el, t);
     }
@@ -1603,11 +1978,43 @@ function placeCards(box, ts) {                           // make `box` hold exac
   });
 }
 
+// A button that is switched off while it saves, or goes away once it has, loses the focus: with a keyboard or a screen reader they would
+// be back at the top of the page. Whoever pressed it with the keyboard gets the focus back, there or on what took its place. Not after
+// a mouse or a finger: there a later press of Space, to scroll, would press the button again.
+const byKeys = b => !!b && b === document.activeElement && b.matches(':focus-visible');
+function focusLost() { const a = document.activeElement; return !a || a === document.body || a.disabled || (!!a.checkVisibility && !a.checkVisibility()); }
+function handBack(el) {
+  if (!el || !el.isConnected || !focusLost()) return;
+  if (!el.matches('button, textarea')) el.tabIndex = -1;
+  el.dataset.back = '1';                                  // put there by the page: the card may still be drawn again (isBusy)
+  el.addEventListener('blur', () => { delete el.dataset.back; }, { once: true });
+  el.focus({ preventScroll: true });
+  el.scrollIntoView({ block: 'nearest' });                // what replaced the button can be a long text away from it
+}
+// The card is drawn again while they are in it: where they were, so that they are put back at the same option, line or box. Only when that
+// step still asks the same and the option says the same; else the title has the focus.
+const PLACES = ['.choice', '.ap-state', '.ap-moved', '.q-text', '.chat textarea'];
+function placeIn(card) {
+  const a = document.activeElement, sel = PLACES.find(x => a && a.matches(x)), li = a && a.closest('.steps > li');
+  if (!sel || !card.contains(a)) return null;
+  const q = li && li.querySelector('.q-text');
+  return { sel, step: li ? [...li.parentNode.children].indexOf(li) : -1, q: q ? q.textContent : '', ci: a.dataset.ci, text: sel === '.choice' ? a.textContent : '' };
+}
+function backToPlace(card, at) {
+  const li = at && at.step >= 0 ? card.querySelectorAll('.steps > li')[at.step] : null, q = li && li.querySelector('.q-text');
+  const same = at && (at.step < 0 || (q && q.textContent === at.q));
+  const el = same && [...(li || card).querySelectorAll(at.sel)].find(x => x.checkVisibility() && (x.textContent || x.matches('textarea')) && (at.sel !== '.choice' || (x.dataset.ci === at.ci && x.textContent === at.text && !x.disabled)));
+  if (el) handBack(el); else card.querySelector('h3').focus({ preventScroll: true });
+}
+function toNotice(id) {                                   // refused, because the agent changed or removed the step: on to the line that says so
+  const card = liveCard(id); if (!card) return;
+  handBack([...card.querySelectorAll('.ap-moved, .step-gone')].find(x => x.checkVisibility()) || card.querySelector('h3'));
+}
 function isBusy(card) {                                  // the title has the focus from the moment they open a task: that is not busy
   const at = document.activeElement;
-  return (card.contains(at) && !at.matches('h3, .ap-moved')) || [...card.querySelectorAll('textarea')].some(ta => ta.value !== ta.dataset.saved)
+  return (card.contains(at) && !at.matches('h3, .ap-moved, [data-back]')) || [...card.querySelectorAll('textarea')].some(ta => ta.value !== ta.dataset.saved)
     || [...card.querySelectorAll('.q-own input')].some(x => x.value.trim() !== x.dataset.saved)
-    || +(card.dataset.uploading || 0) > 0;
+    || uploading(card.dataset.id);
 }
 
 function patchCard(card, t) {
@@ -1646,8 +2053,16 @@ function patchCard(card, t) {
 
 function linkEl(url, t, i) {
   if (streamOn) {                                         // url is the domain only; the href is an opaque redirect
+    if (/^(tel|sms)$/i.test(url)) url = (url.toLowerCase() === 'tel' ? 'Call' : 'Text') + ' (number hidden on stream)';
     return h('p', { class: 'step-link' },
       h('a', { href: '/api/tasks/' + t.id + '/go/' + i, target: '_blank', rel: 'noopener noreferrer' }, url, h('span', { class: 'sr' }, ' (opens in a new tab)')));
+  }
+  const own = /^\/x\/([a-z][a-z0-9-]*)[\w\/-]*$/.exec(url);     // a page of this board: named as its tab is, and opened here
+  if (own) {
+    const tab = document.querySelector('#tab-' + own[1] + '[href^="/x/"] .lbl, #tab-x-' + own[1]);
+    const a = h('a', { href: url, 'data-app': '' }, 'Open ' + (tab ? tab.textContent.trim() : own[1]));
+    a.addEventListener('click', () => { a.target = uploading(t.id) ? '_blank' : ''; });     // leaving would cut an upload off
+    return h('p', { class: 'step-link' }, a);
   }
   const safe = safeUrl(url);
   if (!safe) return h('p', { class: 'step-link' }, url);
@@ -1820,6 +2235,18 @@ function patchFiles(card, t) {
   });
 }
 
+const failedUps = new Map();                              // task id -> the files that were not taken: { step, text, name, label, msg, air, said }
+const uploadsOn = new Map();                              // task id -> Set of those on their way { step, text, label, air, row, name() }: a card drawn again takes their rows over
+function uploading(id) { return !!(uploadsOn.get(id) && uploadsOn.get(id).size); }
+function failedName(e) { return streamOn && !e.air ? 'A file' : e.label; }      // chosen off air: its name is not for the stream
+function uploadTaken(id, which) { failedUps.set(id, (failedUps.get(id) || []).filter(e => !which(e))); dealtWith(id); }
+// The step whose box shows a file that was not taken: the one it was chosen for, wherever the agent has put it; null: Files on the task.
+function failedAt(t, e) {
+  const at = i => !!(t.steps[i] && t.steps[i].upload);
+  if (e.step == null || (at(e.step) && (t.steps[e.step].text === e.text || e.air !== streamOn))) return e.step;    // in the other mode the words differ
+  const i = t.steps.findIndex((s, n) => at(n) && s.text === e.text);
+  return i < 0 ? null : i;
+}
 function attachZone(t, stepIdx, step) {
   const id = t.id;
   const open = t.status === 'open' || t.status === 'waiting';
@@ -1857,13 +2284,24 @@ function attachZone(t, stepIdx, step) {
     });
     zone.append(dz, input, ups);
     let chain = Promise.resolve();
-    const card = () => zone.closest('.card');
-    const bump = d => { const c = card(); if (c) c.dataset.uploading = String(Math.max(0, +(c.dataset.uploading || 0) + d)); };
-    function addError(name, msg) {
-      const row = h('li', { class: 'uprow' }, h('div', { class: 'fname' }, name || 'Upload'), h('p', { class: 'err', role: 'alert' }, msg));
+    const chosen = { step: stepIdx, text: step ? step.text : '', air: streamOn };
+    const liveUps = () => {                               // the list of the card on the screen now
+      const c = liveCard(id), at = failedAt(state.tasks.find(x => x.id === id) || t, chosen);
+      return c && c.querySelector('.attach[data-step="' + (at == null ? '' : at) + '"] .ups');
+    };
+    const errRow = (row, e) => {
       const x = h('button', { type: 'button', class: 'btn small quiet' }, 'Dismiss');
-      x.addEventListener('click', () => { row.remove(); pick.focus(); });
-      row.append(h('div', { class: 'fact' }, x)); ups.append(row);
+      x.addEventListener('click', () => { uploadTaken(id, f => f === e); row.remove(); pick.focus(); });
+      row._failed = e;
+      row.replaceChildren(h('div', { class: 'fname' }, failedName(e)), h('p', { class: 'err', role: 'alert' }, streamOn && !e.air ? 'Not uploaded.' : e.msg), h('div', { class: 'fact' }, x));
+      return row;
+    };
+    const countUps = () => { const c = liveCard(id); if (c) c.dataset.uploading = String(uploadsOn.get(id).size); };
+    const notTaken = (name, label, msg) => { const e = { ...chosen, name, label, msg, said: false }; failedUps.set(id, [...(failedUps.get(id) || []), e]); return e; };
+    ups.append(...(failedUps.get(id) || []).filter(e => failedAt(t, e) === stepIdx).map(e => errRow(h('li', { class: 'uprow' }), e)));   // the card was drawn again
+    for (const u of uploadsOn.get(id) || []) if (failedAt(t, u) === stepIdx) { u.name(); ups.append(u.row); }
+    function addError(name, msg) {
+      ups.append(errRow(h('li', { class: 'uprow' }), notTaken('', name || 'Upload', msg)));
     }
     function enqueue(files, dropped) {
       for (const f of files) {
@@ -1875,9 +2313,13 @@ function attachZone(t, stepIdx, step) {
         const bar = h('progress', { max: '100', value: '0', 'aria-label': 'Uploading ' + nm });
         const cancel = h('button', { type: 'button', class: 'btn small quiet', 'aria-label': 'Cancel upload of ' + nm }, 'Cancel');
         const ctl = { xhr: null, cancelled: false };
-        cancel.addEventListener('click', () => { ctl.cancelled = true; if (ctl.xhr) ctl.xhr.abort(); row.remove(); });
+        cancel.addEventListener('click', () => { ctl.cancelled = true; if (ctl.xhr) ctl.xhr.abort(); row.remove(); uploadsOn.get(id).delete(up); countUps(); dealtWith(id); });      // Mark done need not wait for the request to end
         row.append(nameEl, meta, bar, h('div', { class: 'fact' }, cancel));
-        ups.append(row); bump(1);
+        const up = { ...chosen, label: nm, row, name: () => {
+          const n = failedName(up); nameEl.textContent = n;
+          bar.setAttribute('aria-label', 'Uploading ' + n); cancel.setAttribute('aria-label', 'Cancel upload of ' + n);
+        } };
+        ups.append(row); uploadsOn.set(id, (uploadsOn.get(id) || new Set()).add(up)); countUps();
         chain = chain.then(async () => {
           try {
             if (ctl.cancelled) return;                    // cancelled while it waited its turn: still counted off below
@@ -1885,17 +2327,17 @@ function attachZone(t, stepIdx, step) {
               bar.value = Math.round(p * 100);
               meta.textContent = Math.round(p * 100) + '% · ' + fmtSize(Math.round(f.size * p)) + ' of ' + fmtSize(f.size);
             });
-            row.remove(); ups.querySelectorAll('.uprow').forEach(x => { if (x.dataset.name === f.name) x.remove(); });      // the same file, now taken
-            announce('Uploaded ' + nm); toast('Uploaded ' + nm);
-            await load();
+            uploadsOn.get(id).delete(up); countUps();     // the board has it: Mark done need not wait until the list is read again
+            const now = state.tasks.find(x => x.id === id) || t, at = failedAt(now, chosen);
+            uploadTaken(id, e => { const p = failedAt(now, e); return e.name === f.name && (p === at || p === null); });     // null: its step has gone or was reworded
+            row.remove(); ((liveCard(id) || zone).querySelectorAll('.uprow')).forEach(x => { if (x._failed && !(failedUps.get(id) || []).includes(x._failed)) x.remove(); });      // the same file, now taken
+            const what = 'Uploaded ' + failedName({ label: nm, air: chosen.air }).replace('A file', 'a file'); announce(what); toast(what);
+            await load().catch(() => {});                 // it is there, also when the list cannot be read just now
           } catch (e) {
             if (ctl.cancelled) return;
-            row.dataset.name = f.name;
-            row.replaceChildren(h('div', { class: 'fname' }, nm), h('p', { class: 'err', role: 'alert' }, 'Not uploaded: ' + e.message));
-            const x = h('button', { type: 'button', class: 'btn small quiet' }, 'Dismiss');
-            x.addEventListener('click', () => { row.remove(); pick.focus(); });
-            row.append(h('div', { class: 'fact' }, x));
-          } finally { bump(-1); }
+            errRow(row, notTaken(f.name, nm, 'Not uploaded: ' + e.message));
+            const now = liveUps(); if (!row.isConnected && now) now.append(row);        // the card was drawn again while it was uploading
+          } finally { uploadsOn.get(id).delete(up); countUps(); dealtWith(id); }
         });
       }
     }
@@ -1918,9 +2360,11 @@ async function sendFile(taskId, stepIdx, file, ctl, onProgress) {
     if (cfg.free_bytes != null && file.size + cfg.reserve_bytes > cfg.free_bytes)
       throw new Error('Not enough disk space: the file is ' + fmtSize(file.size) + ' but only ' + fmtSize(Math.max(0, cfg.free_bytes - cfg.reserve_bytes)) + ' is free.');
   }
+  if (ctl.cancelled) throw new Error('cancelled');
   const url = '/api/tasks/' + taskId + '/upload?name=' + encodeURIComponent(file.name) +
     (file.type ? '&type=' + encodeURIComponent(file.type) : '') + (stepIdx != null ? '&step=' + stepIdx : '');
   const once = () => new Promise((resolve, reject) => {
+    if (ctl.cancelled) return reject(new Error('cancelled'));      // while it looked whether they are signed in
     const xhr = new XMLHttpRequest(); ctl.xhr = xhr;
     xhr.open('POST', url);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
@@ -2038,7 +2482,8 @@ function buildCard(t) {
     badges.append(h('span', { class: 'badge' + (d <= today ? ' due' : '') }, d < today ? 'Due since ' + d : d === today ? 'Due today' : 'From ' + d));
   }
   if (t.minutes != null) badges.append(h('span', { class: 'badge' }, '~' + t.minutes + ' min'));
-  if (stepCount(t)) badges.append(h('span', { class: 'badge progress' }, doneCount(t) + ' of ' + stepCount(t) + (stepCount(t) === 1 ? ' step' : ' steps')));
+  const boards = (t.key || '').startsWith('ftask/make-it-yours/');      // a change to this board: decided with its own buttons
+  if (stepCount(t) && !boards) badges.append(h('span', { class: 'badge progress' }, doneCount(t) + ' of ' + stepCount(t) + (stepCount(t) === 1 ? ' step' : ' steps')));
   if (openDays(t) >= 7) badges.append(h('span', { class: 'badge due', title: 'Added ' + new Date(t.created_at).toLocaleDateString() }, 'Open ' + openDays(t) + ' days'));
   const newReply = h('button', { type: 'button', class: 'badge reply-new', hidden: true });
   newReply.addEventListener('click', () => { markRead(id, false); const c = card.querySelector('.chat textarea'); if (c) c.focus(); });
@@ -2058,7 +2503,11 @@ function buildCard(t) {
 
   keepLeft(t); draftsLeft(t);
   for (const g of goneOf(id)) main.append(goneEl('div', id, g));
-  if (stepCount(t)) {
+  const offer = !streamOn && yours.ask && yours.ask.task === id && (t.status === 'open' || t.status === 'waiting');   // a change to this board
+  if (boards) card.dataset.yours = '1';
+  if (offer) main.append(yoursPanel());
+  else if (boards && !CLOSED.includes(t.status)) main.append(h('p', { class: 'banner' }, streamOn ? 'Switch streaming mode off to see this change and decide.' : 'This change is no longer on offer. Ask your agent to propose it again.'));
+  else if (stepCount(t)) {
     const ol = h('ol', { class: 'steps', role: 'list' });
     t.steps.forEach((s, i) => {
       if (i >= stepCount(t)) return;                      // a bare "Press Done" last step: the button is right below
@@ -2092,13 +2541,14 @@ function buildCard(t) {
       const cstate = h('span', { class: 'save-state', id: cid + '-s', role: 'status' }, !typed ? '' : typed.sending ? 'You pressed Send on this. If it is not in the messages above in a moment, press Send again.' : 'You typed this earlier; it is not sent.');
       const changed = cut => { const s = chatSends.get(id); if (s && cut(s.raw)) s.kept = false; };        // they went into the words that are being sent: all of it is theirs then
       cta.addEventListener('beforeinput', () => changed(raw => cta.selectionStart < raw.length));
-      cta.addEventListener('input', () => { changed(raw => !cta.value.startsWith(raw)); keepDraft(ckey, cta.value.trim() ? cta.value : ''); });
+      cta.addEventListener('input', () => { changed(raw => !cta.value.startsWith(raw)); keepDraft(ckey, cta.value.trim() ? cta.value : ''); if (!cta.value.trim() && notClosed.has(id)) dealtWith(id); });
       cta._said = words => { cstate.className = 'save-state ok'; cstate.textContent = words; };
       const sendMsg = async () => {
         const text = cta.value.trim();
         if (!text || chatSends.has(id) || moving.has(id)) return;
         if (looksSecret(text)) { cstate.className = 'save-state err'; cstate.textContent = 'Not sent. ' + CRED_REFUSAL; return; }
         const sent = { raw: cta.value.trimEnd(), kept: true };
+        const keys = byKeys(send);
         chatSends.set(id, sent); send.disabled = true; cstate.className = 'save-state'; cstate.textContent = 'Sending…';
         const g = gen;
         const same = () => (drafts.get(ckey) || { text: '' }).text.trim() === text;
@@ -2121,7 +2571,7 @@ function buildCard(t) {
           if (same()) keepDraft(ckey, drafts.get(ckey).text);
           cstate.className = 'save-state err'; cstate.textContent = 'Not sent: ' + e.message;
           if (e.code === 'ChatMoved') load().catch(() => {});
-        } finally { chatSends.delete(id); send.disabled = moving.has(id); lockChat(id); }
+        } finally { chatSends.delete(id); send.disabled = moving.has(id); lockChat(id); if (keys) { const c = liveCard(id); handBack(c && c.querySelector('.chat textarea')); } }
       };
       send.addEventListener('click', () => sendMsg());
       cta.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMsg(); } });
@@ -2141,46 +2591,99 @@ function buildCard(t) {
   const hint = h('span', null, onAir ? 'Streaming mode: what you type is added to the saved note, which stays hidden. Saves when you leave the box, or press Ctrl+Enter.'
                                      : 'Saves when you leave the box, or press Ctrl+Enter.');
   // On air the words are added to the stored note. Each lot has a mark of its own, sent again with it when the answer was lost, so the
-  // server adds it once.
-  let lot = null;                                         // { val, once }: sent, and no answer that it is stored
-  const add = async val => {
-    if (!lot || lot.val !== val) lot = { val, once: [...crypto.getRandomValues(new Uint8Array(16))].map(x => x.toString(16).padStart(2, '0')).join('') };
-    const r = await api('/api/tasks/' + id + '/note', { note: val, append: true, once: lot.once });
-    lot = null;
-    return r;
+  // server adds it once. Changed or written on after that: the lot is made sure of first, then the new words take its place (`instead`).
+  // A note is kept in this tab from the first letter until the board has it (drafts), with what it was written on (base) and when that was
+  // stored (at), and tried again when the card is opened. An emptied note too. What is on its way belongs to the task, not to the card:
+  // a card drawn again waits for the save of the one before it, and knows what that sent (noteSaves).
+  const nkey = draftKey(id, 'note'), left = drafts.get(nkey);
+  if (!noteSaves.has(nkey)) noteSaves.set(nkey, { turn: Promise.resolve(), sent: (left && left.sent) || [], lot: (left && left.lot) || null, at: left ? left.at : '' });
+  const ns = noteSaves.get(nkey);                         // sent: saves with no answer yet, or whose answer was lost (store.merge_note)
+  const send = async () => {                              // lot: { val, once, instead, prev, unsure }: sent, and no answer that it is stored
+    try { return await addNote(id, ns.lot); }
+    catch (e) {                                           // the board said no: that lot is not stored, the one before it is. After a try whose
+      if (!e.code) ns.lot.unsure = true;                  // answer was lost only a no to the words themselves says so: it looks for the mark first
+      else if (!ns.lot.unsure || ['ValidationError', 'TooLarge'].includes(e.code)) ns.lot = ns.lot.prev || null;
+      throw e;
+    }
   };
-  let sent = [], turn = Promise.resolve();                // sent: saves with no answer yet, or whose answer was lost (store.merge_note)
-  const save = () => turn = turn.then(saveNow);            // one at a time: each says what the one before it stored
+  const add = async val => {
+    if (ns.lot && ns.lot.val !== val) await send();
+    if (!ns.lot || ns.lot.val !== val) ns.lot = newLot(val, ns.lot);
+    keepSent(val);                                        // its mark too, before it goes out: a reload sends it again with the same one
+    return send();
+  };
+  const keepNote = () => {
+    if (ta.value === ta.dataset.saved) return keepDraft(nkey, '');
+    if (!drafts.has(nkey)) ns.at = (state.tasks.find(x => x.id === id) || t).note_at || '';
+    keepDraft(nkey, ta.value, { empty: true, base: ta.dataset.saved, at: ns.at, sent: onAir ? [] : ns.sent, lot: ns.lot });
+  };
+  const keepSent = val => { const d = drafts.get(nkey); if (d) keepDraft(nkey, d.text, { ...d, empty: true, sent: onAir ? [] : ns.sent, lot: ns.lot }); else if (card.isConnected && ta.value === val) keepNote(); };
+  const save = () => ns.turn = ns.turn.then(saveNow);      // one at a time: each says what the one before it stored
   const saveNow = async () => {
     if (ta.value === ta.dataset.saved || ta.disabled) return;
     const val = ta.value, g = gen;
     if (looksSecret(val)) { stateEl.className = 'save-state err'; stateEl.textContent = 'Not saved. ' + CRED_REFUSAL; return; }
     stateEl.className = 'save-state'; stateEl.textContent = 'Saving…';
     if (onAir) ta.disabled = true;
+    const before = ns.sent;
     try {
-      let rest = val;                                       // written on after a save without an answer: that lot first, then the rest
-      if (onAir && lot && val !== lot.val && val.startsWith(lot.val)) { rest = val.slice(lot.val.length); await add(lot.val); ta.value = rest; }
-      const before = sent; if (!onAir) sent = [...before.slice(-4), val];
-      const r = onAir ? await add(rest) : await api('/api/tasks/' + id + '/note', { note: val, base: ta.dataset.saved, sent: before });
-      sent = [];
-      if (g !== gen) return;
+      if (!onAir) { ns.sent = [...before.slice(-4), val]; keepSent(val); }
+      const r = onAir ? await add(val) : await api('/api/tasks/' + id + '/note', { note: val, base: ta.dataset.saved, sent: before });
+      ns.sent = []; ns.at = r.task.note_at || '';
+      if (drafts.has(nkey) && drafts.get(nkey).text === val) keepDraft(nkey, '');
+      if (g !== gen) { ns.lot = null; return; }
       if (onAir) { ta.disabled = false; ta.value = ''; ta.dataset.saved = ''; } else ta.dataset.saved = val;
+      const live = liveCard(id), now = live && live !== card && live.querySelector('.note textarea');      // the task was opened again while this ran
+      if (now && !onAir) now.dataset.saved = val;
+      if (now && onAir && now.value === val) now.value = '';
+      if (now) now._keep();
+      if (!(now && onAir && now.value)) ns.lot = null;    // written on in the new card: those words take the place of these (`instead`)
+      if (drafts.has(nkey) && card.isConnected) keepNote();
       if (onAir || ta.value === val) { stateEl.className = 'save-state ok'; stateEl.textContent = 'Saved'; }
       else { stateEl.className = 'save-state'; stateEl.textContent = 'Unsaved changes'; }
-      if (onAir) { const box = card.querySelector('.note-saved'); if (box) { box.hidden = !r.task.note; box.querySelector('.note-text').textContent = r.task.note || ''; } }
+      if (onAir) { const box = (live || card).querySelector('.note-saved'); if (box) { box.hidden = !r.task.note; box.querySelector('.note-text').textContent = r.task.note || ''; } }
       const mine = state.tasks.find(x => x.id === id); if (mine) { mine.note = r.task.note; mine.note_at = r.task.note_at; mine.updated_at = r.task.updated_at; }
     } catch (e) {
-      ta.disabled = false;
+      if (e.code && !onAir) ns.sent = before;             // the board said no, so it does not have it
+      ta.disabled = false; if (card.isConnected) keepNote(); else keepSent(val);       // what is kept can be newer: they have opened it again
       stateEl.className = 'save-state err'; stateEl.textContent = 'Not saved: ' + e.message + ' (will retry when you leave the box)';
-    }
+      if (g === gen && !liveCard(id) && drafts.has(nkey)) toast('Your note is not saved yet. It is kept in this tab; open the task to save it.');
+    } finally { markTyped(); }
   };
   ta._save = () => track('/api/tasks/' + id + '/note', null, save());      // Done waits for all of it: on air that can be two saves
+  ta._keep = () => { stateEl.className = 'save-state'; stateEl.textContent = ta.value === ta.dataset.saved ? 'Saved' : 'Unsaved changes'; keepNote(); };
   ta.addEventListener('blur', ta._save);
-  ta.addEventListener('input', () => { stateEl.className = 'save-state'; stateEl.textContent = ta.value === ta.dataset.saved ? '' : 'Unsaved changes'; });
+  ta.addEventListener('input', () => { stateEl.className = 'save-state'; stateEl.textContent = ta.value === ta.dataset.saved ? '' : 'Unsaved changes'; keepNote(); });
+  const wkey = id + ':wrote';                             // words of theirs that are for them to add or drop, off air (below)
+  if (left && left.text !== (onAir ? '' : t.note || '')) {
+    // It may have arrived, and the note was changed after that, by them on another device or by an agent: only they know whether it still counts.
+    const may = !onAir && left.text && (left.sent || []).includes(left.text) && left.at !== (t.note_at || '') && !left.sent.includes(t.note || '\n');
+    if (may) { keepDraft(nkey, ''); keepDraft(wkey, words((drafts.get(wkey) || {}).text, left.text)); ns.sent = []; }
+    else {
+      ta.value = left.text; ta.dataset.saved = left.base || ''; stateEl.textContent = 'Unsaved changes';
+      setTimeout(() => { if (card.isConnected) ta._save(); }, 0);
+    }
+  } else if (left) keepDraft(nkey, '');                   // it had arrived after all
   ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ta._save(); } });
   side.append(h('div', { class: 'note' },
     onAir ? h('div', { class: 'note-saved', hidden: !t.note }, h('b', null, 'Saved note (hidden on stream)'), h('span', { class: 'note-text' }, t.note || '')) : null,
     h('label', { for: taId }, onAir ? 'Add to the note for the agent' : 'Note for the agent', readTag()), ta, h('div', { class: 'note-foot' }, hint, stateEl)));
+
+  const offered = (key, say, put) => {                    // their words, and whether the board has them is not certain
+    const d = !onAir && drafts.get(key);
+    if (!d || !d.text) return;
+    const box = h('div', { class: 'banner', role: 'status' }, say, h('pre', null, d.text)), err = h('span', { class: 'save-state err', role: 'status' });
+    const b = (label, fn) => { const x = h('button', { type: 'button', class: 'btn small' }, label);
+      x.addEventListener('click', async () => { x.disabled = true; try { await fn(d); keepDraft(key, ''); noteSaves.delete(key); box.remove(); ta.focus(); } catch (e) { x.disabled = false; err.textContent = ' Not saved: ' + e.message; } }); return x; };
+    box.append(h('p', null, b('Add it to the note', put), ' ', b('Dismiss', () => {}), err));
+    side.append(box);
+  };
+  const akey = 'air:' + id + ':note';
+  offered(akey, 'You typed this in streaming mode, and the board did not confirm that it has it:', async d => {       // with the mark it was sent with: never twice
+    if (!d.lot || d.lot.val !== d.text) { if (d.lot) await addNote(id, d.lot); keepDraft(akey, d.text, { ...d, lot: d.lot = newLot(d.text, d.lot) }); }
+    await addNote(id, d.lot); await load().catch(() => {});
+  });
+  offered(wkey, 'You typed this, and the note was changed before the board confirmed that it has it:', d => { if (!holds(ta.value, d.text)) { ta.value = words(ta.value, d.text); keepNote(); ta._save(); } });
 
   if (filesSec && !t.upload) side.append(filesSec);
 
@@ -2189,6 +2692,16 @@ function buildCard(t) {
   const why = h('p', { class: 'save-state err not-closed', role: 'status', hidden: true });    // beside the button that was pressed, never over it
   const said = notClosed.get(id);
   if (said && Date.now() - said.at < 60000) { why.textContent = said.text; why.hidden = false; }
+  const unsent = async (b, label) => {                    // true: their words are not all sent, and the card says which
+    why.hidden = true; notClosed.delete(id); b.disabled = true; b.textContent = 'Saving\u2026';
+    const left = await unsentWords(card, id).finally(() => { b.disabled = false; b.textContent = label; });
+    if (!left) return false;                               // the card may have been drawn again meanwhile, and may be again: buildCard reads notClosed
+    notClosed.set(id, { text: 'Not closed yet: ' + left[1] + '.', at: Date.now() });
+    const p = (liveCard(id) || card).querySelector('.not-closed');
+    p.textContent = notClosed.get(id).text; p.hidden = false;
+    if (left[0]) left[0].focus();
+    return true;
+  };
   const act = (label, cls, status, confirmMsg) => {
     const b = h('button', { type: 'button', class: 'btn ' + cls }, label);
     b.setAttribute('aria-label', label + ': ' + t.title);
@@ -2196,44 +2709,48 @@ function buildCard(t) {
     // would move away between press and release and the click would be lost. So the box lets go at the click, not at the press.
     b.addEventListener('mousedown', e => { if (e.button === 0) e.preventDefault(); });
     b.addEventListener('click', async () => {
-      const box = document.activeElement;
+      const box = document.activeElement, keys = byKeys(b);
       if (box && box !== b && card.contains(box)) box.blur();
-      if (status !== 'open') {
-        why.hidden = true; notClosed.delete(id); b.disabled = true; b.textContent = 'Saving\u2026';
-        const left = await unsentWords(card, id).finally(() => { b.disabled = false; b.textContent = label; });
-        if (left) {                                        // the card may have been drawn again meanwhile, and may be again: buildCard reads notClosed
-          notClosed.set(id, { text: 'Not closed yet: ' + left[1] + '.', at: Date.now() });
-          const p = (liveCard(id) || card).querySelector('.not-closed');
-          p.textContent = notClosed.get(id).text; p.hidden = false;
-          if (left[0]) left[0].focus();
-          return;
-        }
-      }
+      const stay = status !== 'open' && await unsent(b, label);
+      if (keys) handBack(b);                             // it was off while the last words were saved
+      if (stay) return;
       if (confirmMsg && !window.confirm(confirmMsg)) return;
       if (status === 'done') {                            // pressing Done sends the task to the agent: catch unanswered questions
         const cur = state.tasks.find(x => x.id === id) || t;
         const blank = unanswered(cur);
         if (blank.length && !window.confirm(noAnswer(blank) +
-          ' no answer yet. Mark done anyway? The agent will see ' + (blank.length === 1 ? 'it' : 'them') + ' unanswered.')) return;
+          ' no answer yet. Mark done anyway? The agent will see ' + (blank.length === 1 ? 'it' : 'them') + ' unanswered.')) {
+          notClosed.set(id, { text: 'Not done yet: ' + noAnswer(blank).replace(/^S/, 's') + ' no answer. Answer above, then press Mark done.', at: Date.now() });
+          const p = (liveCard(id) || card).querySelector('.not-closed');   // a browser that shows no such box says no by itself
+          p.textContent = notClosed.get(id).text; p.hidden = false;
+          return;
+        }
       }
       setStatus(card, id, status, label, b);
     });
     return b;
   };
-  if (t.status === 'open') actions.append(act('Mark done', 'primary', 'done'), act('Cancel task', 'quiet', 'cancelled', 'Cancel this task? The agent will see it as cancelled.'));
+  if (offer) {
+    const pid = yours.ask.id, b = (label, cls, fn) => { const x = h('button', { type: 'button', class: 'btn ' + cls }, label); x.addEventListener('mousedown', e => { if (e.button === 0) e.preventDefault(); }); x.addEventListener('click', () => fn(x)); return x; };
+    const say = (label, what) => b(label, '', async x => { if (!await unsent(x, label)) decideYours(what, x, pid); });
+    actions.append(b('Preview', 'primary', startPreview), say('Use it', 'use'), say('Leave as is', 'leave'));
+  }
+  else if (boards && !CLOSED.includes(t.status)) { if (!streamOn) actions.append(act('Cancel task', 'quiet', 'cancelled')); }
+  else if (t.status === 'open') actions.append(act('Mark done', 'primary', 'done'), act('Cancel task', 'quiet', 'cancelled', 'Cancel this task? The agent will see it as cancelled.'));
   else if (t.status === 'waiting') actions.append(act('Mark done', 'primary', 'done'), act('Move to To do', '', 'open'), act('Cancel task', 'quiet', 'cancelled', 'Cancel this task? The agent will see it as cancelled.'));
   else if (t.kind === 'notice' && t.status === 'done') {   // done for them (default and proceed): one tap undoes it
     const u = h('button', { type: 'button', class: 'btn primary' }, 'Undo this');
     u.setAttribute('aria-label', 'Undo this: ' + t.title);
     if (undoAsked(t)) { u.disabled = true; u.textContent = 'Undo asked'; u.setAttribute('aria-label', 'Undo asked: ' + t.title); }
     u.addEventListener('click', async () => {
+      const keys = byKeys(u);
       u.disabled = true;
-      try { await api('/api/tasks/' + id + '/message', { text: UNDO }); toast('Sent: the agent will undo it and tell you here.'); await load(); }
-      catch (e) { u.disabled = false; toast('Not sent: ' + e.message); }
+      try { await api('/api/tasks/' + id + '/message', { text: UNDO }); toast('Sent: the agent will undo it and tell you here.'); await load(); if (keys && liveCard(id)) handBack(liveCard(id).querySelector('h3')); }
+      catch (e) { u.disabled = false; if (keys) handBack(u); toast('Not sent: ' + e.message); }
     });
     actions.append(u);
   }
-  else actions.append(act('Reopen', 'primary', 'open'));
+  else if (!boards) actions.append(act('Reopen', 'primary', 'open'));
   actions.append(why);
 
   const foot = h('p', { class: 'foot' }, 'Added ', timeEl(t.created_at), t.created_by ? ' by ' + t.created_by : '');
@@ -2286,7 +2803,7 @@ function patchChat(card, t) {
     badge.textContent = unread === 1 ? 'New reply from the agent' : unread + ' new replies from the agent';
   }
   const ae = document.activeElement;                      // they are typing in this chat right now: a new reply is seen at once
-  if (unread && !document.hidden && ae && ae.matches && ae.matches('.chat textarea') && card.contains(ae)) markRead(t.id, true);
+  if (unread && lookingOn() && ae && ae.matches && ae.matches('.chat textarea') && card.contains(ae)) markRead(t.id, true);
   let mv = card.querySelector('.to-ask');
   if (mv && t.moved_to && card.querySelector('.chat-row')) {   // moved in another tab, and unsent words kept this card from being drawn again
     card.querySelectorAll('.chat .chat-row, .chat .note-foot').forEach(x => x.remove());
@@ -2344,8 +2861,9 @@ const reading = new Set();
 async function markRead(id, quiet) {                      // the human has seen the agent's replies
   if (reading.has(id)) return;
   reading.add(id);
-  try {
-    const r = await api('/api/tasks/' + id + '/read', {}, { quiet });
+  const t = state.tasks.find(x => x.id === id), seqs = ((t && t.thread) || []).filter(m => m.kind === 'reply').map(m => m.seq);
+  try {                                                   // up to the newest reply this page has: a later one stays new
+    const r = await api('/api/tasks/' + id + '/read', seqs.length ? { upto: Math.max(...seqs) } : {}, { quiet });
     const mine = state.tasks.find(x => x.id === id);
     if (mine && r.task) {
       mine.unread_replies = r.task.unread_replies;
@@ -2425,7 +2943,7 @@ function questionStep(t, s, i, draft) {
   // words put back for the question as it was are kept in the tab, like an edited text, until they are sent, changed or emptied
   const dkey = draftKey(t.id, 'own:' + i), sig = JSON.stringify(seenOf(s)), earlier = drafts.get(dkey);
   if (draft) keepDraft(dkey, draft, { sig });
-  else if (!streamOn && earlier && earlier.sig === sig && (t.status === 'open' || t.status === 'waiting')) draft = earlier.text;
+  else if (earlier && earlier.sig === sig && (t.status === 'open' || t.status === 'waiting')) draft = earlier.text;
   if (draft) own.value = draft;
   own._held = !!draft;                                    // written for the question as it was: only Enter or an edit makes it the answer to this one
   const ownState = h('span', { class: 'save-state', role: 'status' }, draft ? 'Unsaved: press Enter to send it' : '');
@@ -2466,6 +2984,21 @@ const APPROVE_LABEL = { as_written: 'Approved as written', changed: 'Approved wi
 function approveWhen(iso) {
   try { return new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }); } catch (e) { return ''; }
 }
+// Where the words they wrote for a step can be, and who moves them. An agent can change, replace or remove the step meanwhile, and
+// streaming mode can go on or off; their words are never sent as the answer to something else, and never lost without a word.
+//   the box itself            while the step is as they saw it, or changed but still about the same thing (redrawStep)
+//   drafts ':ap:'             their edit of a text to approve, kept for this browser tab as they type
+//   drafts ':own:'            an own answer, only once it was refused or could not be sent; until then it is in the box alone
+//   drafts ':note'            a note, until the board has it
+//   drafts ':wrote'           a note that may have arrived before somebody changed it: offered, never added by itself
+//   shownSteps, kept          shown beside the changed step: the box is not for them any more (redrawStep)
+//   goneSteps                 in a notice above the steps until they dismiss it (addGone): the step went, or its card did
+//   drafts ':gone:'           what is beside a step or in a notice, kept for this tab too (keepBeside; draftsLeft brings it back)
+// A draft is let go when it is saved, emptied or moved (letGo). Anything that looks like a secret is never in drafts: a reload loses it.
+// refused() is the way in when the server said no. The mode was switched since the save: keepWords, a notice. Otherwise movedOn:
+// draws the step again (redrawStep), says that it went (stepGone), or, when they have left that card meanwhile, leaves a notice.
+// keepLeft and draftsLeft look when a card is drawn: words whose step is not there any more get a notice.
+//
 // The step as this page shows it goes with every decision; the server refuses the click when an agent has changed the step
 // since (StepChanged), and the step is drawn again with a note. shownSteps remembers what was last on the screen, so a text
 // swapped while they had the task open says so, however the card was redrawn.
@@ -2560,6 +3093,29 @@ function addNotice(live, id, g) {                          // on a card that was
   if (ol) ol.before(el); else live.querySelector('.c-main').append(el);
   el.scrollIntoView({ block: 'nearest' });
 }
+// A notice for a step whose card is not the one they used any more. `air`: the mode the words were written in; what was written off
+// air is never shown on air. `live`: the card in front of them now, if there is one.
+function leaveNotice(id, g, air = streamOn, live = liveCard(id)) {
+  addGone(id, g, air);
+  if (g.changed && !air) emptyBox(id, g.draft);            // the step is still there, so its new box may hold the same words
+  if (live && (air || !streamOn)) addNotice(live, id, g);
+}
+// The server refused a save because the step has changed (StepChanged; decide and answer): load the change and move their words on.
+// `unsent()`: what they typed and have not sent, read after the wait, so also what they typed meanwhile. `task()`: the task to draw
+// from. `g`, `onAir`: the mode the save was made in. False when the change did not arrive, or task() finds none: the caller says
+// that it could not save.
+async function refused(e, { li, id, i, s, g, onAir, shown, unsent, task }) {
+  const drawn = redrawing(id);
+  const here = g === gen && (announce(e.message), await loadChanged(id, i, s));
+  setTimeout(drawn, 0);                                    // right after the lines below, and the caller's
+  const draft = unsent();
+  if (g !== gen) { keepWords(li, id, draft, onAir); return true; }
+  if (!li.parentNode) return true;
+  const t = here && task();
+  if (!t) return false;
+  movedOn(li, t, i, s, draft, shown);
+  return true;
+}
 // A click on a step that has changed meanwhile was refused: draw the step again, or say that it went. Once for a step: Enter
 // and leaving the box can both have sent the same words.
 function movedOn(li, t, i, old, draft, shown) {
@@ -2567,19 +3123,14 @@ function movedOn(li, t, i, old, draft, shown) {
   li._movedOn = true;
   if (li.isConnected && redrawStep(li, t, i, old, draft)) return;
   if (li.isConnected || !sameKind((t.steps || [])[i], old)) { stepGone(li, t, draft, shown); return; }
-  if (!draft) return;                                      // they left the task meanwhile, and its new card shows the change itself
-  const g = { draft, changed: true }, live = liveCard(t.id);
-  addGone(t.id, g); emptyBox(t.id, draft);
-  if (live) addNotice(live, t.id, g);
+  if (draft) leaveNotice(t.id, { draft, changed: true });  // they left the task meanwhile, and its new card shows the change itself
 }
 // The mode was switched while a save ran that was then refused: that card is gone, so a notice keeps the words, in the mode
 // they were written in (`air`).
 function keepWords(li, id, draft, air) {
   if (!draft || li._movedOn) return;
   li._movedOn = true;
-  const g = { draft, changed: true }, live = liveCard(id);
-  addGone(id, g, air); if (!air) emptyBox(id, draft);
-  if (live && (air || !streamOn)) addNotice(live, id, g);
+  leaveNotice(id, { draft, changed: true }, air);
 }
 function stepGone(li, t, draft, shown) {
   const id = t.id, card = li.closest('.card');
@@ -2591,9 +3142,8 @@ function stepGone(li, t, draft, shown) {
   if (live && live !== card && !g.draft && live.querySelector('.step-gone')) {   // a notice is there (keepLeft, or an earlier step's): no second one
     toast('The agent replaced or removed that step. Nothing was saved.'); return;
   }
+  if (!live || live !== card) { leaveNotice(id, g, streamOn, live); return; }
   addGone(id, g);
-  if (!live) return;
-  if (live !== card) { addNotice(live, id, g); return; }
   li.replaceWith(goneEl('li', id, g));
   const ae = document.activeElement;
   if (card.contains(ae) && !ae.matches('textarea, input:not([type="checkbox"])')) ae.blur();
@@ -2611,7 +3161,7 @@ const DRAFTS_KEY = 'ftask_drafts';
 const drafts = (() => { try { return new Map(Object.entries(JSON.parse(sessionStorage.getItem(DRAFTS_KEY) || '{}'))); } catch (e) { return new Map(); } })();
 function draftKey(id, what) { return (streamOn ? 'air:' : '') + id + ':' + what; }
 function keepDraft(key, text, more) {
-  if (text && !looksSecret(text)) drafts.set(key, { sig: '', ...more, text }); else if (!drafts.delete(key)) return;
+  if ((text || (more && more.empty)) && !looksSecret(text)) drafts.set(key, { sig: '', ...more, text }); else if (!drafts.delete(key)) return;
   try { drafts.size ? sessionStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(drafts))) : sessionStorage.removeItem(DRAFTS_KEY); } catch (e) {}
   markTyped();
 }
@@ -2645,12 +3195,13 @@ function emptyBox(id, draft) {
     const li = b.closest('li'); if (t && li._sync) li._sync(t);
   }
 }
+const agentFiles = t => (t.files || []).filter(f => f.direction === 'agent').map(f => f.id).sort((a, b) => a - b);
 function approveStep(t, s, i, draft) {
   const id = t.id, qid = 'q-' + id + '-' + i, onAir = streamOn;
   const ta = h('textarea', { id: 'ap-' + id + '-' + i, class: 'ap-text', rows: '9', spellcheck: 'true', 'aria-label': 'Text to approve for step ' + (i + 1) });
   ta.value = s.value || ''; ta.dataset.saved = ta.value;
   const seen = seenOf(s), sig = JSON.stringify(seen), shown = noteShown(t.id, i, s);
-  let settling = shown.rest > 0, fail = '';
+  let settling = shown.rest > 0, fail = '', filesSeen = agentFiles(t);
   if (settling) setTimeout(() => { settling = false; sync(cur()); }, shown.rest);
   const dkey = draftKey(id, 'ap:' + i), openNow = t.status === 'open' || t.status === 'waiting';
   const earlier = draft == null && !onAir && openNow && !approveDecided(t, i) && drafts.get(dkey);
@@ -2702,7 +3253,11 @@ function approveStep(t, s, i, draft) {
     }
     const step = s, a = approvalOf(task, i), open = task.status === 'open' || task.status === 'waiting';
     const decided = approveDecided(task, i), isStale = !!a && a.decision === 'stale';
-    const was = li.dataset.mode;
+    const was = li.dataset.mode, files = agentFiles(task);
+    if (String(files) !== String(filesSeen)) {                   // what they approve goes with these files, so they are told before they press
+      if (!decided && open && !busy) fail = 'The agent changed the files on this task: look at them, then decide.';
+      if (!busy) filesSeen = files;
+    }
     li.dataset.mode = decided ? 'decided' : 'pending';
     li.classList.toggle('is-done', decided);
     mark.textContent = decided ? '\u2713' : '?';
@@ -2718,8 +3273,11 @@ function approveStep(t, s, i, draft) {
       moved.hidden = !(shown.now.changed || beside) || decided || !open || (isStale && !beside && !shown.now.kept);
       bWritten.disabled = bRefuse.disabled = busy || settling;
       stale.hidden = !isStale || decided;
-      stale.textContent = isStale ? (a.why === 'cancelled' ? 'This task was cancelled after you decided: decide again.' : a.was === 'refused' ? 'The text or link changed after you declined it: decide again.' : 'The text or link changed after you approved it: approve again.') : '';
+      stale.textContent = isStale ? (a.why === 'cancelled' ? 'This task was cancelled after you decided: decide again.' : a.why === 'file' ? 'The agent changed or removed a file on this task after you decided: look at it, then decide again.' : a.was === 'refused' ? 'The text or link changed after you declined it: decide again.' : 'The text or link changed after you approved it: approve again.') : '';
     }
+    const says = decided && JSON.stringify([a.decision, a.at, open]);
+    if (says && stateEl.dataset.says === says) return;       // the same line: Undo in it may have the focus, and nobody hears it twice
+    stateEl.dataset.says = says || '';
     stateEl.className = 'ap-state' + (decided ? ' ok' : '');
     stateEl.replaceChildren();
     if (!decided && fail) { stateEl.className = 'ap-state err'; stateEl.textContent = fail; }
@@ -2734,15 +3292,15 @@ function approveStep(t, s, i, draft) {
   }
   async function decide(decision) {
     if (busy) return;
-    const task = cur(), g = gen;
-    const body = decision === 'clear' ? { index: i, decision } : { index: i, decision, seen };
+    const task = cur(), g = gen, keys = li.contains(document.activeElement) && byKeys(document.activeElement);
+    const body = decision === 'clear' ? { index: i, decision } : { index: i, decision, seen, files: filesSeen };
     if (decision === 'changed') {
       body.text = ta.value;
       if (looksSecret(body.text)) { stateEl.className = 'ap-state err'; stateEl.textContent = 'Not saved. ' + CRED_REFUSAL; return; }
     }
     const edit = ta.value !== ta.dataset.saved ? ta.value : null, was = approvalOf(task, i);
     busy = true; fail = ''; sync(task);
-    stateEl.className = 'ap-state'; stateEl.textContent = 'Saving\u2026';
+    stateEl.dataset.says = ''; stateEl.className = 'ap-state'; stateEl.textContent = 'Saving\u2026';
     try {
       const r = await api('/api/tasks/' + id + '/approve', body);
       if (g !== gen) return;
@@ -2756,22 +3314,17 @@ function approveStep(t, s, i, draft) {
       announce(decision === 'clear' ? 'Decision undone' : APPROVE_LABEL[decision]);
     } catch (e) {
       busy = false;
-      if (e.code === 'StepChanged') {
-        const drawn = redrawing(id);
-        const here = g === gen && (announce(e.message), await loadChanged(id, i, s));
-        setTimeout(drawn, 0);                               // right after the lines below
-        const draft = ta.value !== ta.dataset.saved ? ta.value : null;
-        if (g !== gen) { keepWords(li, id, draft, onAir); return; }
-        if (!li.parentNode) return;
-        if (here) {
-          movedOn(li, cur(), i, s, draft, shown);
-          return;
-        }
-      }
+      // a task that has left the list: the old one still does, their words are kept (answer() says that it could not save)
+      if (e.code === 'StepChanged' && await refused(e, { li, id, i, s, g, onAir, shown, task: cur,
+        unsent: () => ta.value !== ta.dataset.saved ? ta.value : null })) { if (keys) toNotice(id); return; }
       fail = 'Not saved: ' + e.message;                     // stays until they type or press again, whatever the page reloads
       sync(cur());
       announce('Could not save: ' + e.message);
-    } finally { busy = false; await load().catch(() => {}); }
+    } finally {
+      busy = false;
+      if (keys) handBack(stateEl.textContent ? stateEl : li.querySelector('.q-text'));   // the line with the decision, Undo is next; after Undo the question, never a button that decides
+      await load().catch(() => {});
+    }
   }
   bWritten.addEventListener('click', () => decide('as_written'));
   bChanged.addEventListener('click', () => decide('changed'));
@@ -2787,7 +3340,7 @@ function approveStep(t, s, i, draft) {
 // choice: the position of the clicked option, or null when the own-answer box was saved.
 // Options are tracked by position: on air their text is masked, so the server is told positions (chosen_idx).
 async function answer(id, i, s, choice, group, own, ownState, shown) {
-  const btns = [...group.querySelectorAll('.choice')];
+  const btns = [...group.querySelectorAll('.choice')], pressed = byKeys(btns[choice]) ? btns[choice] : null;
   const before = btns.filter(b => b.getAttribute('aria-pressed') === 'true').map(b => +b.dataset.ci);
   const ownBefore = own.dataset.saved;
   const onAir = streamOn, g = gen;
@@ -2824,7 +3377,7 @@ async function answer(id, i, s, choice, group, own, ownState, shown) {
     if (!held && own.value.trim() === own.dataset.saved) keepDraft(draftKey(id, 'own:' + i), '');
     own.closest('.q-own').classList.toggle('has-own', !!other);
     if (choice === null) { ownState.className = 'save-state ok'; ownState.textContent = other ? 'Saved' : 'Cleared'; }
-    if (!held && own.value.trim() !== own.dataset.saved) { ownState.className = 'save-state'; ownState.textContent = 'Unsaved'; }
+    if (own.value.trim() !== own.dataset.saved) { ownState.className = 'save-state'; ownState.textContent = 'Unsaved'; }
     if (onAir) announce('Answer saved');
     else {
       const all = [...chosen.map(k => s.choices[k]), ...(other ? [other] : [])];
@@ -2832,28 +3385,22 @@ async function answer(id, i, s, choice, group, own, ownState, shown) {
     }
   } catch (e) {
     if (e.code === 'StepChanged') {
-      const drawn = redrawing(id);
-      const here = g === gen && (announce(e.message), await loadChanged(id, i, s));
-      setTimeout(drawn, 0);                                 // right after the lines below
-      const li = group.closest('li'), t = state.tasks.find(x => x.id === id);
-      const typed = own.value.trim(), draft = typed && typed !== ownBefore ? typed : null;     // also what they typed while it was saving
-      if (!li) return;
-      if (g !== gen) { keepWords(li, id, draft, onAir); return; }
-      if (!li.parentNode) return;
-      if (here && t) {
-        movedOn(li, t, i, s, draft, shown);
-        return;
-      }
+      ownState.className = 'save-state'; ownState.textContent = 'Not saved: this question has changed. Loading it\u2026';
+      const unsent = () => { const typed = own.value.trim(); return typed && typed !== ownBefore ? typed : null; };
+      if (await refused(e, { li: group.closest('li'), id, i, s, g, onAir, shown, unsent, task: () => state.tasks.find(x => x.id === id) })) { if (pressed) toNotice(id); return; }
     }
     btns.forEach(b => b.setAttribute('aria-pressed', String(before.includes(+b.dataset.ci))));
     own.dataset.saved = ownBefore;
     ownState.className = 'save-state err'; ownState.textContent = 'Not saved';
+    if (own.value.trim() && own.value.trim() !== ownBefore) keepDraft((onAir ? 'air:' : '') + id + ':own:' + i, own.value, { sig: JSON.stringify(onAir ? { rev: s.rev } : seenOf(s)) });
     announce('Could not save: ' + e.message);
     $conn.textContent = 'Could not save: ' + e.message;
     setTimeout(() => { if (!wasOffline) $conn.textContent = ''; }, 6000);
   } finally {
     btns.forEach(b => { b.disabled = shown.rest > 0; });     // an own answer can be saved while the options still wait
+    handBack(pressed);
     delete group.dataset.busy;
+    markTyped();
     await load().catch(() => {});
   }
 }
@@ -2862,8 +3409,16 @@ async function answer(id, i, s, choice, group, own, ownState, shown) {
 // (pressing Done straight from a box sent both at once, and words that were refused or never sent went with the card).
 // Only the request itself is waited for, never the reload of the list after it.
 const saves = new Map();                                  // task id -> the saves on their way
+const noteSaves = new Map();                              // note key (draftKey) -> { turn, sent, lot, at }: the saves of that note, whichever card began them
+const newLot = (val, was) => ({ val, instead: was ? was.val : undefined, prev: was ? { ...was, prev: null } : null, once: [...crypto.getRandomValues(new Uint8Array(16))].map(x => x.toString(16).padStart(2, '0')).join('') });
+const addNote = (id, lot) => api('/api/tasks/' + id + '/note', { note: lot.val, append: true, once: lot.once, instead: lot.instead });
 const lostClicks = new Map();                             // task id -> Map(step -> why the last click on it was not saved)
 const notClosed = new Map();                              // task id -> { text, at }: why the last press of Done or Cancel did not close it
+function dealtWith(id) {                                  // something was saved since: the reason may not hold any more, and the next press looks again
+  notClosed.delete(id);
+  const c = liveCard(id), p = c && c.querySelector('.not-closed');
+  if (p) p.hidden = true;
+}
 const SAVE_WAIT = 10000;                                  // ms Done waits for a save on a bad line before it says so
 function track(path, body, p) {
   const m = /^\/api\/tasks\/([^/]+)\/(step|answer|approve|note|message)$/.exec(path);
@@ -2871,8 +3426,9 @@ function track(path, body, p) {
   const id = m[1], s = saves.get(id) || new Set(), lost = lostClicks.get(id) || new Map(), click = m[2] !== 'note' && m[2] !== 'message';
   saves.set(id, s); lostClicks.set(id, lost);
   s.add(p);
-  p.then(() => { s.delete(p); if (click) lost.delete(body.index); },
+  p.then(() => { s.delete(p); if (body) dealtWith(id); if (click) lost.delete(body.index); },
     e => { s.delete(p); if (click) lost.set(body.index, e.code === 'StepChanged' ? 'the agent has just changed it' : e.message); });
+  const over = () => setTimeout(() => markTyped(), 0); p.then(over, over);       // after the box has heard that it is saved
   return p;
 }
 // True when nothing is on its way any more (and the page has taken in the replies), false when the line is too slow.
@@ -2895,7 +3451,7 @@ function redrawing(id) {
   let done;
   const p = new Promise(r => { done = r; }), s = saves.get(id) || new Set();
   saves.set(id, s); s.add(p);
-  p.then(() => s.delete(p));
+  p.then(() => { s.delete(p); markTyped(); });
   setTimeout(done, 3000);
   return done;
 }
@@ -2903,25 +3459,30 @@ function redrawing(id) {
 async function unsentWords(old, id, moving) {             // moving: the chat box goes along to the ask
   const slow = [null, 'what you just did is still being saved. Press again in a moment'];
   if (!await savesDone(id)) return slow;
-  const card = liveCard(id) || old;                       // a refused save can have drawn it again
+  let card = liveCard(id) || old;                         // a refused save can have drawn it again
   const stepNo = el => { const li = el.closest('li'); return [...li.parentNode.children].indexOf(li) + 1; };
-  const note = card.querySelector('.note textarea'), owns = [...card.querySelectorAll('.q-own input')];
+  let note = card.querySelector('.note textarea'), owns = [...card.querySelectorAll('.q-own input')];
   const noteLeft = () => !!note && note.value !== note.dataset.saved, ownLeft = x => x.value.trim() !== x.dataset.saved;
   if (noteLeft()) note._save();
-  const held = owns.find(x => x._held && ownLeft(x));
-  if (held) return [held, 'the agent changed the question in step ' + stepNo(held) + '. Read it again, then press Enter in your answer to send it, or change it'];
+  const heldNow = () => {
+    const x = owns.find(o => o._held && ownLeft(o));
+    return x && [x, 'the agent changed the question in step ' + stepNo(x) + '. Read it again, then press Enter in your answer to send it, or change it'];
+  };
+  if (heldNow()) return heldNow();
   for (const x of owns) if (ownLeft(x)) { x._save(); if (!await savesDone(id)) return slow; }
   if (!await savesDone(id)) return slow;
+  card = liveCard(id) || card; note = card.querySelector('.note textarea'); owns = [...card.querySelectorAll('.q-own input')];   // a refusal just now can have drawn a step again
+  if (heldNow()) return heldNow();
   if (noteLeft()) return [note, 'your note is not saved'];
-  const own = owns.find(ownLeft); if (own) return [own, 'your own answer is not saved'];
+  const own = owns.find(ownLeft); if (own) { const e = (lostClicks.get(id) || new Map()).get(stepNo(own) - 1); return [own, 'your own answer is not saved' + (e ? ' (' + e + ')' : '')]; }
   const chat = card.querySelector('.chat textarea');
   if (!moving && chat && chat.value.trim()) return [chat, 'you typed a message but did not send it. Press Send, or empty the box'];
-  if (+(card.dataset.uploading || 0) > 0) return [null, 'a file is still uploading'];
+  if (uploading(id)) return [null, 'a file is still uploading'];
   // These two are said once: a second press closes without them.
   const edit = [...card.querySelectorAll('.ap-text')].find(x => !x.readOnly && x.value !== x.dataset.saved && x._said !== x.value);
   if (edit) { edit._said = edit.value; return [edit, 'your changes to the text in step ' + stepNo(edit) + ' are not approved. Press Approve my changes, or press again here to drop them']; }
-  const failed = [...card.querySelectorAll('.uprow')].filter(x => x.querySelector('.err') && !x._said);
-  if (failed.length) { failed.forEach(x => { x._said = true; }); return [null, 'a file was not uploaded. Attach it again, or press again to close without it']; }
+  const failed = (failedUps.get(id) || []).filter(e => !e.said);
+  if (failed.length) { failed.forEach(e => { e.said = true; }); return [null, 'a file was not uploaded (' + failed.map(failedName).join(', ') + '). Attach it again, or press again to close without it']; }
   const lost = lostClicks.get(id);                        // said once: the card shows what is stored, and a second press takes it as it is
   if (lost && lost.size) {
     const all = [...lost].sort((a, b) => a[0] - b[0]).map(([i, e]) => 'step ' + (i + 1) + ' was not saved (' + e + ')'); lost.clear();
@@ -2961,10 +3522,11 @@ async function toggleStep(id, i, cb, s) {
 
 async function setStatus(card, id, status, label, btn) {
   const neighbour = card.nextElementSibling || card.previousElementSibling;
-  const hadFocus = card.contains(document.activeElement);
+  const hadFocus = card.contains(document.activeElement), keys = byKeys(btn);
   btn.disabled = true;
   try {
     const r = await api('/api/tasks/' + id + '/status', { status });
+    failedUps.delete(id); notClosed.delete(id);
     const sentence = { done: 'Done', cancelled: 'Cancelled', open: 'Reopened' }[status] || label;
     const inFocus = !!route().task;
     toast((r.notified ? sentence + '. The agent has been told.' : sentence + '.') + (inFocus && status !== 'open' ? ' Here is the next one.' : ''));
@@ -2976,6 +3538,7 @@ async function setStatus(card, id, status, label, btn) {
     }
   } catch (e) {
     btn.disabled = false;
+    if (keys) handBack(btn);
     announce('Could not update: ' + e.message);
     $conn.textContent = 'Could not update: ' + e.message;
     setTimeout(() => { if (!wasOffline) $conn.textContent = ''; }, 6000);
@@ -3048,19 +3611,23 @@ document.getElementById('pg-next').addEventListener('click', () => stepFocus(1))
 const $help = document.getElementById('help');
 document.getElementById('help-open').addEventListener('click', () => $help.showModal());
 document.getElementById('sign-out').addEventListener('click', async () => {
-  if (halfTyped() && !window.confirm('Sign out in every tab of this browser? What you typed and have not sent or approved is dropped.')) return;
+  const busy = [...saves].filter(([, s]) => s.size).map(([id]) => id);      // the click itself makes a box save: words on their way are not dropped
+  if (busy.length) await Promise.all(busy.map(savesDone));
+  if (halfTyped() && !window.confirm('Sign out in every tab of this browser? What you typed and have not sent, saved or approved is dropped.')) return;
   try { await api('/api/logout', {}, { quiet: true }); }
   catch (e) { toast('Could not sign out: ' + e.message); return; }
   setSession(''); forgetTyped();
+  try { localStorage.removeItem(LOOK_KEY); } catch (e) {}
   try { for (const k of Object.keys(localStorage)) if (k.startsWith('ftask-ask-') || k.startsWith(TYPED)) localStorage.removeItem(k); } catch (e) {}
   try { localStorage.setItem(OUT_KEY, Date.now() + '-' + Math.random()); } catch (e) {}      // the other tabs too
   location.replace('/');
 });
 document.getElementById('help-close').addEventListener('click', () => $help.close());
-function typing(el) { return el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)); }
+// Safari leaves the focus on the passphrase box after the sign-in has closed: a box nobody sees is not being typed in
+function typing(el) { return el && (!el.checkVisibility || el.checkVisibility()) && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)); }
 document.addEventListener('keydown', e => {
   if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.code === 'KeyS' || (e.key || '').toLowerCase() === 's')) { e.preventDefault(); toggleStream(); return; }
-  if (e.altKey || e.ctrlKey || e.metaKey || e.defaultPrevented || $help.open || typing(document.activeElement)) return;
+  if (e.altKey || e.ctrlKey || e.metaKey || e.defaultPrevented || $help.open || $yours.open || typing(document.activeElement)) return;
   const inFocus = !!route().task, k = e.key;
   if (k === 'Escape' && innerWidth < 1180 && document.getElementById('tools').matches(':popover-open')) return;   // it closes the menu, not the task
   if (inFocus && (k === 'ArrowRight' || k === 'j')) { e.preventDefault(); stepFocus(1); }
@@ -3083,11 +3650,11 @@ document.addEventListener('keydown', e => {
 });
 window.addEventListener('storage', e => { if (e.key === SKEY || e.key === null) syncMode(); });   // another tab switched it
 window.addEventListener('pageshow', e => { if (e.persisted) syncMode(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { poll(); readOpen(); } });
 let lastPoll = 0, fastUntil = 0;                          // 5 s normally; every 1.5 s for a while after they send a message
-setInterval(() => {
-  if (document.hidden) return;
+setInterval(() => {                                       // also in the background: the number in the tab's title and the alerts (tell)
   const now = Date.now();
+  amHere();
   if (now - lastPoll >= 5000 || now < fastUntil) { lastPoll = now; poll(); }
 }, 1500);
 let offSig = '';                                          // call windows open and close by the clock, not by a poll
@@ -3100,7 +3667,7 @@ setInterval(() => { /* keep the "x min ago" labels fresh for idle cards */
   document.querySelectorAll('.foot time').forEach(el => { if (!isBusy(el.closest('.card'))) el.textContent = ago(el.getAttribute('datetime')); });
 }, 60000);
 $detailBody.addEventListener('focusout', () => { setTimeout(render, 700); });
-markTyped();
+markTyped(); tellUi();
 // A link that was opened signed out (/?next=..., server.py sign_in_page) opens once they are signed in. Kept in this tab, because a
 // hosted board signs in on another page. Only the board's own links: nothing else can be put in the address to be opened.
 const WANT = 'ftask_next', CAN_OPEN = /^\/(?:x\/|api\/files\/|api\/tasks\/[^\/?#]+\/go\/\d+$)[^\\\s]*$/;
@@ -3125,7 +3692,13 @@ async function openWanted() {
   return true;
 }
 const bare = !location.hash && !location.search;           // the board's plain address: it opens where they chose (Your defaults on the Ask page)
-openWanted().then(gone => gone || load().then(() => { if (bare && !location.hash && !streamOn && AGENT.open_on === 'ask') location.replace('/x/ask'); })).catch(e => { setConn(false); $empty.hidden = false; $empty.textContent = 'Could not load tasks: ' + e.message; });
+function openFirst() {                                    // the page they chose: Make it yours, else Your defaults on the Ask page
+  if (!bare || location.hash || streamOn) return;
+  const on = yours.open_on || AGENT.open_on, m = lists().find(x => x.name === on);
+  if (on === 'ask') location.replace('/x/ask');
+  else if (m || (VIEWS[on] && on !== 'todo')) { history.replaceState(null, '', m ? hashFor(m.show, '', '', m.name) : hashFor(on)); render(); }
+}
+openWanted().then(gone => gone || loadYours().catch(() => {}).then(load).then(openFirst)).catch(e => { setConn(false); $empty.hidden = false; $empty.textContent = 'Could not load tasks: ' + e.message; });
 })();
 </script>
 </body>

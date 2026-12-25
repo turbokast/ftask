@@ -25,7 +25,6 @@ Security model (it listens on localhost):
 """
 from __future__ import annotations
 
-import collections
 import errno
 import gzip
 import hmac
@@ -42,7 +41,7 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import ask
 from . import auth
@@ -55,6 +54,7 @@ from . import redact
 from . import routing
 from . import settings
 from . import store as st
+from . import yours
 
 UI_PATH = Path(__file__).with_name("ui.html")
 THEME_PATH = Path(__file__).with_name("theme.css")   # fonts and design tokens: the board page and every framed plugin page
@@ -80,6 +80,7 @@ ACTOR = auth.FOUNDER
 PLUGIN_ROUTE = re.compile(r"/x/([a-z][a-z0-9-]{0,30})(/[A-Za-z0-9/_.-]*)?")
 PLUGIN_HEADERS = {"Content-Security-Policy": pl.CSP, "Referrer-Policy": "same-origin"}  # same-origin: a form POST still names its Origin
 SESSION_HEADER = "X-Ftask-Session"
+AWAY_HEADER = "X-Ftask-Away"      # "1": read by a tab nobody is looking at
 COOKIE_AGE = 30 * 86400         # how long a browser keeps the cookie; how long it opens anything is up to auth.SESSION_TTL
 SESSION_COOKIE = "ftask_session"  # the session's separate READ-ONLY token, for reads a page cannot add a header to (downloads, /x/ pages)
 # Reads anyone may make.
@@ -167,6 +168,7 @@ class _SessionEnded(Exception):
 class App:
     def __init__(self, db_path, host="127.0.0.1", allow_hosts=(), max_upload=None, sessions_file=None):
         self.store = st.Store(db_path)
+        redact._REV_KEY = self.store.rev_key()
         if max_upload is None:
             try:
                 max_upload = int(os.environ.get("FTASK_MAX_UPLOAD_BYTES", DEFAULT_MAX_UPLOAD))
@@ -176,8 +178,6 @@ class App:
         self.token = secrets.token_urlsafe(32)          # the CSRF token: public (/api/csrf), so it proves nothing alone
         self.form_secret = secrets.token_bytes(32)      # keys the form tokens; never served
         self.sessions = auth.Sessions(generation=auth.generation, path=sessions_file)
-        self.note_lock = threading.Lock()
-        self.notes_added = collections.deque(maxlen=500)      # marks of the streaming-mode notes already stored (see the note route)
         self.ui = load_ui()
         self.plugins = pl.Plugins()  # optional read-only pages from other local tools (ftask/plugins.py)
         for err in self.plugins.errors:
@@ -464,7 +464,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"token": self._form_token(cookie)}, mask=False)
         link = path.startswith(("/x/", "/api/files/")) or re.fullmatch(r"/api/tasks/[^/]+/go/\d+", path)
         # the cookie opens links only; the lists, tasks and events the page fetches itself need its session header
-        if path not in OPEN_READS and not ((link or self.app.sessions.valid(self._session_token())) and self._read_ok()):
+        # a tab in the background looks for news by itself: nobody uses the board then, so it does not lengthen the sign-in
+        away = not link and self.headers.get(AWAY_HEADER) == "1"
+        if path not in OPEN_READS and not (self.app.sessions.known(self._session_token()) if away else
+                                           (link or self.app.sessions.valid(self._session_token())) and self._read_ok()):
             if link:
                 return self._send(401, sign_in_page(self.path), "text/html; charset=utf-8")   # a link opened in the browser
             return self._error(401, "sign in as the human first", "login")
@@ -484,7 +487,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8", {"Content-Security-Policy": csp})
         if path == "/api/version":
-            return self._json(200, {"version": s.version()})
+            return self._json(200, {"version": s.version(), "yours": yours.rev(s)})
         if path == "/api/session":
             return self._json(200, {"signed_in": self.app.sessions.valid(self._session_token()),
                                     "passphrase_set": auth.configured()}, mask=False)
@@ -494,6 +497,8 @@ class Handler(BaseHTTPRequestHandler):
             since = query.get("since", [None])[0]
             # streaming mode masks ids, so a delta could not be matched to the cards: on air it is always the whole list
             return self._json(200, s.snapshot(since=None if self.stream else since))
+        if path == "/api/yours":        # how this board looks and opens, its lists, and an agent's proposal (yours.py)
+            return self._json(200, yours.page(s, self.stream), mask=False)
         if path == "/api/events":
             since = query.get("since", [None])[0]
             after = query.get("after", [None])[0]
@@ -516,9 +521,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.stream and a:
                 a["text"] = "An agent is working on it" if a["kind"] == "working" else "An agent started on this, but has gone quiet"
             return self._json(200, {"kind": a.get("kind", ""), "text": a.get("text", "")})
-        m = re.fullmatch(r"/api/tasks/([^/]+)", path)
+        m = re.fullmatch(r"/api/tasks/(.+)", path)            # an id or a key; most keys have a slash in them
         if m:
-            t = s.get(m.group(1))
+            t = s.get(unquote(m.group(1)))
             t["events"] = s.task_events(t["id"])
             return self._json(200, t)
         if path == "/api/budget":
@@ -590,7 +595,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _ask_page(self, status, body, nonce=""):
         mounts = [ask.MOUNT, *self.app.plugins.items.values()]
-        body = frame_mod.frame(body, "ask", mounts, self.path or "", {"ask": self.app.store.asks_unread(ask.key_prefix())})
+        body = frame_mod.frame(body, "ask", mounts, self.path or "", {"ask": self.app.store.asks_unread(ask.key_prefix())}, yours.page(self.app.store, True)["css"])
         body, csp = _with_form_js(body, nonce or secrets.token_urlsafe(16), own_script=bool(nonce))
         return self._send(status, body.encode("utf-8"), "text/html; charset=utf-8", {**PLUGIN_HEADERS, "Content-Security-Policy": csp})
 
@@ -647,7 +652,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"/x/([a-z][a-z0-9-]{0,30})", self.path or "")
         # the board's own shell around the plugin's page: same theme, same navigation
         body = frame_mod.frame(body, m.group(1) if m else "", [ask.MOUNT, *self.app.plugins.items.values()], self.path or "",
-                               {"ask": self.app.store.asks_unread(ask.key_prefix())})
+                               {"ask": self.app.store.asks_unread(ask.key_prefix())}, yours.page(self.app.store, True)["css"])
         body, csp = _with_form_js(body, secrets.token_urlsafe(16))
         return self._send(status, body.encode("utf-8"), "text/html; charset=utf-8", {**PLUGIN_HEADERS, "Content-Security-Policy": csp})
 
@@ -822,6 +827,11 @@ class Handler(BaseHTTPRequestHandler):
             self._body()
             f = self.app.store.remove_file(int(m.group(1)), actor=ACTOR, only_direction="founder")
             return self._json(200, {"removed": f, "version": self.app.store.version()})
+        if path == "/api/yours":
+            data = self._body()
+            if self.stream:
+                return self._error(403, "hidden on stream: switch streaming mode off to change your board", "streaming")
+            return self._json(200, yours.act(self.app.store, data.get("do"), data.get("id"), data.get("set"), actor=ACTOR), mask=False)
         m = re.fullmatch(r"/api/tasks/([^/]+)/(step|answer|approve|note|status|copy|message|read|to-ask)", path)
         if not m:
             self._body()  # drain
@@ -831,7 +841,12 @@ class Handler(BaseHTTPRequestHandler):
         s = self.app.store
         if action == "copy":
             return self._copy(ref, data)
+        if (action in ("step", "answer") or (action == "status" and data.get("status") != "cancelled")) and (s.get(ref)["key"] or "").startswith(yours.KEY):
+            # a change to the board is decided where it is shown (/api/yours): an answer here would change nothing and tell the agent it did
+            raise st.ValidationError("use the buttons on the change itself" + (": switch streaming mode off first" if self.stream else ". Reload the board if you do not see them"))
         if action == "step":
+            if data.get("seen") is None:        # the step as the page showed it: without it a tick could land on another one
+                raise st.ValidationError("this page is from before an update: reload the board, read the step again, then tick it")
             r = s.set_step(ref, data.get("index"), data.get("done"), actor=ACTOR, seen=data.get("seen"))
         elif action == "answer":
             if data.get("seen") is None:        # the question as the page showed it (on air: its rev)
@@ -870,7 +885,10 @@ class Handler(BaseHTTPRequestHandler):
             seen = data.get("seen")
             if seen is None and data.get("decision") != "clear":
                 raise st.ValidationError("this page is from before an update: reload the board, read the text again, then decide")
-            r = s.set_approval(ref, data.get("index"), data.get("decision"), text, actor=ACTOR, seen=seen)
+            files = data.get("files")
+            if files is not None and not (isinstance(files, list) and all(isinstance(x, int) for x in files)):
+                raise st.ValidationError("files must be a list of file ids")
+            r = s.set_approval(ref, data.get("index"), data.get("decision"), text, actor=ACTOR, seen=seen, files=files)
         elif action == "message":
             text = data.get("text")
             if not isinstance(text, str):
@@ -890,7 +908,9 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "read":
             # {"opened": true}: they opened the task's page (one event per task per minute, for the time measure);
             # otherwise: they have seen the agent's replies
-            r = s.record_open(ref, actor=ACTOR) if data.get("opened") is True else s.mark_read(ref, actor=ACTOR)
+            upto = data.get("upto")   # the newest reply their page showed (a number from our own list; anything else is ignored)
+            upto = upto if type(upto) is int and 0 < upto < 2 ** 53 else None
+            r = s.record_open(ref, actor=ACTOR) if data.get("opened") is True else s.mark_read(ref, actor=ACTOR, upto=upto)
         elif action == "note":
             note = data.get("note")
             if not isinstance(note, str):
@@ -898,23 +918,20 @@ class Handler(BaseHTTPRequestHandler):
             once = data.get("once")
             if once is not None and not (isinstance(once, str) and re.fullmatch(r"[0-9a-f]{32}", once)):
                 raise st.ValidationError("once must be 32 hexadecimal characters")
-            with self.app.note_lock:
-                if data.get("append") and once in self.app.notes_added:      # sent again because the answer to it was lost
-                    r = {"task": s.get(ref), "changed": False}
-                elif data.get("append"):
-                    # streaming mode: the saved note is shown masked, so new text is added to it, never replaces it
-                    old = s.get(ref)["note"] or ""
-                    r = s.set_note(ref, (old + "\n" + note.strip()) if old and note.strip() else (old or note), actor=ACTOR, added=note)
-                    if once:
-                        self.app.notes_added.append(once)
-                else:
-                    base = data.get("base")
-                    if base is not None and not isinstance(base, str):
-                        raise st.ValidationError("base must be a string")
-                    sent = data.get("sent") or []
-                    if not (isinstance(sent, list) and all(isinstance(x, str) for x in sent)):
-                        raise st.ValidationError("sent must be a list of strings")
-                    r = s.set_note(ref, note, actor=ACTOR, base=base, sent=sent)
+            if data.get("append"):
+                # streaming mode: the saved note is shown masked, so new text is added to it, never replaces it
+                instead = data.get("instead")
+                if instead is not None and not isinstance(instead, str):
+                    raise st.ValidationError("instead must be a string")
+                r = s.set_note(ref, note, actor=ACTOR, append=True, once=once, instead=instead)
+            else:
+                base = data.get("base")
+                if base is not None and not isinstance(base, str):
+                    raise st.ValidationError("base must be a string")
+                sent = data.get("sent") or []
+                if not (isinstance(sent, list) and all(isinstance(x, str) for x in sent)):
+                    raise st.ValidationError("sent must be a list of strings")
+                r = s.set_note(ref, note, actor=ACTOR, base=base, sent=sent)
         else:
             status = data.get("status")
             heard = s.listeners(ref, "done" if status == "done" else status) if status in ("done", "cancelled") else None
@@ -1108,12 +1125,15 @@ def make_server(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload
     return srv
 
 
+OTHER_LOCALHOST = {"127.0.0.1": "::1", "localhost": "::1", "0.0.0.0": "::1", "": "::1", "::1": "127.0.0.1"}
+
+
 def other_side(srv: Server, host: str) -> Server | None:
     """The same board on the other address of `localhost`. A browser that opens http://localhost:PORT may use 127.0.0.1 or ::1, so a
     port left free on one of them is an open door: any other user of the computer could listen there, and an open page would send that
     program its sign-in while the board runs. Raises OSError when somebody has it already; None when this computer has no such address
     (then nobody can listen on it) or when the board is not on localhost."""
-    other = {"127.0.0.1": "::1", "localhost": "::1", "0.0.0.0": "::1", "": "::1", "::1": "127.0.0.1"}.get(host)
+    other = OTHER_LOCALHOST.get(host)
     if other is None:
         return None
     try:

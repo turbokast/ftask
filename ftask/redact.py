@@ -491,13 +491,16 @@ def _redact_approval(a: dict) -> dict:
     return {k: ("" if k == "sha256" and v else MASK if k == "text" and v else v) for k, v in a.items()}
 
 
+BOARD_KEY = "ftask/make-it-yours/"       # store.BOARD_KEY: the page must know the board's own card on air too
+
+
 def redact_task(t: dict) -> dict:
     """A stream-safe copy of a task dict (as `Store.get` / `Store.snapshot` produce it)."""
     names = is_outreach(t)
     out = {}
     for k, v in t.items():
         if k == "key":
-            out[k] = MASK if v else v  # keys are agent-made slugs that often carry a person or company name
+            out[k] = BOARD_KEY if (v or "").startswith(BOARD_KEY) else MASK if v else v  # agent-made slugs that often carry a person or company name
         elif k in ("project", "title", "created_by"):
             out[k] = redact_text(v)  # titles and projects stay readable: patterns only, never names
         elif k == "steps":
@@ -541,12 +544,12 @@ def _is_file(d):
     return isinstance(d, dict) and "mime" in d and "name" in d and ("stored_path" in d or "path" in d or "size" in d)
 
 
-_REV_KEY = secrets.token_bytes(32)
+_REV_KEY = secrets.token_bytes(32)                       # until the board sets its own (server.App, Store.rev_key)
 SEEN_FIELDS = ("text", "value", "link", "to", "subject", "not_before", "choices")
 
 
 def step_rev(step) -> str:
-    """A mark for a step's exact content that says nothing about it (keyed per server run). A page on air holds only masked
+    """A mark for a step's exact content that says nothing about it (keyed per board). A page on air holds only masked
     text, so it sends this back to say which version it showed."""
     return hmac.new(_REV_KEY, json.dumps([step.get(k) for k in SEEN_FIELDS]).encode(), "sha256").hexdigest()[:32]
 

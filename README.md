@@ -65,7 +65,19 @@ ftask add --project Demo --title "Say hello" --key demo/hello --step "Copy this"
 ftask wait demo/hello --for done      # blocks here; now click "Mark done" in the browser
 ```
 
-Requires Python 3.9+ on Linux, macOS or Windows (made for Windows 11 and 10 from version 1903; tested on Windows Server 2025).
+### Or let your agent set it up
+
+Paste this to your agent. It installs ftask, keeps the board running and connects itself:
+
+> Set up ftask on this computer for me. Your steps are at https://ftask.dev/agent-setup.md. Fetch that file with curl and follow it
+> exactly, do not work from a summary of it. Do everything you can yourself.
+
+Two things stay yours: you choose the passphrase in your own terminal, and you press **Mark done** on a first task, which shows the agent
+that it all works. The page is written for the agent to follow by itself: [docs/AGENT-SETUP.md](https://github.com/turbokast/ftask/blob/main/docs/AGENT-SETUP.md).
+An agent has been through it on Linux; on macOS and Windows not yet.
+
+Requires Python 3.9+ on Linux, macOS or Windows (made for Windows 11 and 10 from version 1903; tested on Windows Server 2025). It is made for
+macOS too, but nobody has tried it on a real Mac yet: if you do, [tell us how it went](https://github.com/turbokast/ftask/issues).
 
 On Windows, use PowerShell or Windows Terminal for `ftask passphrase` (Git Bash's own window hides what you type from it, so ftask
 refuses). Use Python from python.org, not the one from the Microsoft Store: the Store's keeps its programs' files where other programs do
@@ -89,6 +101,7 @@ these examples is for sh: in PowerShell write the command on one line. More, als
 | Answer a message you wrote on a task | `ftask reply KEY "text"` |
 | Say it is working on something you asked for, so no other agent starts it | `ftask take KEY --step "what it is doing"` |
 | Confirm it acted on what you did | `ftask handled KEY "what it did"`; `ftask unhandled` lists what nobody confirmed |
+| Change how your board looks or opens, or save a list on it, after you saw a preview | `ftask yours --why "..." --json '{"look": "dark"}'` |
 | Tell you it decided something small for you | `--kind notice --title "Done for you: ..."` (created already done) |
 
 Everything is also available as JSON (`--json`) and every command works from a script or cron job.
@@ -152,6 +165,19 @@ may not find `ftask`: give it the full path (`which ftask`, or `where.exe ftask`
 approve, tick or press Done as you, and none can set a shell command. See
 [docs/REFERENCE.md, MCP server](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#mcp-server).
 
+### Look at the MCP server before you install it
+
+[ftask on Glama](https://glama.ai/mcp/servers/turbokast/ftask) is its page in a public directory of MCP servers. The place for its tools and
+quality score is there; they stay empty until Glama has inspected the server. To list the tools yourself, on your own computer
+(needs a current Node.js, 22 or later, and ftask installed), use the MCP Inspector:
+
+```sh
+npx @modelcontextprotocol/inspector --cli ftask mcp --method tools/list
+```
+
+Without `--cli ... --method tools/list` it opens a page in your browser where you can try each tool. It works on your real board: a task you
+add there is a real one. Glama has an [MCP Inspector](https://glama.ai/mcp/inspector) too, for servers that are on the web; `ftask mcp` runs on your computer only.
+
 ### If the agent has stopped when you answer
 
 An agent that is waiting carries on by itself when you answer. One that has stopped, with its window still open and the computer awake:
@@ -159,6 +185,8 @@ An agent that is waiting carries on by itself when you answer. One that has stop
 * **Claude Code** wakes up by itself with the plugin above (on Windows from plugin version 0.7.0; not tried on macOS).
 * **Codex** does too, once you add the same plugin to Codex with [these steps](https://github.com/turbokast/ftask-plugin#codex). Tried on
   Linux, not on macOS; it does not work on Windows yet.
+* **An agent in tmux**, such as Antigravity, wakes up when you put `{"wake_tmux": ["agy"]}` in [`settings.json`](#settings). ftask then types one line
+  into its pane, and waits while it sees a question open there: [how it works](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#wake-an-agent-in-tmux). Tried on Linux, not on macOS.
 * **Any other** agent picks up your answer when you tell it to look at the board. If you like to tinker, a
   [push hook](#push-human-replies-to-the-agent-that-owns-the-task) can pass it on.
 
@@ -168,7 +196,7 @@ Closed the window? Then nothing runs. Your answer stays on the board: open the s
 
 An answer to a card is for the agent that put the card up ([if it has stopped](#if-the-agent-has-stopped-when-you-answer)). An ask from the Ask page belongs to nobody yet:
 
-* **Who does it** on the Ask page names an agent, and under *Model and effort* what it should use. Under **Change your defaults** you
+* **Who does it** on the Ask page names an agent, and under *Model, effort and defaults* what it should use. Under **Change your defaults** you
   set this once for each kind of work, for example research to Antigravity and reviews to Codex. An ask left on *Default* carries
   that list, and the agent that reads it judges which kind it is.
 * Every agent that looks at the ask is told your choice. It is an instruction, not a lock: an agent meant to leave it alone could still
@@ -207,6 +235,7 @@ Nothing about one person, company or product is built in. A few names are settin
 | `ask_key_prefix` | `ask/` | the key prefix of tasks made on the Ask page |
 | `default_line` | (first line) | the product line an Ask falls back to |
 | `unattended_actors` | (none) | `--by` prefixes of runs nobody sits at (e.g. `cron/`); never a task's owner for replies |
+| `wake_tmux` | (off) | a list of programs, e.g. `["agy"]`: [wake an agent that stopped in tmux](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#wake-an-agent-in-tmux); only in the file, not as a variable |
 | `timezone` | this machine's | IANA zone for call windows, quiet hours and the budget week |
 
 Optional files, each found through an environment variable or a pointer file in the config folder: a **lines file**
@@ -214,10 +243,19 @@ Optional files, each found through an environment variable or a pointer file in 
 of work, used by `ftask budget` and the "budget" order of To do) and an **Ask products file** (what the Ask page offers).
 Formats in [docs/REFERENCE.md, Optional files](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#optional-files).
 
+## Change anything
+
+Your own pages in the board's menu, a message in your chat app when you answer, a queue your agents work through by themselves: you add these
+beside ftask, in its config folder, and an update leaves them alone. [docs/EXTEND.md](https://github.com/turbokast/ftask/blob/main/docs/EXTEND.md) has an
+example of each that you can copy and run, and says how to change ftask's own code when that is not enough. You can also just give that page to your agent
+and say what you want.
+
 ## Notifications
 
 * **Agent side**: `ftask wait` (above). Exit code 124 on `--timeout`; it prints a `cursor:` so the next wait misses nothing.
-* **Human side**: drop executables in `on-done`, `on-note`, `on-upload` or `on-any` in the hooks directory (below) to get a
+* **You, at the computer**: switch on *Tell me when an agent needs me* on the board (under *More* in a narrow window). Your browser then shows an alert when a task, a question or a
+  reply comes in while you work in another window. Keep the board open in a tab. [How it works](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#alerts-on-your-computer).
+* **Human side, your own way**: drop executables in `on-done`, `on-note`, `on-upload` or `on-any` in the hooks directory (below) to get a
   desktop notification, a message to a webhook, anything. A ready example for Linux `notify-send` and macOS is in
   [`docs/hooks/on-any.example`](https://github.com/turbokast/ftask/blob/main/docs/hooks/on-any.example). On Windows a hook is a
   file such as `on-any.py`, `on-any.ps1` or `on-any.cmd`.
@@ -227,7 +265,7 @@ Formats in [docs/REFERENCE.md, Optional files](https://github.com/turbokast/ftas
 `ftask wait` needs the agent to be waiting; to reach an agent that is idle at its prompt, or one that has since closed, ftask
 remembers which agent last touched each task (Claude Code session, Codex thread, folder, or any `FTASK_OWNER_<NAME>` you set)
 and hands it to your hooks as `FTASK_OWNER`. Two example hooks use it: one sends the reply to the agent with a command you
-choose (for example `tmux send-keys`), the other shows queued replies when a Claude Code or Codex session starts or you type
+choose, the other shows queued replies when a Claude Code or Codex session starts or you type
 the next prompt, so a restarted session still hears about it. Set-up, with copy-and-paste commands, is in
 [docs/REFERENCE.md](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#push-human-replies-to-the-agent-that-owns-the-task); the example
 files are in [docs/hooks](https://github.com/turbokast/ftask/tree/main/docs/hooks).
@@ -277,8 +315,8 @@ create one is an ask you type on the Ask page. `--notify-cmd` and hooks run shel
 
 ### Known limits
 
-* An approval covers the step's words, link, recipient, subject and time, not the files attached to it. An agent can swap or add a
-  file after you decided and the approval stays (`ftask show` lists it in the history), because agents also attach things like the sent copy later.
+* An approval covers the step's words, link, recipient, subject and time, and ends when the agent replaces or removes a file on the task. An agent
+  can still add a file after you decided and the approval stays (`ftask show` lists it in the history), because agents also attach things like the sent copy later.
 * A program running as your own user can read and change the database directly, as said above.
 * Keep the database in a folder only you can write to (the default one is). Somebody who can write there can replace the database.
 * **While the board is stopped, another user of the same computer can pretend to be it**, by running a program on its port. A board page
@@ -291,6 +329,8 @@ create one is an ask you type on the Ask page. `--notify-cmd` and hooks run shel
 
 ## More
 
+* [docs/AGENT-SETUP.md](https://github.com/turbokast/ftask/blob/main/docs/AGENT-SETUP.md): the set-up as steps for an agent to follow by itself.
+* [docs/EXTEND.md](https://github.com/turbokast/ftask/blob/main/docs/EXTEND.md): add your own pages, hooks and agent queue, or change ftask itself.
 * [docs/REFERENCE.md](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md): every command, the data model, files, hooks, the JSON API, backup.
 * `ftask --help`, `ftask <command> --help`: examples for each command.
 * Tests: `python3 -m pytest tests` (about three minutes; uses temporary databases only; pytest is needed for the tests only).
@@ -302,7 +342,7 @@ Code's own notification hooks, ntfy-based approvers or a phone app will do that 
 several steps outside the terminal, with values to paste, texts to approve, questions to answer and files going each way,
 where the agent needs to know when you finished. It can send your phone an alert for urgent tasks through
 [ntfy](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#optional-files) if you set that up. A hosted version that needs no set-up is
-being built (see https://ftask.pages.dev).
+built and being tested (see https://ftask.dev).
 
 ## Licence
 

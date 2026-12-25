@@ -42,6 +42,44 @@ class PassphraseStoreTests(AuthFileCase):
             auth.store_passphrase("short")
         self.assertFalse(self.auth_file.exists())
 
+    def test_a_passphrase_already_there_is_only_replaced_with_the_current_one(self):
+        """A script that thought a changed HOME kept it apart saved a random one over the real one."""
+        auth.store_passphrase(PASSPHRASE)
+        before = self.auth_file.read_bytes()
+        for current in (None, "", "not the passphrase"):
+            with self.subTest(current=current), self.assertRaises(auth.AuthError) as e:
+                auth.store_passphrase("a trial's own passphrase", current)
+            self.assertIn(str(self.auth_file), str(e.exception))
+            self.assertEqual(self.auth_file.read_bytes(), before)
+            self.assertFalse(auth.previous_path().exists())
+        auth.store_passphrase("a new passphrase 123", PASSPHRASE)
+        self.assertTrue(auth.verify("a new passphrase 123"))
+
+    def test_a_damaged_file_or_a_dead_link_is_not_replaced_either(self):
+        self.auth_file.parent.mkdir(parents=True)
+        self.auth_file.write_text("{not json")
+        with self.assertRaises(auth.AuthError):
+            auth.store_passphrase(PASSPHRASE, PASSPHRASE)
+        self.assertEqual(self.auth_file.read_text(), "{not json")
+        self.auth_file.unlink()
+        try:
+            self.auth_file.symlink_to(self.tmp / "nowhere")
+        except OSError:
+            self.skipTest("no links here")
+        with self.assertRaises(auth.AuthError):
+            auth.store_passphrase(PASSPHRASE)
+
+    def test_the_replaced_file_is_kept_and_works_when_put_back(self):
+        auth.store_passphrase(PASSPHRASE)
+        auth.store_passphrase("a new passphrase 123", PASSPHRASE)
+        kept = auth.previous_path()
+        self.assertEqual(kept.parent, self.auth_file.parent)
+        if os.name == "posix":
+            self.assertEqual(oct(kept.stat().st_mode & 0o777), "0o600")
+        os.replace(kept, self.auth_file)
+        self.assertTrue(auth.verify(PASSPHRASE))
+        self.assertFalse(auth.verify("a new passphrase 123"))
+
     def test_verify_is_false_without_a_file_or_with_a_damaged_one(self):
         self.assertFalse(auth.verify(PASSPHRASE))
         self.auth_file.parent.mkdir(parents=True)
@@ -239,6 +277,18 @@ class SessionTests(unittest.TestCase):
         with mock.patch("tempfile.mkstemp", side_effect=OSError(28, "full")):
             s.revoke(token)
         self.assertFalse(self.kept(now).valid(token))                   # signed out, also when that could not be written
+
+    def test_an_old_sign_in_never_takes_the_live_ones_with_it_on_a_full_disk(self):
+        now, gen = [1e9], [1]
+        s = self.kept(now, lambda: gen[0])
+        old = s.create()
+        gen[0] = 2                                                      # a new passphrase
+        new = s.create()
+        with mock.patch("tempfile.mkstemp", side_effect=OSError(28, "full")):
+            self.assertFalse(s.known(old))
+        again = self.kept(now, lambda: gen[0])                          # a restart
+        self.assertTrue(again.valid(new))
+        self.assertFalse(again.valid(old) or again.known(old))
 
     def test_a_session_that_ran_out_stays_over_when_the_clock_goes_back(self):
         now = [1e9]
@@ -452,7 +502,7 @@ class BoardSignInTests(AuthFileCase):
         s.sendall((f"POST /api/tasks/{self.t['id']}/upload?name=a.txt HTTP/1.1\r\nHost: localhost:{self.port}\r\nContent-Type: application/octet-stream\r\n"
                    f"X-CSRF-Token: {self.srv.app.token}\r\nX-Ftask-Session: {token}\r\nContent-Length: 5\r\n\r\n").encode())
         time.sleep(0.5)
-        auth.store_passphrase("a different long passphrase")
+        auth.store_passphrase("a different long passphrase", PASSPHRASE)
         s.sendall(b"hello")
         self.assertIn(b" 401 ", s.recv(4096).split(b"\r\n")[0])
         self.assertEqual(self.store.get(self.t["id"])["files"], [])
@@ -465,7 +515,7 @@ class BoardSignInTests(AuthFileCase):
         s.sendall((f"POST /api/tasks/{self.t['id']}/note HTTP/1.1\r\nHost: localhost:{self.port}\r\nContent-Type: application/json\r\n"
                    f"X-CSRF-Token: {self.srv.app.token}\r\nX-Ftask-Session: {token}\r\nContent-Length: {len(body)}\r\n\r\n").encode())
         time.sleep(0.5)                          # the headers have been read and the session was still good
-        auth.store_passphrase("a different long passphrase")
+        auth.store_passphrase("a different long passphrase", PASSPHRASE)
         s.sendall(body)
         self.assertIn(b" 401 ", s.recv(4096).split(b"\r\n")[0])
         self.assertEqual(self.store.get(self.t["id"])["note"], "")
@@ -475,7 +525,7 @@ class BoardSignInTests(AuthFileCase):
         token = self.login()[2]
         cookie = self.srv.app.sessions.cookie_for(token)
         self.assertEqual(self.call("GET", "/api/tasks", session=token)[0], 200)
-        auth.store_passphrase("a different long passphrase")
+        auth.store_passphrase("a different long passphrase", PASSPHRASE)
         self.assertEqual(self.call("GET", "/api/tasks", session=token)[0], 401)
         self.assertEqual(self.call("POST", f"/api/tasks/{self.t['id']}/note", {"note": "x"}, session=token)[0], 401)
         self.assertFalse(self.srv.app.sessions.valid_cookie(cookie))
@@ -489,7 +539,7 @@ class BoardSignInTests(AuthFileCase):
 
         def slow(p):
             ok = real(p)
-            auth.store_passphrase("a different long passphrase")
+            auth.store_passphrase("a different long passphrase", PASSPHRASE)
             return ok
         with mock.patch.object(auth, "verify", slow):
             tok = self.login()[2]

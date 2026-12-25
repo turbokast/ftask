@@ -124,18 +124,18 @@ def _verify(passphrase: str) -> bool:
     return hmac.compare_digest(got, want)
 
 
-def store_passphrase(passphrase: str) -> None:
-    if len(passphrase) < MIN_LENGTH:
-        raise AuthError(f"the passphrase must be at least {MIN_LENGTH} characters")
-    salt = secrets.token_bytes(16)
-    data = {"v": 1, "params": SCRYPT, "salt": base64.b64encode(salt).decode(),
-            "hash": base64.b64encode(_hash(passphrase, salt, SCRYPT)).decode()}
+def previous_path() -> Path:
+    """The sign-in file the last change replaced: put it back under the old name and the old passphrase works again."""
     path = auth_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    return path.with_name(path.name + ".previous")
+
+
+def _put(path: Path, data: bytes) -> None:
+    """A new private file in place of `path`, whole or not at all."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".founder-auth-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
         os.chmod(tmp, 0o600)
         osdep.replace(tmp, path)
     except BaseException:
@@ -146,6 +146,30 @@ def store_passphrase(passphrase: str) -> None:
         raise
 
 
+def store_passphrase(passphrase: str, current: str | None = None) -> None:
+    """Save a passphrase. A sign-in file that is already there is only replaced by whoever gives the passphrase it holds: a
+    test or a trial board once saved its own over the human's (a changed $HOME does not move this file, see auth_path) and locked them out."""
+    if len(passphrase) < MIN_LENGTH:
+        raise AuthError(f"the passphrase must be at least {MIN_LENGTH} characters")
+    path = auth_path()
+    replaced = None
+    if os.path.lexists(path):
+        with _VERIFY_LOCK:
+            known = current is not None and _verify(current)
+        if not known:
+            raise AuthError(f"{path} already holds a passphrase, and it is only replaced with the current one. A changed HOME does not "
+                            "move this file. A test or trial needs a sign-in file of its own (auth.PATH_OVERRIDE). If the passphrase is lost, or "
+                            "the file is damaged or a dead link, move it away first")
+        replaced = path.read_bytes()
+    salt = secrets.token_bytes(16)
+    data = {"v": 1, "params": SCRYPT, "salt": base64.b64encode(salt).decode(),
+            "hash": base64.b64encode(_hash(passphrase, salt, SCRYPT)).decode()}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if replaced is not None:
+        _put(previous_path(), replaced)
+    _put(path, json.dumps(data).encode("utf-8"))
+
+
 def set_passphrase_interactive() -> int:
     """`ftask passphrase`: the human sets or changes the passphrase in their own terminal. A terminal is a cost, not
     a boundary: it stops a non-interactive agent run, not an agent that allocates a pseudo-terminal."""
@@ -153,9 +177,11 @@ def set_passphrase_interactive() -> int:
         print("ftask: refusing to set the human passphrase without a terminal; run this yourself in your own shell",
               file=sys.stderr)
         return 2
+    current = None
     changing = configured()
     if changing:
-        if not verify(getpass.getpass("Current passphrase: ")):
+        current = getpass.getpass("Current passphrase: ")
+        if not verify(current):
             print("ftask: wrong passphrase", file=sys.stderr)
             return 1
     first = getpass.getpass(f"New passphrase ({MIN_LENGTH} characters or more; nothing shows while you type): ")
@@ -166,7 +192,7 @@ def set_passphrase_interactive() -> int:
         print("ftask: the two passphrases differ", file=sys.stderr)
         return 1
     try:
-        store_passphrase(first)
+        store_passphrase(first, current)
     except AuthError as e:
         print(f"ftask: {e}", file=sys.stderr)
         return 2
@@ -305,9 +331,10 @@ class Sessions:
         row = self._rows.get(key)
         if row is None:
             return False
-        if row["until"] <= self.clock() or row["under"] != _plain(self.generation()):      # over for good, also if the clock goes back
+        late = row["until"] <= self.clock()
+        if late or row["under"] != _plain(self.generation()):
             del self._rows[key]
-            self._save(ended=True)
+            self._save(ended=late)      # over for good, also if the clock goes back; an old passphrase's stays out by what its row says
             return False
         row["until"] = min(row["until"], self.clock() + self.ttl)       # a clock that was put back lengthens nothing
         return True

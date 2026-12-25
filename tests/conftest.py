@@ -2,7 +2,7 @@
 test run started from inside Claude Code or Codex would otherwise see '<folder>/claude#xxxx' and an extra stderr note."""
 import os
 
-for _k in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
+for _k in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "TMUX", "TMUX_PANE"):
     os.environ.pop(_k, None)
 
 # The suite's tasks mark the agents' own work with an "Agent: ..." title as well as the default project, key part and

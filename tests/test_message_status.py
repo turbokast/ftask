@@ -7,7 +7,7 @@ import os
 import sqlite3
 
 from helpers import ROOT, TempDbCase
-from ftask import ask, cli
+from ftask import ask, cli, yours
 from ftask import store as st
 import test_chat
 
@@ -72,6 +72,85 @@ class StatusStoreTests(TempDbCase):
         self.s.add_handled(KEY, "done that", actor="ops/claude")
         self.assertTrue(self.status(1)["answered"])
         self.assertFalse(self.s.mark_seen(KEY, "ops/claude"))          # a reply after it already says the agent read it
+
+    @contextlib.contextmanager
+    def as_session(self, name):
+        token = st.AGENT_SESSION.set(name)
+        try:
+            yield
+        finally:
+            st.AGENT_SESSION.reset(token)
+
+    def close(self, status="done", actor="ops/claude"):
+        return self.s.set_status(KEY, status, actor=actor)
+
+    def test_an_agent_does_not_close_over_a_message_it_has_not_read(self):
+        """It read the first message, they wrote again, it answered or confirmed the first and closed the task: nothing listed the second."""
+        for said in ("add_reply", "add_handled"):
+            for how in ("done", "cancelled"):
+                with self.subTest(said=said, how=how), self.as_session("one"):
+                    self.s.add_message(KEY, "one", actor="founder")
+                    self.s.mark_seen(KEY, "ops/claude")
+                    self.s.add_message(KEY, "two", actor="founder")
+                    getattr(self.s, said)(KEY, "about the first", actor="ops/claude")
+                    with self.assertRaisesRegex(st.ValidationError, "wrote again"):
+                        self.close(how)
+                    with self.assertRaisesRegex(st.ValidationError, "wrote again"):
+                        self.s.upsert({"project": "Chat", "title": "Marks", "key": KEY, "status": how}, actor="ops/claude")
+                    self.assertEqual(self.s.get(KEY)["status"], "open")
+                    self.assertTrue(self.s.mark_seen(KEY, "ops/claude"))       # read now, although an answer came after their message
+                    self.assertFalse(self.s.mark_seen(KEY, "ops/claude"))
+                    self.assertTrue(self.close(how)["changed"])
+                    self.close("open")
+
+    def test_a_confirmed_message_counts_as_read_and_a_later_one_does_not(self):
+        with self.as_session("one"):
+            self.s.add_message(KEY, "one", actor="founder")
+            self.s.add_handled(KEY, "did it", actor="ops/claude")
+            self.assertTrue(self.close()["changed"])                           # their only message, confirmed without `ftask show`
+            self.close("open")
+            self.s.add_message(KEY, "two", actor="founder")
+            self.s.add_handled(KEY, "did it", actor="ops/claude")
+            with self.assertRaisesRegex(st.ValidationError, "wrote again"):
+                self.close()
+
+    def test_an_agent_known_only_by_its_by_can_read_and_then_close(self):
+        def run(*a):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                return cli.main(["--db", str(self.db), *a, "--by", "gem/x y"]), out.getvalue()
+        for text in ("one", "two"):
+            self.s.add_message(KEY, text, actor="founder")
+            self.assertEqual(run("handled", KEY, "did it")[0], 0)
+        code, said = run("done", KEY)
+        self.assertNotEqual(code, 0)
+        self.assertIn("ftask show %s --by 'gem/x y'" % self.s.get(KEY)["id"], said)      # the way out works as it is written
+        self.assertEqual(run("show", KEY)[0], 0)
+        self.assertEqual(run("done", KEY)[0], 0)
+
+    def test_a_refused_proposal_leaves_nothing_behind(self):
+        look = lambda c: yours.propose(self.s, {"open_on": c}, "they asked", "ops/claude")                   # noqa: E731
+        with self.as_session("one"):
+            first = look("waiting")["task"]["id"]
+            self.s.add_message(first, "one", actor="founder")
+            self.s.mark_seen(first, "ops/claude")
+            self.s.add_message(first, "two", actor="founder")
+            with self.assertRaisesRegex(st.ValidationError, "wrote again"):
+                look("done")
+            self.assertEqual(len([t for t in self.s.list() if (t["key"] or "").startswith(yours.KEY)]), 1)
+            self.assertEqual(yours.record(self.s)["ask"]["task"], first)
+            self.s.mark_seen(first, "ops/claude")
+            self.assertEqual(look("done")["replaced"], first)
+
+    def test_who_is_never_refused(self):
+        with self.as_session("one"):
+            self.s.add_message(KEY, "one", actor="founder")
+            self.s.mark_seen(KEY, "ops/claude")
+            self.s.add_message(KEY, "two", actor="founder")
+        for actor, session in (("founder", ""), ("cli", ""), ("board/ask", ""), ("tracker/script", "one"), ("ops/claude", "two")):
+            with self.subTest(actor), self.as_session(session):                # the last: another session, that has read nothing
+                self.assertTrue(self.close(actor=actor)["changed"])
+                self.close("open", actor)
 
     def test_status_events_stay_out_of_the_thread_and_unread_count(self):
         seq = self.s.add_message(KEY, "hello", actor="founder")["seq"]

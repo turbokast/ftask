@@ -182,6 +182,7 @@ CONTENT_CSS = r"""
   font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--rule-2); border-radius: var(--r2); min-height: 44px; padding: 8px 12px; max-width: 100%; }
 .pf-main textarea { font-family: var(--mono); line-height: 1.55; }
 .pf-main input:focus, .pf-main select:focus, .pf-main textarea:focus { border-color: var(--focus); outline: none; box-shadow: 0 0 0 3px color-mix(in oklch, var(--focus) 22%, transparent); }
+.pf-main select:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }    /* Safari draws no shadow on a list box */
 .pf-main input[type=search] { min-width: min(100%, 280px); }
 .pf-main input[type=checkbox] { width: 22px; height: 22px; accent-color: var(--go); }
 .pf-main label { color: var(--ink); }
@@ -255,7 +256,7 @@ def _badge(mount, badges) -> str:
     return f'<b class="pf-n">{int(n)}<i class="pf-sr"> new</i></b>' if n else ""
 
 
-def frame(page: str, mount: str, plugins, path: str = "", badges=None) -> str:
+def frame(page: str, mount: str, plugins, path: str = "", badges=None, look: str = "") -> str:
     parsed = _parse(page)
     if not parsed:
         return page
@@ -277,7 +278,7 @@ def frame(page: str, mount: str, plugins, path: str = "", badges=None) -> str:
             "<meta name=\"color-scheme\" content=\"light dark\">\n" + "".join(metas) +
             f"<title>{title}</title>\n"
             "<link rel=\"preload\" href=\"/fonts/mona-sans.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n"
-            f"<style>{theme}{FRAME_CSS}</style>\n" + "\n".join(styles) + f"\n<style>{PLUGIN_VARS}{CONTENT_CSS}{self_link}</style>\n</head>\n"
+            f"<style>{theme}{FRAME_CSS}</style>\n" + "\n".join(styles) + f"\n<style>{PLUGIN_VARS}{CONTENT_CSS}{self_link}{look}</style>\n</head>\n"
             "<body class=\"pf\">\n<a class=\"pf-skip\" href=\"#pf-main\">Skip to the content</a>\n"
             "<header class=\"pf-side\"><a class=\"pf-brand\" href=\"/\"><span class=\"pf-mark\">" + _icon("check") + "</span>ftask</a>"
             f"<nav class=\"pf-nav\" aria-label=\"Views\">{nav}</nav></header>\n"

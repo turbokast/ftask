@@ -1,5 +1,7 @@
 # ftask
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-turbokast-ftask-f905a6d6/badge.svg)](https://www.tensorblock.co/mcp/servers/github-turbokast-ftask-f905a6d6)
+
 <!-- mcp-name: io.github.turbokast/ftask -->
 
 **A human-in-the-loop task inbox for AI coding agents** (Claude Code, Codex, Cursor, scripts, anything that can run a shell command).

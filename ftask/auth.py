@@ -362,10 +362,19 @@ class Sessions:
         with self._lock:
             return self._live(self._by_cookie(cookie))
 
-    def known(self, token: str, cookie: str = "") -> bool:
-        """Does either token belong to a live session? Only looks: unlike valid(), it never extends one."""
+    def live_cookies(self, cookies) -> list:
+        """Those of `cookies` that are the live COOKIE token of a session: one look at the sessions, however many are sent."""
+        sent = {_sha(c): c for c in cookies}
         with self._lock:
-            return bool(token and self._live(_sha(token))) or self._live(self._by_cookie(cookie))
+            keys = {r["cookie"]: k for k, r in self._rows.items()} if sent else {}
+            return [c for h, c in sent.items() if h in keys and self._live(keys[h])]
+
+    def known(self, token: str, *cookies: str) -> bool:
+        """Does the session token or any of the cookie tokens belong to a live session? Only looks: unlike valid(), it never extends one."""
+        with self._lock:
+            if token and self._live(_sha(token)):
+                return True
+        return bool(self.live_cookies(cookies))
 
     def cookie_for(self, token: str) -> str:
         """The cookie token of a live session token, else ''."""

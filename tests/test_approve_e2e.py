@@ -310,7 +310,8 @@ class ChangedMeanwhileTests(ApproveUiCase):
         self.click("Approve my changes")
         self.until(self.tab, self.MOVED + " !== ''")
         self.assertEqual(self.js("document.querySelector('li.approve-step textarea').value"), "Hi Bob")
-        self.assertIn("Dear Sam, my own words.", self.js(self.MOVED))       # not lost: shown beside it
+        self.assertEqual(self.js("[...document.querySelectorAll('li.approve-step textarea')].map(x => x.value)"), ["Hi Bob", "Dear Sam, my own words."])       # not lost: in the box of its own text, at the new place
+        self.assertNotIn("Dear Sam, my own words.", self.js(self.MOVED))       # and only there
         self.assertEqual(self.store.get("t/mail")["answers"], {})
 
     GONE = "[...document.querySelectorAll('.step-gone')].map(e => e.textContent).join('|')"
@@ -744,6 +745,13 @@ class ChangedMeanwhileTests(ApproveUiCase):
         self.type_text("My own words.")
         self.swap(value=self.NEW)
         self.click("Approve my changes")
+        self.until(self.tab, "!!document.querySelector('.left-note')")       # the card stays, with their words, until they go on
+        self.assertIn("My own words.", self.js("[...document.querySelectorAll('.detail .card textarea')].map(x => x.value).join() + " + self.CARD))
+        for _ in range(8):                                # what is not saved is said once; the next press goes on
+            if self.js("(document.querySelector('.detail .card h3') || {}).textContent") == "Q":
+                break
+            self.js("(b => b && b.click())(document.querySelector('.left-note button')); true")
+            helpers.time.sleep(1)
         self.until(self.tab, "(document.querySelector('.detail .card h3') || {}).textContent === 'Q'")
         import time
         time.sleep(1)
@@ -934,8 +942,9 @@ class ChangedMeanwhileTests(ApproveUiCase):
                 self.type_text("Post A, my edit")
                 self.make(steps=[post("Post " + x) for x in after])
                 self.click("Approve my changes")
-                self.until(self.tab, self.MOVED + ".includes('Post A, my edit')")
-                self.assertEqual(self.js("document.querySelector('li.approve-step textarea').value"), "Post " + after[0])
+                self.until(self.tab, self.MOVED + (".includes('Post A, my edit')" if "A" not in after else " !== ''"))       # beside, when its own text went
+                self.settles(lambda: self.js("[...document.querySelectorAll('li.approve-step textarea')].map(x => x.value)"), ["Post A, my edit" if x == "A" else "Post " + x for x in after])
+                self.assertEqual("Post A, my edit" in self.js(self.MOVED), "A" not in after)
                 self.assertEqual(self.store.get("t/mail")["answers"], {})
 
     def test_an_edit_never_moves_into_a_text_that_was_once_at_that_place(self):

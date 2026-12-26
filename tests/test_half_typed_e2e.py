@@ -239,8 +239,11 @@ class HalfTypedTests(ApproveUiCase):
         helpers.eventually(lambda: self.store.get("t/q")["steps_done"] == [0])
         self.tick()
         helpers.eventually(lambda: self.store.get("t/q")["steps_done"] == [])
+        # the page reads the change only after the tick, also on a slow computer
+        self.js("(() => { const f = window.fetch, held = new Promise(ok => { window.__read = ok; }); window.fetch = (u, o) => /api\\/tasks(\\?|$)/.test(String(u)) ? held.then(() => f(u, o)) : f(u, o); return true; })()")
         self.store.upsert({"key": "t/q", "project": "Studio", "title": "Q", "steps": ["Pay it", {"text": "Which day?", "value": "100", "choices": ["Mon", "Tue"]}]}, actor="agent")
         self.tick()
+        self.js("setTimeout(window.__read, 300); true")
         self.until(self.tab, "document.getElementById('toast').textContent.includes('changed step 1')")
         self.assertEqual(self.store.get("t/q")["steps_done"], [])
 

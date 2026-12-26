@@ -66,10 +66,11 @@ def get() -> dict:
     return out
 
 
-def is_agent_task(t: dict) -> bool:
+def is_agent_task(t: dict, s: dict = None) -> bool:
     """A task that is the agents' own bookkeeping, not the human's work: the agent marker in waiting_on, the agent
-    project, a key with /<agent_key_part>/ in it, or (when set) a title that starts with the agent title prefix."""
-    s = get()
+    project, a key with /<agent_key_part>/ in it, or (when set) a title that starts with the agent title prefix.
+    `s`: the settings, read once by a caller with many tasks."""
+    s = s or get()
     marker, project, part, prefix = (s["agent_marker"].lower(), s["agent_project"].lower(), s["agent_key_part"],
                                      s["agent_title_prefix"].lower())
     return bool((marker and f"({marker})" in (t.get("waiting_on") or "").lower())
@@ -83,7 +84,7 @@ def deferred_waiting_on(date: str) -> str:
 
 
 def public() -> dict:
-    """What the browser needs to recognise the agents' own tasks (put in the page, see ui.html isAgentTask)."""
+    """What the page is told of the settings (put in it, see AGENT in ui.html). Whose a task is comes with each task (store.sides)."""
     s = get()
     out = {k: s[k] for k in ("agent_project", "agent_key_part", "agent_title_prefix", "agent_marker", "ask_key_prefix")}
     out["timezone"] = tz_name()

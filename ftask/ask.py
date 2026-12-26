@@ -570,10 +570,12 @@ JS = r"""
   const url = root.dataset.live, head = $('head'), live = $('live'), gone = $('gone');
   const act = $('act');
   let was = { head: head ? head.innerHTML : '', live: live.innerHTML, act: act ? act.innerHTML : '' }, timer = 0, t0 = Date.now();
+  let tok = '', due = false;                                       // the form token, handed over by the board's script (server.py, FORM_JS); never in the page
+  document.addEventListener('ftokenready', e => { tok = e.detail; if (tok && due) { due = false; read(); } });
   const read = () => {                                             // they are looking at the new replies
     if (!root.dataset.read || document.hidden || !live.querySelector('.is-new')) return;
-    if (!document.documentElement.dataset.ftoken) { document.addEventListener('ftokenready', read, { once: true }); return; }  // the board's script is still fetching it
-    fetch(root.dataset.read, { method: 'POST', credentials: 'same-origin', body: new URLSearchParams({ _ftoken: document.documentElement.dataset.ftoken || '', upto: [...live.querySelectorAll('.agent')].pop().dataset.seq }) }).catch(() => {});
+    if (!tok) { due = true; return; }                              // the board's script is still fetching it
+    fetch(root.dataset.read, { method: 'POST', credentials: 'same-origin', body: new URLSearchParams({ _ftoken: tok, upto: [...live.querySelectorAll('.agent')].pop().dataset.seq }) }).catch(() => {});
   };
   const tick = async () => {
     clearTimeout(timer);
@@ -655,6 +657,8 @@ def act_words(a) -> str:
 
 def act_of(store, t) -> dict:
     """{"kind": working|quiet, "text"} of an ask or task, or {}: who is on it, else why the agent the board started for it gave no answer."""
+    if t["status"] in st.CLOSED:                             # nobody is at work on it: not worth two looks at the database for each old ask
+        return {}
     a = store.taken(t["id"])
     text = act_words(a)
     if text:

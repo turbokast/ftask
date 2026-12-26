@@ -1,9 +1,11 @@
+import contextlib
 import errno
 import hashlib
 import http.client
 import json
 import os
 import socket
+import sqlite3
 import threading
 import unittest
 from pathlib import Path
@@ -99,6 +101,127 @@ class StoreFileTests(TempDbCase):
         self.assertEqual(d["action"], "created")
         self.assertNotEqual(d["file"]["path"], c["file"]["path"])
         self.assertTrue(d["file"]["path"].endswith("x (2).txt"))
+
+    def kept(self):
+        """What the board serves for x.txt, whether its record agrees, and every file in the store."""
+        f, = self.s.list_files("p/t")
+        d, h, _ = self.s.open_file(f["id"])
+        with h:
+            body = h.read()
+        return body, hashlib.sha256(body).hexdigest() == f["sha256"], sorted(p.name for p in (self.data_dir / "files").rglob("*") if p.is_file())
+
+    def test_a_replacement_the_database_refuses_leaves_the_old_file(self):
+        self.s.attach_path("p/t", self.src("x.txt", b"one"))
+        for auto in (True, False):                            # SQLite may end the transaction itself, or leave it open
+            for links in (True, False):                       # False: Windows, and disks that cannot give a file two names
+                with self.subTest(auto=auto, links=links), contextlib.ExitStack() as more:
+                    def full(tx, et, ev, tb, real=st._Tx.__exit__):
+                        if et is not None:
+                            return real(tx, et, ev, tb)
+                        if auto:
+                            tx.conn.execute("ROLLBACK")
+                        raise sqlite3.OperationalError("database or disk is full")
+                    more.enter_context(mock.patch.object(st._Tx, "__exit__", full))
+                    if not links:
+                        more.enter_context(mock.patch.object(os, "link", side_effect=OSError(errno.EPERM, "no links here")))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        self.s.attach_path("p/t", self.src("x.txt", b"two"))
+                self.assertEqual(self.kept(), (b"one", True, ["x.txt"]))
+
+    def test_a_replacement_works_without_hard_links_and_leaves_nothing_behind(self):
+        for links in (True, False):
+            for body in (b"one", b"two", b"three"):
+                with contextlib.ExitStack() as more:
+                    if not links:
+                        more.enter_context(mock.patch.object(os, "link", side_effect=OSError(errno.EPERM, "no links here")))
+                    self.s.attach_path("p/t", self.src("x.txt", body))
+                self.assertEqual(self.kept(), (body, True, ["x.txt"]))
+
+    def test_a_replacement_the_disk_refuses_halfway_leaves_the_old_file(self):
+        self.s.attach_path("p/t", self.src("x.txt", b"one"))
+        real = os.replace
+
+        def refuse(src, dst):                                 # only the new file cannot take the place of the old one
+            if not str(src).endswith(".old") and str(dst).endswith("x.txt"):
+                raise OSError(errno.EIO, "no")
+            return real(src, dst)
+        for link in (os.link, mock.Mock(side_effect=OSError(errno.EPERM, "no links here"))):
+            with mock.patch.object(os, "link", link), mock.patch.object(os, "replace", refuse), self.assertRaises(OSError):
+                self.s.attach_path("p/t", self.src("x.txt", b"two"))
+            self.assertEqual(self.kept(), (b"one", True, ["x.txt"]))
+
+    def test_two_replacements_refused_at_once_leave_the_old_file(self):
+        self.s.attach_path("p/t", self.src("x.txt", b"one"))
+        real_exit, real_back = st._Tx.__exit__, st.Store._put_back
+        for first_back in ("the first", "the second"):
+            late = []
+
+            def refused(body, then):
+                def full(tx, et, ev, tb):
+                    if et is not None:
+                        return real_exit(tx, et, ev, tb)
+                    tx.conn.execute("ROLLBACK")
+                    then()
+                    raise sqlite3.OperationalError("database or disk is full")
+                with mock.patch.object(st._Tx, "__exit__", full), self.assertRaises(sqlite3.OperationalError):
+                    self.s.attach_path("p/t", self.src("x.txt", body))
+
+            def second():                                     # it begins before the first has put anything back
+                if first_back == "the second":
+                    return refused(b"three", lambda: None)
+                with mock.patch.object(st.Store, "_put_back", staticmethod(lambda c, *a: late.append(a))):
+                    refused(b"three", lambda: None)
+            refused(b"two", second)
+            for a in late:
+                c = self.s._conn()
+                real_back(c, *a)
+                c.close()
+            with self.subTest(first_back=first_back):
+                self.assertEqual(self.kept(), (b"one", True, ["x.txt"]))
+
+    def test_a_file_edited_in_the_store_comes_back_as_it_was(self):
+        path = Path(self.s.attach_path("p/t", self.src("x.txt", b"one"))["file"]["path"])
+        path.write_bytes(b"edited by hand")
+        mode = os.stat(path).st_mode
+
+        def full(tx, et, ev, tb):
+            tx.conn.execute("ROLLBACK")
+            raise sqlite3.OperationalError("database or disk is full")
+        for link in (os.link, mock.Mock(side_effect=OSError(errno.EPERM, "no links here"))):
+            with mock.patch.object(os, "link", link), mock.patch.object(st._Tx, "__exit__", full), self.assertRaises(sqlite3.OperationalError):
+                self.s.attach_path("p/t", self.src("x.txt", b"two"))
+            self.assertEqual((path.read_bytes(), os.stat(path).st_mode, os.listdir(path.parent)), (b"edited by hand", mode, ["x.txt"]))
+
+    def test_the_old_file_is_there_until_the_new_one_takes_its_place(self):
+        self.s.attach_path("p/t", self.src("x.txt", b"one"))
+        real, seen = st.osdep.replace, []
+
+        def look(src, dst):
+            seen.append(Path(dst).read_bytes())
+            return real(src, dst)
+        for link in (os.link, mock.Mock(side_effect=OSError(errno.EPERM, "no links here"))):
+            with mock.patch.object(os, "link", link), mock.patch.object(st.osdep, "replace", look):
+                self.s.attach_path("p/t", self.src("x.txt", b"two" if not seen else b"three"))
+        self.assertEqual(seen, [b"one", b"two"])
+
+    def test_a_replacement_that_was_recorded_stays_when_the_hooks_are_interrupted(self):
+        self.s.attach_path("p/t", self.src("x.txt", b"one"))
+        with mock.patch("ftask.hooks.after_commit", side_effect=KeyboardInterrupt()), self.assertRaises(KeyboardInterrupt):
+            self.s.attach_path("p/t", self.src("x.txt", b"two"))
+        self.assertEqual(self.kept(), (b"two", True, ["x.txt"]))
+
+    def test_a_failed_replacement_never_undoes_one_another_process_made_since(self):
+        self.s.attach_path("p/t", self.src("x.txt", b"one"))
+        real = st._Tx.__exit__
+
+        def full(tx, et, ev, tb):
+            tx.conn.execute("ROLLBACK")
+            with mock.patch.object(st._Tx, "__exit__", real):
+                self.s.attach_path("p/t", self.src("x.txt", b"three"))
+            raise sqlite3.OperationalError("database or disk is full")
+        with mock.patch.object(st._Tx, "__exit__", full), self.assertRaises(sqlite3.OperationalError):
+            self.s.attach_path("p/t", self.src("x.txt", b"two"))
+        self.assertEqual(self.kept(), (b"three", True, ["x.txt"]))
 
     def test_step_must_exist(self):
         with self.assertRaises(st.ValidationError):

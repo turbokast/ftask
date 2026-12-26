@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from unittest import mock
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
@@ -225,6 +226,38 @@ class AskStoreTests(AskCase):
         self.assertEqual(run("_ask-route", t["id"], "pushed", "--seat", "s").returncode, 0)
         self.assertEqual(self.s.get(t["id"])["line"], "books")
         self.assertIn("The Books agent has it", self.look(t)["where"])
+
+    def test_the_open_page_does_not_look_at_the_database_for_every_old_ask(self):
+        """The Ask page asks again every few seconds, and old asks pile up: more of them must not mean more questions to the database."""
+        def add(n):
+            for _ in range(n):
+                t = self.ask()
+                self.s.add_reply(t["id"], "done", actor="agent")
+                self.s.set_status(t["id"], "done", actor="agent")
+
+        def statements(what):
+            seen, conn = [], self.s._conn
+
+            def spied():
+                c = conn()
+                c.set_trace_callback(seen.append)
+                return c
+            with mock.patch.object(self.s, "_conn", spied):
+                what()
+            return len(seen)
+        unread = lambda: self.s.asks_unread(ask.key_prefix())
+        add(2)
+        few = statements(unread)
+        add(5)
+        self.assertEqual(statements(unread), few)
+        self.assertEqual(unread(), 7)
+        with mock.patch.object(st, "IDS_MAX", 3):                   # more asks than one statement can name
+            self.assertEqual(unread(), 7)
+        self.s.mark_read(self.s.asks(ask.key_prefix())[0]["id"])
+        self.assertEqual(unread(), 6)
+        old = self.s.asks(ask.key_prefix())[0]
+        self.assertEqual(statements(lambda: ask.act_of(self.s, old)), 0)
+        self.assertEqual(self.s.asks(ask.key_prefix()), [ask.get(self.s, t["id"]) for t in self.s.asks(ask.key_prefix())])
 
 
 class AskHttpTests(AskCase):
@@ -576,6 +609,82 @@ class FromTaskTests(AskCase):
         self.s.set_status(a, "cancelled", actor="founder")
         self.assertEqual(self.s.attach_path(t["id"], str(self.tmp / "late.pdf"), by="agent")["file"]["task_id"], t["id"])
 
+    def put(self, ref, body, name="quote.pdf", **kw):
+        (self.tmp / name).write_bytes(body)
+        return self.s.attach_path(ref, str(self.tmp / name), by="agent", **kw)
+
+    def held(self, ref):
+        """[(name, bytes)] of what the human can open from this task or ask."""
+        out = []
+        for f in self.s.list_files(ref):
+            with self.s.open_file(f["id"])[1] as fh:
+                out.append((f["name"], fh.read()))
+        return out
+
+    def test_a_newer_version_on_the_task_leaves_the_ask_the_one_that_was_moved(self):
+        t = self.task()
+        old = self.put(t["id"], b"old")["file"]
+        a = self.move(t)["ask"]
+        self.again(t)
+        for body, action in ((b"new", "replaced"), (b"new", "unchanged"), (b"newer", "replaced")):
+            r = self.put(t["id"], body)
+            self.assertEqual((r["action"], r["file"]["task_id"]), (action, t["id"]))
+            self.assertEqual((self.held(a), self.held(t["id"])), ([("quote.pdf", b"old")], [("quote.pdf", body)]))
+        self.assertEqual((r["file"]["name"], os.path.basename(r["file"]["path"])), ("quote.pdf", "quote (2).pdf"))    # the old one lies there still
+        self.assertEqual(self.s.get_file(old["id"])["id"], old["id"])              # a link to it on an open page still works
+        page = ask.thread_live(ask.get(self.s, a), [])
+        self.assertEqual((page.count("quote.pdf"), page.count("/api/files/%d/" % old["id"])), (1, 1))
+        # the version for the ask itself is a file of its own, and replacing that one leaves the moved one alone too
+        for body in (b"for the ask", b"for the ask 2"):
+            self.assertEqual(self.put(a, body)["file"]["task_id"], a)
+            self.assertEqual(self.held(a), [("quote.pdf", b"old"), ("quote.pdf", body)])
+        self.assertEqual([f for f in (self.tmp / "files").rglob(".incoming-*")], [])
+        self.s.remove_file(old["id"], ref=a)
+        self.assertEqual((self.held(a), self.held(t["id"])), ([("quote.pdf", b"for the ask 2")], [("quote.pdf", b"newer")]))
+
+    def test_a_step_file_replaced_while_the_chat_is_in_the_ask_stays_there_as_it_was(self):
+        t = self.task()
+        self.put(t["id"], b"old", step_index=0)
+        a = self.move(t)["ask"]
+        self.assertEqual(self.put(t["id"], b"new", step_index=0)["action"], "replaced")
+        self.assertEqual((self.held(a), self.held(t["id"])), ([("quote.pdf", b"old")], [("quote.pdf", b"new")]))
+        self.assertIsNone(self.s.list_files(a)[0]["step_index"])                  # the ask has no such step
+
+    def test_each_ask_keeps_the_version_of_its_own_time(self):
+        t, asks = self.task(), []
+        for body in (b"one", b"two"):
+            self.put(t["id"], body)
+            asks.append(self.move(t)["ask"])
+            self.again(t, "and now this")
+        self.put(t["id"], b"three")
+        self.assertEqual([self.held(r) for r in (*asks, t["id"])], [[("quote.pdf", b)] for b in (b"one", b"two", b"three")])
+
+    def test_a_replacement_that_fails_leaves_both_as_they_were(self):
+        t = self.task()
+        self.put(t["id"], b"old")
+        a = self.move(t)["ask"]
+        self.again(t)
+        files = lambda: sorted(str(p) for p in (self.tmp / "files").rglob("*") if p.is_file())
+        before = files()
+        real = st._Tx.__exit__
+
+        def full(tx, et, ev, tb):                # the disk is full at the COMMIT
+            real(tx, st.StorageError, st.StorageError("full"), None)
+            raise st.StorageError("full")
+        for broken in (mock.patch.object(st.osdep, "replace", side_effect=PermissionError()), mock.patch.object(st._Tx, "__exit__", full)):
+            with broken, self.assertRaises((st.StorageError, PermissionError)):
+                self.put(t["id"], b"new")
+            self.assertEqual((self.held(a), self.held(t["id"]), files()), ([("quote.pdf", b"old")], [("quote.pdf", b"old")], before))
+
+    def test_an_interruption_just_after_it_was_recorded_loses_no_file(self):
+        t = self.task()
+        self.put(t["id"], b"old")
+        a = self.move(t)["ask"]
+        self.again(t)
+        with mock.patch("ftask.hooks.after_commit", side_effect=KeyboardInterrupt()), self.assertRaises(KeyboardInterrupt):
+            self.put(t["id"], b"new")
+        self.assertEqual((self.held(a), self.held(t["id"])), ([("quote.pdf", b"old")], [("quote.pdf", b"new")]))
+
     def test_a_file_on_its_way_while_they_move_the_chat_is_asked_for_again(self):
         t = self.task()
 
@@ -649,6 +758,53 @@ class FromTaskTests(AskCase):
         self.assertIn("not their Done", out["next"])
         shown = mcp.t_show(self.s, {"task": a}, call)
         self.assertEqual(([m["text"] for m in shown["messages"]], shown["from_task"]["id"]), (["is the soup right", "yes it is"], t["id"]))
+
+    def test_a_wait_for_a_message_that_starts_after_the_move_ends_at_once(self):
+        t = self.task()
+        a = self.move(t)["ask"]
+        for since in (None, self.s.version()):
+            r = waiting.wait(self.s, ref=t["id"], kind="message", since=since, timeout=0)
+            self.assertEqual((r["reason"], r["ask"]), ("already-moved", a))
+
+    def test_an_agent_already_waiting_for_a_message_hears_that_the_move_closed_the_task(self):
+        for how in ("ref", "key_prefix"):
+            t = self.task(key="t/%s" % how)
+            got = {}
+            th = threading.Thread(target=lambda: got.update(waiting.wait(self.s, kind="message", timeout=10, **{how: t["key"]})))
+            th.start()
+            while not self.s._conn().execute("SELECT 1 FROM waiters").fetchone():
+                time.sleep(0.01)
+            r = self.move(t, "one more thing")
+            th.join(15)
+            self.assertTrue(r["closed"])
+            self.assertEqual((got["timeout"], got["reason"], got["ask"], [e["kind"] for e in got["events"]]), (False, "moved", r["ask"], ["moved"]))
+        cursor = self.s.version()
+        t = self.task(key="t/cursor")
+        a = self.move(t)["ask"]
+        r = self.ftask("wait", t["id"], "--for", "message", "--since", str(cursor), "--timeout", "5")
+        self.assertEqual(r.returncode, 7)
+        self.assertIn(a, r.stdout)
+        self.assertNotIn("stays open", r.stdout)
+
+    def test_a_message_written_where_they_still_are_goes_before_a_move(self):
+        t, cursor = self.task(), self.s.version()
+        a = self.move(t)["ask"]
+        self.s.set_status(t["id"], "open", actor="founder")
+        self.assertTrue(waiting.wait(self.s, ref=t["id"], kind="message", since=cursor, timeout=0)["timeout"])      # that move holds no more
+        self.s.add_message(t["id"], "here again")
+        r = waiting.wait(self.s, ref=t["id"], kind="message", since=cursor, timeout=1)
+        self.assertEqual((r["reason"], r["ask"], [e["kind"] for e in r["events"]]), ("event", None, ["message"]))
+        u, cursor = self.task(key="t/other"), self.s.version()
+        self.s.add_message(t["id"], "on the first")
+        b = self.move(u)["ask"]
+        r = waiting.wait(self.s, key_prefix="t/", kind="message", since=cursor, timeout=1)
+        self.assertEqual((r["reason"], r["task"]["id"], [e["kind"] for e in r["events"]]), ("event", t["id"], ["message", "moved"]))
+        self.assertNotEqual(a, b)
+        v, cursor = self.task(chat=False, key="t/third"), self.s.version()
+        self.s.add_message(v["id"], "this goes along")
+        c = self.move(v)["ask"]
+        r = waiting.wait(self.s, ref=v["id"], kind="message", since=cursor, timeout=1)
+        self.assertEqual((r["reason"], r["ask"]), ("moved", c))
 
     def test_their_own_done_stays_theirs_and_a_wait_on_many_shows_every_event(self):
         t, u = self.task(), self.task(key="t/other", title="The other one")

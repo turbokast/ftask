@@ -165,32 +165,59 @@ def cmd_add(store, args):
             raise st.ValidationError("task flags cannot be combined with a JSON array; put fields in the JSON")
         if not items:
             raise st.ValidationError("JSON array is empty")
-        results = []
+        ready = []                       # every check that needs no board comes before the first task is saved
         for item in items:
             if not isinstance(item, dict):
                 raise st.ValidationError("each task in the JSON must be an object")
             merged = dict(item)
             merged.update(flag_data)
-            if isinstance(merged.get("line"), str) and merged["line"].strip():
-                supplied_lines.add(merged["line"].strip())
             for field in ("created_by", "by"):
                 if auth.is_reserved(merged.get(field)):
                     raise UsageError("the actors 'human' and 'founder' are reserved for the web board; use your own label")
             if "created_by" not in merged and "by" not in merged:
                 merged["created_by"] = actor
-            results.append(store.upsert(merged, actor=actor, reopen=args.reopen))
+            ready.append(merged)
     else:
         missing = [n for n in ("project", "title") if n not in flag_data]
         if missing:
             raise st.ValidationError("missing required: " + ", ".join("--" + n for n in missing)
                                      + " (or use --json)")
         flag_data["created_by"] = actor
-        if isinstance(flag_data.get("line"), str) and flag_data["line"].strip():
-            supplied_lines.add(flag_data["line"].strip())
-        results = [store.upsert(flag_data, actor=actor, reopen=args.reopen)]
+        ready = [flag_data]
+    results, failed, partly = [], None, None
+    for data in ready:
+        try:
+            results.append(store.upsert(data, actor=actor, reopen=args.reopen))
+        except (Exception, KeyboardInterrupt) as e:      # what is saved by then is still told, or a retry makes it a second time
+            failed, partly = e, getattr(e, "saved", None)
+            if not partly:
+                break
+            results.append(partly)                       # this one is on the board, without (all of) its files
+        if isinstance(data.get("line"), str) and data["line"].strip():
+            supplied_lines.add(data["line"].strip())
+        if failed:
+            break
     if all(r["closed"] and r["action"] == "unchanged" for r in results):
         supplied_lines.clear()           # nothing was saved
-    for line in sorted(supplied_lines):  # saved anyway: the lines file may simply be behind
+    if failed:
+        try:
+            _print_added(store, results, supplied_lines)
+            if sys.stdout:               # None when it was closed before the start
+                sys.stdout.flush()       # the saved ones first, even when stdout is a pipe
+        except OSError:                  # nobody reads the list (a closed pipe): the error below is still told, with its exit code
+            sys.stdout = open(os.devnull, "w")
+        if len(ready) > 1:
+            print(_stopped_at(len(results), len(ready), bool(partly)), file=sys.stderr)
+        raise failed
+    _print_added(store, results, supplied_lines)
+    _print_load_line(store, [r["task"] for r in results])
+    _print_estimate_hint(store, [r for r in results if r["action"] == "created"])
+    return 0
+
+
+def _print_added(store, results, lines) -> None:
+    """What `add` saved, and a warning for each of `lines` that the lines file does not have."""
+    for line in sorted(lines):  # saved anyway: the lines file may simply be behind
         if ln.unknown(line, store.path):
             print(f"{PROG}: warning: unknown line {line!r} (not in the lines file {ln.load(store.path)['path']}); saved anyway",
                   file=sys.stderr)
@@ -211,9 +238,18 @@ def cmd_add(store, args):
             f = a["file"]
             print(f"  attached #{f['id']} {f['name']} ({fs.format_size(f['size'])}) -> {f['path']}"
                   + ("  (unchanged)" if a["action"] == "unchanged" else ""))
-    _print_load_line(store, [r["task"] for r in results])
-    _print_estimate_hint(store, [r for r in results if r["action"] == "created"])
-    return 0
+
+
+def _stopped_at(done, total, partly) -> str:
+    """For a list of tasks that was not saved to its end: which are on the board, and from where to send it again."""
+    if partly and done == total:
+        return f"{PROG}: all {total} tasks are saved (above), but the last one is not complete. Do not send them again."
+    if not done:
+        return f"{PROG}: stopped at task 1 of {total}: none of them is saved."
+    n = done + 1
+    what = (f"stopped after task {done} of {total}, which is saved but not complete" if partly else f"stopped at task {n} of {total}, which is not saved")
+    return (f"{PROG}: {what}. Saved: {'task 1' if done == 1 else f'tasks 1 to {done}'} (above). Send the list again from task {n} on: "
+            "a saved task without a key would be made twice.")
 
 
 def _print_estimate_hint(store, results) -> None:
@@ -446,7 +482,7 @@ def _detail(e):
         return f"(was {d.get('from')})" + (f" their chat moved to the ask {d['moved_to']}; they approved and answered nothing by this" if d.get("moved_to") else "")
     if k in ("upload", "attached"):
         return f"#{d.get('file_id')} {d.get('name')} ({fs.format_size(d.get('size', 0))})"
-    if k == "detached":
+    if k in ("detached", "kept"):
         return f"#{d.get('file_id')} {d.get('name')}"
     return json.dumps(d, ensure_ascii=False)
 
@@ -898,7 +934,7 @@ def cmd_wait(store, args):
             if e["kind"] == "upload" and e["detail"].get("path"):
                 print(f"  file: {e['detail']['path']}")
             if waiting.moved_to(e):
-                print("  " + (MOVED_OPEN if e["kind"] == "moved" else MOVED) % (e["task_id"], waiting.moved_to(e), waiting.moved_to(e)))
+                print("  " + (MOVED_OPEN if e["kind"] == "moved" and not e["detail"].get("closed") else MOVED) % (e["task_id"], waiting.moved_to(e), waiting.moved_to(e)))
             if e["kind"] == "message":
                 for ln in (e["detail"].get("text") or "").split("\n"):
                     print(f"  | {ln}")

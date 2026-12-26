@@ -117,7 +117,7 @@ class PluginPostTests(TempDbCase):
         st, body, hdr = self.req("GET", "/x/formdemo")
         self.assertEqual(st, 200)
         self.assertNotIn(t1, body)
-        self.assertIn('name="_ftoken" value=""', body)            # FORM_JS fills it in the signed-in tab
+        self.assertIn('name="_ftoken" value=""', body)            # FORM_JS sends the token from the signed-in tab
         self.assertNotIn("__FTASK_FORM_TOKEN__", body)
         nonce = re.search(r"script-src 'nonce-([^']+)'", hdr["Content-Security-Policy"]).group(1)
         self.assertIn(f'<script nonce="{nonce}">', body)
@@ -167,6 +167,22 @@ class PluginPostTests(TempDbCase):
         self.assertEqual(self.post(token=tok, cookie=False, extra={"Cookie": "ftask_session=nope"})[0], 401)
         self.srv.app.sessions.revoke(self.session)
         self.assertEqual(self.post(token=tok)[0], 401)
+
+    def test_a_planted_cookie_of_the_same_name_does_not_block_him(self):
+        """Another local server can plant `ftask_session` for localhost with Path=/x: the browser then sends that one first, and signing
+        in again does not replace it (zatddw)."""
+        tok, real = self.token(), f"ftask_session={self.cookie}"
+        other = self.srv.app.sessions.cookie_for(self.srv.app.sessions.create())     # a live one of another sign-in, planted in front
+        for planted in ("ftask_session=junk; " + real, real + "; ftask_session=junk", "ftask_session=; " + real,
+                        "ftask_session=\xe9; " + real, f"ftask_session={other}; " + real):
+            with self.subTest(planted[:24]):
+                self.assertEqual(self.req("GET", "/x/formdemo", headers={"Cookie": planted}, cookie=False)[0], 200)
+                self.assertEqual(self.post(token=tok, cookie=False, extra={"Cookie": planted})[0], 200)
+        # junk opens nothing, however much of it there is, and a token only works beside the cookie it was made for
+        self.assertEqual(self.post(token=tok, cookie=False, extra={"Cookie": "ftask_session=a; ftask_session=b"})[0], 401)
+        self.assertEqual(self.post(token=tok, cookie=False, extra={"Cookie": f"ftask_session=junk; ftask_session={other}"})[0], 403)
+        self.srv.app.sessions.revoke(self.session)
+        self.assertEqual(self.post(token=tok, cookie=False, extra={"Cookie": f"ftask_session={other}; " + real})[0], 403)
 
     def test_content_type_and_body_size(self):
         self.assertEqual(self.post(ctype="application/json")[0], 415)

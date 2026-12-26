@@ -118,6 +118,15 @@ class MoveChatTests(CardCase):
         self.until(self.tab, "document.querySelector('.chat .save-state').innerText.match(/Sent|Saved/)")
         self.assertEqual(self.js("document.querySelector('.chat textarea').value"), "yesterday was wrong")
 
+    def test_the_card_kept_after_another_tab_moved_the_chat_offers_the_words_beside_the_link(self):
+        t = self.chat()
+        self.open(t["id"])
+        self.type_in(".chat textarea", "still typing")
+        ask.from_task(self.store, t["id"], "0123456789ab")
+        self.until(self.tab, "!!document.querySelector('.left-note')")
+        self.until(self.tab, "!document.querySelector('.card .chat textarea') && document.querySelector('.to-ask').innerText.includes('still typing')")
+        self.assertIn("The chat carries on in Ask", self.js("document.querySelector('.left-note').textContent"))
+
     def test_words_typed_before_another_tab_moved_the_chat_go_along_unsent(self):
         t = self.chat()
         self.open(t["id"])
@@ -129,7 +138,7 @@ class MoveChatTests(CardCase):
         self.js("location.hash = '#task=%s', 1" % t["id"])
         self.until(self.tab, "!!document.querySelector('.to-ask a') && document.querySelector('.to-ask').innerText.includes('still typing')")
         self.press("document.querySelector('.to-ask a')")
-        self.until(self.tab, "location.pathname === '/x/ask/%s' && document.querySelector('form textarea').value === 'still typing'" % a)
+        self.until(self.tab, "location.pathname === '/x/ask/%s' && (document.querySelector('form textarea') || {}).value === 'still typing'" % a)
         self.assertEqual(len(self.store.get(a)["thread"]), 2)
 
 

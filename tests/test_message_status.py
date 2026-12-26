@@ -66,12 +66,14 @@ class StatusStoreTests(TempDbCase):
     def test_reply_and_handled_answer(self):
         self.s.add_message(KEY, "one", actor="founder")
         self.s.add_reply(KEY, "on it", actor="ops/claude")
+        self.assertFalse(self.s.mark_seen(KEY, "ops/claude"))          # a reply after it already says the agent read it
         self.s.add_message(KEY, "two", actor="founder")
         self.assertTrue(self.status(0)["answered"])
         self.assertIsNone(self.status(1)["answered"])
         self.s.add_handled(KEY, "done that", actor="ops/claude")
         self.assertTrue(self.status(1)["answered"])
-        self.assertFalse(self.s.mark_seen(KEY, "ops/claude"))          # a reply after it already says the agent read it
+        self.assertTrue(self.s.mark_seen(KEY, "ops/claude"))           # the `handled` can be about the first: the second is read now
+        self.assertFalse(self.s.mark_seen(KEY, "ops/claude"))
 
     @contextlib.contextmanager
     def as_session(self, name):
@@ -114,6 +116,31 @@ class StatusStoreTests(TempDbCase):
             with self.assertRaisesRegex(st.ValidationError, "wrote again"):
                 self.close()
 
+    def moved(self):
+        a = self.s.move_chat(KEY, {"key": "ask/0123456789ab", "project": "x", "title": "x"}, "0123456789ab")["ask"]
+        return a["id"] if isinstance(a, dict) else a
+
+    def test_an_answer_sent_on_to_the_ask_counts_for_the_chat_there(self):
+        with self.as_session("one"):
+            self.s.add_message(KEY, "one", actor="founder")
+            a = self.moved()
+            self.assertEqual(self.s.add_reply(KEY, "about one", actor="ops/claude")["task"]["id"], a)
+            self.s.add_message(a, "two", actor="founder")
+            self.s.add_handled(a, "did it", actor="ops/claude")
+            with self.assertRaisesRegex(st.ValidationError, "wrote again"):
+                self.s.set_status(a, "done", actor="ops/claude")
+            self.assertTrue(self.s.mark_seen(a, "ops/claude"))
+            self.assertTrue(self.s.set_status(a, "done", actor="ops/claude")["changed"])
+
+    def test_an_answer_sent_on_before_any_message_does_not(self):
+        with self.as_session("one"):
+            self.s.add_reply(KEY, "the draft is ready", actor="ops/claude")
+            a = self.moved()
+            self.s.add_reply(KEY, "and sent", actor="ops/claude")
+            self.s.add_message(a, "one", actor="founder")
+            self.s.add_reply(a, "yes", actor="ops/claude")
+            self.assertTrue(self.s.set_status(a, "done", actor="ops/claude")["changed"])
+
     def test_an_agent_known_only_by_its_by_can_read_and_then_close(self):
         def run(*a):
             out = io.StringIO()
@@ -124,7 +151,7 @@ class StatusStoreTests(TempDbCase):
             self.assertEqual(run("handled", KEY, "did it")[0], 0)
         code, said = run("done", KEY)
         self.assertNotEqual(code, 0)
-        self.assertIn("ftask show %s --by 'gem/x y'" % self.s.get(KEY)["id"], said)      # the way out works as it is written
+        self.assertIn("ftask show %s --by='gem/x y'" % self.s.get(KEY)["id"], said)      # the way out works as it is written
         self.assertEqual(run("show", KEY)[0], 0)
         self.assertEqual(run("done", KEY)[0], 0)
 
@@ -141,6 +168,27 @@ class StatusStoreTests(TempDbCase):
             self.assertEqual(yours.record(self.s)["ask"]["task"], first)
             self.s.mark_seen(first, "ops/claude")
             self.assertEqual(look("done")["replaced"], first)
+
+    def test_a_message_that_was_answered_counts_as_read_and_a_later_one_does_not(self):
+        with self.as_session("one"):
+            self.s.add_message(KEY, "one", actor="founder")
+            self.s.add_reply(KEY, "on it", actor="ops/claude")                 # answered from the push, without `ftask show`
+            self.s.add_message(KEY, "two", actor="founder")
+            self.s.add_handled(KEY, "did it", actor="ops/claude")
+            with self.assertRaisesRegex(st.ValidationError, "wrote again"):
+                self.close()
+            self.assertTrue(self.s.mark_seen(KEY, "ops/claude"))
+            self.assertTrue(self.close()["changed"])
+
+    def test_what_an_agent_wrote_before_any_message_is_no_answer(self):
+        with self.as_session("one"):
+            self.s.add_reply(KEY, "the draft is ready", actor="ops/claude")
+            self.close(actor="founder")
+            self.s.add_handled(KEY, "sent it", actor="ops/claude")             # their close, confirmed: no message yet
+            self.close("open", "founder")
+            self.s.add_message(KEY, "one", actor="founder")
+            self.s.add_handled(KEY, "did it", actor="ops/claude")
+            self.assertTrue(self.close()["changed"])
 
     def test_who_is_never_refused(self):
         with self.as_session("one"):

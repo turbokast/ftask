@@ -1,6 +1,6 @@
 """Form tokens in a real headless Chrome: the human signs in on the board, opens
-the Ask page in the same tab and sends an ask; the page carries no token, the board's script fetches it with the tab's
-session. A browser with only the cookie (what another local server could replay) can read the page but cannot send.
+the Ask page in the same tab and sends an ask; the page never carries a token, the board's script fetches it with the
+tab's session and puts it in what is sent. A browser with only the cookie (what another local server could replay) can read the page but cannot send.
 Skipped without Chrome."""
 import json
 import os
@@ -16,6 +16,7 @@ from ftask import ask, auth, server
 from chromecase import CHROME, ChromeCase
 
 PASSPHRASE = "correct horse battery staple"
+GOT_TOKEN = "performance.getEntriesByType('resource').some(r => r.name.includes('/api/form-token') && r.responseStatus === 200)"
 PLUGIN = """
 import time
 SEEN = []
@@ -66,17 +67,93 @@ class FormTokenUiTests(ChromeCase):
         tab.call("Page.navigate", url=self.base + path)
         self.until(tab, "document.readyState === 'complete' && " + ready)
 
+    def watch_for_tokens(self, tab):
+        """Notes in sessionStorage any form token that shows up from now on in the value or any attribute of any element."""
+        self.ev(tab, "(() => { const is = v => /^[0-9a-f]{64}$/.test(v); const look = () => { for (const el of document.querySelectorAll('*'))"
+                     " if (is(el.value) || [...el.attributes].some(a => is(a.value))) sessionStorage.setItem('seen_token', el.localName); };"
+                     " look(); new MutationObserver(look).observe(document, {subtree: true, childList: true, attributes: true});"
+                     " addEventListener('pagehide', look); })(); true")
+
+    def test_a_planted_cookie_does_not_stop_a_form_and_the_page_heals(self):
+        """What another server on this computer can do: set a cookie of the same name for a longer path, or over the real one."""
+        tab = self.new_tab("about:blank")
+        self.sign_in(tab)
+        tab.call("Network.enable")
+        for n, path in enumerate(("/x", "/")):
+            self.go(tab, "/x/ask", "!!document.querySelector('textarea[name=text]') && " + GOT_TOKEN)
+            tab.call("Network.setCookie", name="ftask_session", value="junk", domain="localhost", path=path, httpOnly=True)
+            self.ev(tab, "document.querySelector('textarea[name=text]').value = 'Planted %d';"
+                         "document.querySelector('form[data-draft=new]').requestSubmit(); true" % n)
+            self.until(tab, "/^\\/x\\/ask\\/[A-Za-z0-9]+$/.test(location.pathname) && (document.body || {innerText: ''}).innerText.includes('Planted %d')" % n)
+            self.assertEqual(len(self.store.asks(ask.key_prefix())), n + 1)
+
+    def test_a_real_cookie_for_the_api_only_does_not_hide_a_planted_one(self):
+        """Whoever received the real cookie can set it for /api alone, with junk for the rest: each request to /api then looks right."""
+        tab = self.new_tab("about:blank")
+        self.sign_in(tab)
+        tab.call("Network.enable")
+        real = self.srv.app.sessions.cookie_for(self.ev(tab, "localStorage.getItem('ftask_session')"))
+
+        def plant():
+            for value, path in ((real, "/api"), ("junk", "/")):
+                tab.call("Network.setCookie", name="ftask_session", value=value, domain="localhost", path=path, httpOnly=True)
+        self.go(tab, "/x/ask", "!!document.querySelector('textarea[name=text]') && " + GOT_TOKEN)
+        plant()
+        self.ev(tab, "document.querySelector('textarea[name=text]').value = 'Planted';"
+                     "document.querySelector('form[data-draft=new]').requestSubmit(); true")
+        self.until(tab, "/^\\/x\\/ask\\/[A-Za-z0-9]+$/.test(location.pathname)")
+        self.assertEqual(len(self.store.asks(ask.key_prefix())), 1)
+        plant()
+        self.go(tab, "/", "performance.getEntriesByType('resource').some(r => r.name.includes('/api/tasks') && r.responseStatus === 200)")
+        self.go(tab, "/x/ask", "location.pathname === '/x/ask' && !!document.querySelector('textarea[name=text]')")
+
+    def test_a_store_that_cannot_be_read_once_does_not_leave_streaming_mode_on(self):
+        tab = self.new_tab("about:blank")
+        self.sign_in(tab)
+        broken = tab.call("Page.addScriptToEvaluateOnNewDocument", source="const get = Storage.prototype.getItem; Storage.prototype.getItem ="
+                          " function (k) { if (k === 'ftask.stream') throw new Error('no'); return get.call(this, k); };")
+        self.go(tab, "/?a=1", "document.documentElement.hasAttribute('data-stream')")        # in doubt it hides
+        tab.call("Page.removeScriptToEvaluateOnNewDocument", identifier=broken["identifier"])
+        self.go(tab, "/?a=2", "!document.documentElement.hasAttribute('data-stream')")
+        self.assertNotIn("ftask_stream=1", self.ev(tab, "document.cookie"))
+
+    def test_a_send_stopped_by_an_emptied_box_does_not_spoil_the_next(self):
+        tab = self.new_tab("about:blank")
+        self.sign_in(tab)
+        self.go(tab, "/x/ask", "!!document.querySelector('textarea[name=text]') && " + GOT_TOKEN)
+        self.ev(tab, "window.f = document.querySelector('form[data-draft=new]'); window.t = f.querySelector('textarea[name=text]'); t.required = true;"
+                     "t.value = 'First'; f.requestSubmit(); t.value = ''; true")       # emptied while the token is on its way
+        self.until(tab, "performance.getEntriesByType('resource').filter(r => r.name.includes('/api/form-token') && r.responseStatus === 200).length > 1")
+        time.sleep(.2)
+        self.assertEqual(self.store.asks(ask.key_prefix()), [])
+        self.ev(tab, "t.value = 'Second'; f.requestSubmit(); true")
+        self.until(tab, "/^\\/x\\/ask\\/[A-Za-z0-9]+$/.test(location.pathname)")
+        self.assertEqual(len(self.store.asks(ask.key_prefix())), 1)
+
+    def test_the_board_puts_a_lost_streaming_cookie_back(self):
+        tab = self.new_tab("about:blank")
+        self.sign_in(tab)
+        tab.call("Network.enable")
+        self.go(tab, "/?stream=1", "document.cookie.includes('ftask_stream=1')")
+        tab.call("Network.setCookie", name="ftask_stream", value="0", domain="localhost", path="/")
+        self.go(tab, "/#view=todo", "document.documentElement.hasAttribute('data-stream')")
+        tab.call("Page.reload")
+        self.until(tab, "document.readyState === 'complete' && document.cookie.includes('ftask_stream=1')")
+        self.assertNotIn("textarea", self.ev(tab, "fetch('/x/ask').then(r => r.text())"))
+
     def test_signed_in_tab_sends_an_ask_through_the_form(self):
         tab = self.new_tab("about:blank")
         self.sign_in(tab)
         self.go(tab, "/x/ask", "!!document.querySelector('textarea[name=text]')")
-        # the page as served carries no token (fetched with the cookie only); the script puts this session's token in the field
+        # the page as served carries no token (fetched with the cookie only); the script puts this session's token in what is sent
         served = self.ev(tab, "fetch('/x/ask', {credentials: 'same-origin'}).then(r => r.text())")
         self.assertIn('name="_ftoken" value=""', served)
-        self.until(tab, "/^[0-9a-f]{64}$/.test(document.querySelector('input[name=_ftoken]').value)")
+        self.until(tab, GOT_TOKEN)
+        self.watch_for_tokens(tab)
         self.ev(tab, "document.querySelector('textarea[name=text]').value = 'Is the release notes page ready?';"
                      "document.querySelector('form[data-draft=new]').requestSubmit(); true")
         self.until(tab, "/^\\/x\\/ask\\/[A-Za-z0-9]+$/.test(location.pathname)")   # the thread of the new ask
+        self.assertEqual(self.ev(tab, "sessionStorage.getItem('seen_token')"), None)     # never in the page, also not while it was sent
         asks = self.store.asks(ask.key_prefix())
         self.assertEqual(len(asks), 1)
         self.assertIn("release notes page", json.dumps(asks[0]))
@@ -96,6 +173,8 @@ class FormTokenUiTests(ChromeCase):
         self.go(tab, "/x/ask/" + t["id"], "!!document.querySelector('.is-new')")
         from helpers import eventually
         eventually(lambda: self.store.asks_unread(ask.key_prefix()) == 0)   # read() waited for the form token
+        self.watch_for_tokens(tab)                                          # and got it without it being put in the page
+        self.assertEqual(self.ev(tab, "sessionStorage.getItem('seen_token')"), None)
 
     def test_one_sign_in_serves_every_tab_also_a_later_one_and_no_other_port(self):
         self.store.upsert({"project": "P", "title": "Water the lemon tree", "key": "lemon"}, actor="agent")
@@ -171,7 +250,7 @@ class FormTokenUiTests(ChromeCase):
             self.sign_in(first)
             other.call("Page.enable")
             self.go(other, "/#task=lemon", "!!document.querySelector('.chat textarea')")
-            self.ev(other, "(() => { const t = document.querySelector('.chat textarea'); t.value = 'Half a message'; t.dispatchEvent(new Event('input')); })(); true")
+            self.ev(other, "(() => { const t = document.querySelector('.chat textarea'); t.value = 'Half a message'; t.dispatchEvent(new Event('input')); sessionStorage.setItem('ftask_last_own', '{}'); })(); true")
             if where:
                 self.go(other, where, ready)
             else:
@@ -180,7 +259,7 @@ class FormTokenUiTests(ChromeCase):
             if not where:
                 other.call("Page.navigate", url=self.base + "/")
             self.until(other, self.SIGNED_OUT)
-            self.assertEqual(self.ev(other, "sessionStorage.getItem('ftask_drafts')"), None)
+            self.assertEqual(self.ev(other, "[sessionStorage.getItem('ftask_drafts'), sessionStorage.getItem('ftask_last_own')]"), [None, None])
             self.sign_in_here(first)
             self.sign_out(first, asks=False)                      # and nothing is left that would make it ask again
 
@@ -284,7 +363,7 @@ class FormTokenUiTests(ChromeCase):
         tab = self.new_tab("about:blank")
         self.sign_in(tab)
         self.go(tab, "/x/ask", "!!document.querySelector('textarea[name=text]')")
-        self.until(tab, "!!document.querySelector('input[name=_ftoken]').value")
+        self.until(tab, GOT_TOKEN)
         self.srv.app.form_secret = b"another secret after the restart"
         self.ev(tab, "document.querySelector('textarea[name=text]').value = 'Is the release notes page ready?';"
                      "const f = document.querySelector('form[data-draft=new]'); f.requestSubmit(); f.requestSubmit(); true")

@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.6.1 - 2026-12-27
+
+* **What you are typing stays when the task changes under you.** When an agent closed, parked or changed the task you had open, the next task took
+  its place and the words you had just typed were out of sight. The task now stays open, says what happened, and waits until you go on.
+* A message you typed before the task was closed can still be sent from it.
+* A finished task shows the answer that is stored. Before, an older answer of yours that was not sent could show in its place.
+* In streaming mode, your agents' own tasks and your asks stay out of To do. Before, some were listed there as yours.
+* The number on Done counts your tasks only. On a board with more than 300 finished tasks it also counted older ones of your agents.
+* **The words you approved are not lost when an approval stops counting.** When you had approved your own version and the task was cancelled, or the agent
+  changed the text, a file or the send time, you had to type it again. It is now back in the box, not approved, when the text is still the same. Otherwise it is shown beside the
+  new text. The agent cannot send it until you approve it again.
+* **Undo brings back the right words.** After Undo, older words could take the place of the ones you approved last, and an edit was gone when you pressed Undo on another device, or
+  after a reload. Both versions are now there: the one you approved in the box, the other beside it.
+* The same words written for two people are kept apart: when one of the two is sent, your edit for the other stays.
+* What you are writing stays in the box when only the send time changes, and *Approve my changes* approves what you see there.
+* Your edit goes with its text when the agent moves the step to another place, and a new step shows at once while you are writing. Before, it stayed hidden.
+* The board no longer says "Nothing was saved" about an edit that you had approved, also when it was sent while you were elsewhere.
+* **A chat you moved to Ask keeps its files when the task gets newer ones.** When an agent put a newer version of a file on the old task, the file disappeared from the ask. The ask
+  now keeps the version that was moved, and the task has the new one.
+* `ftask wait --for message` ends at once when you move that chat to Ask, and says which ask it is. Before, it waited on when the move closed the task.
+* **A full disk cannot damage a file that is being replaced.** When an agent attached a newer version and the board could not record it, the old version was already gone and
+  the task showed the new one under the old one's details. The old version now stays until the new one is recorded.
+* A task you opened from a link makes way for the next one when you are done with it, as every other task does. Before, the finished task could stay on the screen. A link
+  to the task you have open keeps it open.
+* An open Ask page is less work for the computer that runs the board, most of all when you have many finished asks.
+* An agent that answered your first message without opening the task could still close it over one you sent after that answer. It must now read that one first.
+* The same holds when two agents work on one task: an agent that has read an earlier message of yours must read the newest one itself before it can close the
+  task. Before, what one had read counted for the other as well. It also holds for what you write in an ask after you moved the chat there.
+* While you typed an answer to a question and the agent put another step in its place, the page could stop at "Offline, retrying", or show that step's tick or answer on
+  your question. It now goes on, and your question shows only its own answer.
+* `ftask wait` no longer misses a message, a close or a move to Ask that comes in the moment it starts.
+* `ftask add --json` with a list that stops half-way prints the tasks it saved, and from which one to send the list again. Before, it printed only the
+  error, and sending the list again made tasks without a key twice. A task whose files could not all be attached is named, with those files.
+* Another program on your computer that serves a page on `localhost` could leave a cookie that made the Ask page and plugin forms refuse what you sent, also after a new sign-in.
+  A cookie like that is now passed over. It could never read or change anything.
+* The key that lets the Ask page and plugin forms send is no longer in the page at all, only in what is sent.
+* When the cookie that hides the Ask page and plugin pages in streaming mode was lost, those pages showed everything. The board now puts it back when you open or reload it.
+* `pip install "ftask[vault]"` also installs the add-on for logins and secrets. It is a test release for Linux and Windows and needs Python 3.10 or newer. With pipx, and
+  for switching it on, follow [its own page](https://github.com/turbokast/ftask/tree/main/vault#readme).
+
 ## 0.6.0 - 2026-12-26
 
 * **The board tells you when an agent needs you.** Switch on *Tell me when an agent needs me*, keep the board open in a tab, and your browser shows

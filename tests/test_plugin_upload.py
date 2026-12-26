@@ -251,6 +251,11 @@ class UploadHttpTests(TempDbCase):
     def plugin(self):
         return __import__("ftdemo_up_plugin")
 
+    def test_a_planted_cookie_of_the_same_name_does_not_block_a_form_with_files(self):
+        planted = {"Cookie": f"ftask_session=junk; ftask_session={self.cookie}"}
+        self.assertEqual(self.up([("pics", ("a.jpg", JPEG, "image/jpeg"))], cookie=False, extra=planted)[0], 200)
+        self.assertEqual(self.up(token="WRONG", cookie=False, extra=planted)[0], 403)
+
     def test_a_good_upload_reaches_the_plugin_with_its_files(self):
         st, body, hdr = self.up([("a", "hello é"), ("pics", ("../../etc/passwd.jpg", JPEG, "image/jpeg")), ("pics", ("b.webp", WEBP, "image/webp"))])
         self.assertEqual(st, 200, body)

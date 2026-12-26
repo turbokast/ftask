@@ -22,8 +22,8 @@ CLOSED_KINDS = ("done", "cancelled")
 def matches(ev, kind, close_only=False) -> bool:
     k = ev["kind"]
     msg = k == "message" and ev["actor"] == hooks.FOUNDER
-    if k == "moved":                # one that closed the task has a `done` event of its own; else their next message comes in the ask, never here
-        return kind in ("any", "message") and not ev["detail"].get("closed")
+    if k == "moved":                # their next message comes in the ask, never here. One that closed the task has a `done` event of its own for the others
+        return kind == "message" or (kind == "any" and not ev["detail"].get("closed"))
     if kind == "message":
         return msg
     if kind == "any" and msg:
@@ -52,8 +52,6 @@ def wait(store: st.Store, *, ref=None, key_prefix=None, kind="any", since=None, 
         raise st.ValidationError(f"--for must be one of {', '.join(KINDS)}")
     if bool(ref) == bool(key_prefix):
         raise st.ValidationError("give exactly one of ID|KEY or --key-prefix")
-    task = store.get(ref) if ref else None
-    task_id = task["id"] if task else None
     conn = st.connect(store.path)
     wid = None
     old = {}
@@ -65,7 +63,10 @@ def wait(store: st.Store, *, ref=None, key_prefix=None, kind="any", since=None, 
                 old[sig] = signal.signal(sig, on_term)
             except ValueError:  # not the main thread (tests): leave the default handlers
                 break
+        # the cursor first, then the task: what happens in between is in the task or after the cursor (or both), never missed
         cur_max = conn.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
+        task = store.get(ref) if ref else None
+        task_id = task["id"] if task else None
         cursor = cur_max if since is None else int(since)
         # State-based answers: a task that is already finished satisfies `--for done` at once; `--for any`
         # does too unless the caller passed a cursor (then only events after the cursor count).
@@ -76,7 +77,8 @@ def wait(store: st.Store, *, ref=None, key_prefix=None, kind="any", since=None, 
             to = json.loads(last["detail"] or "{}").get("moved_to") if last else None
             return {"timeout": False, "cursor": max(cursor, cur_max), "events": [], "task": task,
                     "reason": "already-" + ("moved" if to else task["status"]), "ask": to}
-        if task is not None and kind == "message" and since is None and task["moved_to"]:
+        if task is not None and kind == "message" and task["moved_to"] and (since is None or not conn.execute(
+                "SELECT 1 FROM events WHERE task_id=? AND seq>? AND kind IN ('message','moved')", (task_id, cursor)).fetchone()):
             return {"timeout": False, "cursor": max(cursor, cur_max), "events": [], "task": task, "reason": "already-moved", "ask": task["moved_to"]["ask"]}
         wid = store.register_waiter(task_id, key_prefix, kind)
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -90,6 +92,13 @@ def wait(store: st.Store, *, ref=None, key_prefix=None, kind="any", since=None, 
                 top = batch[-1]["seq"] if batch else 0
                 scanned_to = top if len(batch) >= 1000 else max(cur_max, top)
                 hits = [e for e in batch if matches(e, kind, close_only)]
+                live = []
+                if kind == "message":       # a move counts while it holds; and a message they wrote where they still are is the news, not a move beside it
+                    hits = [e for e in hits if e["kind"] != "moved" or (store.get(e["task_id"])["moved_to"] or {}).get("ask") == moved_to(e)]
+                    live = [e for e in hits if e["kind"] == "message" and not any(
+                        m["kind"] == "moved" and m["task_id"] == e["task_id"] and m["seq"] > e["seq"] for m in hits)]
+                if live:
+                    return {"timeout": False, "cursor": scanned_to, "events": hits, "task": store.get(live[0]["task_id"]), "reason": "event", "ask": None}
                 if hits:
                     closes = [e for e in hits if e["kind"] in (*CLOSED_KINDS, "moved")]
                     moved = closes and all(moved_to(e) for e in closes)

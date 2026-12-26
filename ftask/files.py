@@ -6,6 +6,7 @@ so a temporary FTASK_DB never touches the real file store.
 from __future__ import annotations
 
 import errno
+import hashlib
 import mimetypes
 import os
 import re
@@ -123,6 +124,20 @@ def reserve_name(directory: Path, name: str, tmp_path: Path) -> Path:
             raise
         return target
     raise FileExistsError("could not find a free file name")
+
+
+def sha256(path) -> str:
+    """Of the bytes at `path`; '' when there is no file."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            while True:
+                buf = f.read(CHUNK)
+                if not buf:
+                    return digest.hexdigest()
+                digest.update(buf)
+    except FileNotFoundError:
+        return ""
 
 
 def resolve_stored(root: Path, rel: str) -> Path:

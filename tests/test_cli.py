@@ -31,6 +31,61 @@ class CliTests(TempDbCase):
         self.assertEqual(len(out.strip().splitlines()), 2)
         self.assertEqual(len(json.loads(self.ftask("list", "--json", check=0).stdout)), 3)
 
+    def add_list(self, *items):
+        p = self.ftask("add", "--json", "-", input=json.dumps([{"project": "P", **i} for i in items]))
+        return p, [t["title"] for t in json.loads(self.ftask("list", "--status", "all", "--json", check=0).stdout)]
+
+    def test_a_list_that_stops_half_way_says_what_is_saved(self):
+        p, saved = self.add_list({"title": "a"}, {"title": "b"}, {"title": "c", "minutes": "many"}, {"title": "d"})
+        self.assertEqual((p.returncode, sorted(saved)), (2, ["a", "b"]))
+        self.assertEqual([x.split()[0] for x in p.stdout.splitlines()], ["created", "created"])
+        self.assertIn("stopped at task 3 of 4, which is not saved. Saved: tasks 1 to 2 (above). Send the list again from task 3 on", p.stderr)
+        self.assertIn("error: ", p.stderr)
+
+    def test_a_list_refused_with_nobody_reading_the_output_is_still_an_error(self):
+        import contextlib, io, sys
+        from unittest import mock
+        from ftask import cli
+
+        class Closed(io.StringIO):
+            def flush(self):
+                raise BrokenPipeError
+        doc, err = self.tmp / "l.json", io.StringIO()
+        doc.write_text(json.dumps([{"project": "P", "title": "a"}, {"project": "P", "title": "b", "minutes": "many"}]))
+        with mock.patch.object(sys, "stdout", Closed()), contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["--db", str(self.db), "add", "--json", str(doc)]), 2)
+        self.assertIn("stopped at task 2 of 2", err.getvalue())
+        self.assertIn("error: ", err.getvalue())
+
+    def test_a_list_refused_at_its_first_task_or_as_a_whole_saves_nothing(self):
+        p, saved = self.add_list({"title": "a", "minutes": "many"}, {"title": "b"})
+        self.assertEqual((p.returncode, saved, p.stdout), (2, [], ""))
+        self.assertIn("none of them is saved", p.stderr)
+        p, saved = self.add_list({"title": "a"}, {"title": "b", "created_by": "founder"})
+        self.assertEqual((p.returncode, saved, p.stdout), (2, [], ""))
+
+    @unittest.skipIf(WINDOWS, "a file nobody may read is made another way there")
+    def test_a_task_saved_without_its_file_is_named(self):
+        import os, tempfile
+        fd, f = tempfile.mkstemp()
+        os.close(fd)
+        self.addCleanup(os.remove, f)
+        os.chmod(f, 0)
+        if os.access(f, os.R_OK):
+            self.skipTest("this user may read every file")
+        p, saved = self.add_list({"title": "a"}, {"title": "b", "attach": f}, {"title": "c"})
+        self.assertEqual((p.returncode, sorted(saved)), (2, ["a", "b"]))
+        tid = p.stdout.splitlines()[1].split()[1]
+        self.assertIn(f"the task is on the board (created {tid}), but a file did not get there", p.stderr)
+        self.assertIn("stopped after task 2 of 3, which is saved but not complete. Saved: tasks 1 to 2 (above). Send the list again from task 3 on", p.stderr)
+        p = self.ftask("add", "--json", "-", input=json.dumps({"project": "P", "title": "alone", "attach": f}))
+        self.assertEqual((p.returncode, p.stdout.split()[0]), (2, "created"))
+        good = self.tmp / "good.txt"
+        good.write_text("x")
+        p = self.ftask("add", "--json", "-", input=json.dumps({"project": "P", "title": "more", "attach": [f, str(good), f + ""], "steps": [{"text": "s", "attach": f}]}))
+        self.assertIn("attached #", p.stdout)                                  # the others still get there
+        self.assertIn("files did not get there (attach them to that task", p.stderr)
+
     def test_idempotent_key_and_reopen(self):
         args = ["add", "--project", "P", "--title", "T", "--key", "k"]
         self.assertIn("created", self.ftask(*args, check=0).stdout)

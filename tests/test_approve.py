@@ -322,15 +322,15 @@ class HttpTests(Base):
         step = self.s.get(self.t["id"])["steps"][i]
         return {k: step[k] for k in st.SEEN_FIELDS if k in step}
 
-    def post(self, body, token=True, headers=None, ref=None):
-        if "seen" not in body and body.get("decision") != "clear":
+    def post(self, body, token=True, headers=None, ref=None, action="approve"):
+        if action == "approve" and "seen" not in body and body.get("decision") != "clear":
             body = {**body, "seen": self.shown()}
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         h = {"Host": f"localhost:{self.port}", "Content-Type": "application/json"}
         if token:
             h["X-CSRF-Token"] = self.srv.app.token
         h.update(headers or {})
-        c.request("POST", f"/api/tasks/{ref or self.t['id']}/approve", body=json.dumps(body), headers=h)
+        c.request("POST", f"/api/tasks/{ref or self.t['id']}/{action}", body=json.dumps(body), headers=h)
         r = c.getresponse()
         raw = r.read()
         c.close()
@@ -473,6 +473,48 @@ class HttpTests(Base):
         snap = redact.mask_payload(self.s.snapshot())
         self.assertNotIn("my private words", json.dumps(snap))
 
+    def test_was_sent_is_yes_only_for_those_words_for_that_step_once_used(self):
+        def ask(text="His.", since={"after": 0}, seen=self.shown(), **kw):
+            return self.post({"text": text, "seen": seen, "since": since}, action="was-sent", **kw)
+        self.assertEqual(ask()[0], 401)
+        self.sign_in()
+        self.post({"index": 1, "decision": "changed", "text": "His."})
+        self.assertEqual(ask(), (200, {"sent": False}))         # approved, not used yet
+        self.s.mark_used("a/mail", 1, actor="agent")
+        self.assertEqual(ask(), (200, {"sent": True}))
+        self.assertEqual(ask("Other."), (200, {"sent": False}))
+        for other in ({"to": "bob@example.com"}, {"value": "Mail 2"}, {"text": "Mail Bob"}, {"subject": "Else"}):
+            self.assertEqual(ask(seen={**self.shown(), **other}), (200, {"sent": False}))
+        seq = self.answer_events()[-1]["seq"]
+        self.assertEqual([ask(since=x)[1]["sent"] for x in ({"seq": seq}, {"seq": seq + 1}, {"after": seq}, {}, {"after": "x"})],
+                         [True, False, False, False, False])
+        self.s.upsert({"project": "Studio", "title": "Approve the reply", "key": "a/mail", "steps": ["Wait"]}, actor="agent")
+        self.assertEqual(ask(), (200, {"sent": True}))          # also when the step is gone
+        self.assertEqual(self.s.get(self.t["id"])["answers"], {})
+        self.assertEqual(ask(headers={"X-Ftask-Stream": "1"})[0], 403)
+        self.assertEqual(ask(token=False)[0], 403)
+
+    def test_was_sent_ends_with_an_undo_and_knows_an_older_decision_by_its_number(self):
+        def ask(since):
+            return self.post({"text": "His.", "seen": self.shown(), "since": since}, action="was-sent")[1]["sent"]
+        self.sign_in()
+        self.post({"index": 1, "decision": "changed", "text": "His."})
+        self.s.mark_used("a/mail", 1, actor="agent")
+        seq = self.answer_events()[-1]["seq"]
+        c = sqlite3.connect(str(self.s.path))                     # as a board before 0.6.1 wrote it: without the mark of the text
+        try:
+            detail = json.loads(c.execute("SELECT detail FROM events WHERE seq=?", (seq,)).fetchone()[0])
+            c.execute("UPDATE events SET detail=? WHERE seq=?", (json.dumps({**detail, "approval": {k: v for k, v in detail["approval"].items() if k != "of"}}), seq))
+            c.commit()
+            self.assertEqual([ask({"seq": seq}), ask({"after": 0})], [True, False])
+            c.execute("UPDATE events SET detail=? WHERE seq=?", (json.dumps(detail), seq))
+            c.commit()
+        finally:
+            c.close()
+        self.assertEqual([ask({"seq": seq}), ask({"after": 0})], [True, True])
+        self.post({"index": 1, "decision": "clear"})
+        self.assertEqual([ask({"seq": seq}), ask({"after": 0})], [False, False])
+
 
 class UsableTests(Base):
     def test_text_only_prints_exactly_the_approved_text_and_exits_0(self):
@@ -613,7 +655,8 @@ class ReAddTests(Base):
         ev = self.s.task_events("a/mail")[-1]
         self.assertEqual((ev["kind"], ev["actor"], ev["detail"]),
                          ("cancelled", "agent/claude", {"from": "open", "waiting_on": ""}))
-        self.assertEqual(t["answers"][1], {"decision": "stale", "was": "changed", "at": ev["at"], "why": "cancelled"})
+        self.assertEqual(t["answers"][1], {"decision": "stale", "was": "changed", "at": ev["at"], "why": "cancelled",
+                                             "words": "my approved words", "same": True, "seq": t["answers"][1]["seq"]})
         self.assertEqual((t["status"], t["steps_done"]), ("cancelled", [0]))
         self.ftask("add", "--json", "-", "--reopen", input=json.dumps({"key": "a/mail"}), check=0)
         self.assertEqual(self.s.get("a/mail")["status"], "open")
@@ -758,6 +801,143 @@ class ReAddTests(Base):
         t = self.readd(s2[:2], key="q")["task"]
         self.assertEqual((t["answers"], t["steps_done"]), ({}, []))
 
+    def test_their_own_version_stays_in_the_note_and_is_never_printed_as_approved(self):
+        P = ["Read the brief", approve_step()]
+        self.add(steps=P)
+        seq = self.approve("changed", "mine, better")["answers"][1]["seq"]
+        note = lambda: self.s.get("a/mail")["answers"][1]
+        self.s.set_status("a/mail", "cancelled", actor="agent")
+        self.s.set_status("a/mail", "open", actor="agent")
+        self.assertEqual({k: v for k, v in note().items() if k != "at"},
+                         {"decision": "stale", "was": "changed", "why": "cancelled", "words": "mine, better", "same": True, "seq": seq})
+        self.assertEqual(self.s.get("a/mail")["steps_done"], [])
+        for args in (("2",), ("2", "--text-only"), ("2", "--json"), ()):
+            p = self.ftask("approved", "a/mail", *args)
+            self.assertNotIn("mine, better", p.stdout + p.stderr, args)
+        self.assertEqual(self.ftask("approved", "a/mail", "2", "--text-only").returncode, 1)
+        self.assertNotIn("mine, better", self.ftask("ready", "--json").stdout + self.ftask("show", "a/mail").stdout)
+        self.assertEqual(self.ftask("used", "a/mail", "2", "--by", "x/claude").returncode, 2)
+        self.readd(["Read the brief", approve_step(value="Another text")])
+        self.assertEqual((note()["words"], note()["same"]), ("mine, better", False))
+        self.readd(P)                                          # and back again: no longer sure, so beside the box
+        self.assertEqual((note()["words"], note()["same"]), ("mine, better", False))
+        self.readd(["Read the brief", approve_step(value="mine, better")])      # the agent took it over
+        self.assertNotIn("words", note())
+
+    def test_a_brought_forward_time_keeps_their_version_for_the_same_text(self):
+        self.add(steps=[approve_step(not_before="2030-01-01T09:00:00Z")])
+        self.approve("changed", "mine", index=0)
+        a = self.readd([approve_step()])["task"]["answers"][0]
+        self.assertEqual((a["why"], a["words"], a["same"]), ("time", "mine", True))
+
+    def test_only_their_own_unsent_version_is_kept(self):
+        self.add()
+        self.approve("as_written")
+        self.assertNotIn("words", self.readd(["Read the brief", approve_step(value="B")])["task"]["answers"][1])
+        self.approve("changed", "mine")
+        self.assertEqual(self.ftask("used", "a/mail", "2", "--by", "x/claude").returncode, 0)
+        self.assertNotIn("words", self.readd(["Read the brief", approve_step(value="C")])["task"]["answers"][1])
+
+    def test_their_version_goes_with_its_step_to_another_place(self):
+        one, two = approve_step(text="First", value="one"), approve_step(text="Second", value="two")
+        self.add(steps=[one, two])
+        self.approve("changed", "my one", index=0)
+        self.approve("changed", "my two", index=1)
+        r = self.readd(["Read", one, two])
+        a = r["task"]["answers"]
+        self.assertEqual({i: (x["decision"], x["why"], x["words"], x["same"]) for i, x in a.items()},
+                         {1: ("stale", "moved", "my one", True), 2: ("stale", "moved", "my two", True)})
+        self.assertEqual(r["task"]["steps_done"], [])
+        self.assertEqual(self.s.task_events("a/mail")[-1]["detail"]["approvals_cleared"], [2, 3])
+        a = self.readd([two, "Read", one])["task"]["answers"]      # a withdrawn one goes along too
+        self.assertEqual({i: x["words"] for i, x in a.items()}, {0: "my two", 2: "my one"})
+
+    def test_their_version_finds_the_text_it_became(self):
+        one, two = approve_step(text="First", value="one"), approve_step(text="Second", value="two")
+        v2, link = {**one, "value": "one v2"}, {**one, "link": "https://example.com/x"}
+        other = approve_step(text="Quite other", value="x", to="kim@example.com")
+        cases = {   # new steps -> {index: (words, same)}
+            "above and changed": ([one], ["Read", v2], {1: ("my 0", False)}),
+            "above removed and changed": (["Read", one], [v2], {0: ("my 1", False)}),
+            "above and a new link": ([one], ["Read", link], {1: ("my 0", False)}),
+            "above and reworded": ([one], ["Read", {**v2, "text": "Now this"}], {1: ("my 0", False)}),
+            "swapped and changed": ([one, two], [two, v2], {0: ("my 1", True), 1: ("my 0", False)}),
+            "at two places now": ([one], ["Read", one, one], {1: ("my 0", True)}),
+            "a new one above": ([one], [other, one], {1: ("my 0", True)}),
+            "the first one removed": ([one, two], [two], {0: ("my 1", True)}),
+            "both changed and one reworded": ([one, two], ["Read", v2, {**two, "text": "Now this", "value": "two v2"}], {1: ("my 0", False), 2: ("my 1", False)}),
+            "two alike, both changed": ([one, v2], ["Read", {**one, "value": "a"}, {**one, "value": "b"}], {1: ("my 0", False), 2: ("my 1", False)}),
+        }
+        for name, (old, new, want) in cases.items():
+            with self.subTest(name):
+                key = "k/" + name.replace(" ", "-")
+                self.add(key=key, steps=old)
+                for i, x in enumerate(old):
+                    if isinstance(x, dict):
+                        self.approve("changed", f"my {i}", key=key, index=i)
+                t = self.readd(new, key=key)["task"]
+                self.assertEqual({i: (a.get("words"), a.get("same")) for i, a in t["answers"].items()}, want)
+                self.assertEqual(self.s.task_events(key)[-1]["detail"]["approvals_cleared"], sorted(i + 1 for i in want))
+                self.assertEqual(t["steps_done"], [])
+
+    def test_words_never_take_the_place_of_another_text(self):
+        one, two = approve_step(text="First", value="one"), approve_step(text="Second", value="two")
+        self.add(steps=[one, two])
+        self.approve("changed", "my one", index=0)
+        self.approve("as_written", index=1)
+        t = self.readd(["Read", two])["task"]
+        self.assertEqual((t["answers"][1]["decision"], t["steps_done"]), ("as_written", [1]))
+
+    def test_words_are_not_put_beside_another_old_text(self):
+        one, two = approve_step(text="First", value="one"), approve_step(text="Second", value="two")
+        self.add(steps=[one, two])
+        self.approve("changed", "my one", index=0)
+        self.assertNotIn("my one", json.dumps(self.readd([two])["task"]["answers"]))       # its text is gone
+        a, b = approve_step(value="a"), approve_step(value="b")      # alike but for the text
+        self.add(key="k/alike", steps=[a, b])
+        self.approve("changed", "my b", key="k/alike", index=1)
+        t = self.readd(["Read", approve_step(value="a2"), approve_step(value="b2")], key="k/alike")["task"]
+        self.assertEqual({i: x["words"] for i, x in t["answers"].items()}, {2: "my b"})
+
+    def test_their_version_outlives_a_later_decision_that_is_withdrawn_too(self):
+        for decision in ("as_written", "refused"):
+            with self.subTest(decision):
+                key = "k/" + decision
+                self.add(key=key)
+                self.approve("changed", "mine", key=key)
+                self.s.set_status(key, "cancelled", actor="agent")
+                self.s.set_status(key, "open", actor="agent")
+                self.approve(decision, key=key)
+                a = self.readd(["Read the brief", approve_step(value="B")], key=key)["task"]["answers"][1]
+                self.assertEqual((a["was"], a["words"], a["same"]), (decision, "mine", False))
+
+    def test_a_moved_text_is_not_ticked_by_the_step_that_was_there(self):
+        self.add(steps=["Read", approve_step()])
+        self.s.set_step("a/mail", 0, True, actor="founder")
+        self.approve("changed", "mine")
+        t = self.readd([approve_step(), "Read"])["task"]
+        self.assertEqual((t["answers"][0]["words"], 0 in t["steps_done"]), ("mine", False))
+
+    def test_undo_of_a_new_decision_brings_the_note_back(self):
+        self.add()
+        self.approve("changed", "mine")
+        self.readd(["Read the brief", approve_step(value="B")])
+        note = self.s.get("a/mail")["answers"][1]
+        self.approve("as_written")
+        self.approve("refused")
+        self.assertEqual(self.s.set_approval("a/mail", 1, "clear")["task"]["answers"][1], note)
+        r = self.s.set_approval("a/mail", 1, "clear")          # an Undo that comes late takes nothing away
+        self.assertEqual((r["changed"], r["task"]["answers"][1]), (False, note))
+
+    def test_the_note_is_masked_on_air(self):
+        self.add()
+        self.approve("changed", "zebra words")
+        self.readd(["Read the brief", approve_step(value="B")])
+        self.assertNotIn("zebra", json.dumps(redact.mask_payload(self.s.get("a/mail"))))
+        self.approve("as_written")
+        self.assertIn("zebra", json.dumps(self.s.get("a/mail")))
+        self.assertNotIn("zebra", json.dumps(redact.mask_payload(self.s.get("a/mail"))))
+
 
 class HookTests(Base):
     def recorder(self, name, out):
@@ -848,6 +1028,14 @@ class FileSwapTests(TempDbCase):
         self.approve()
         self.s.remove_file(f["id"], actor="a")
         self.assertEqual(self.decision(), "stale")
+
+    def test_their_own_version_is_kept_and_not_approved(self):
+        self.s.set_approval("k", 0, "changed", "Hello Sam")
+        self.attach("another")
+        a = self.s.get("k")["answers"][0]
+        self.assertEqual((a["decision"], a["why"], a["words"], a["same"]), ("stale", "file", "Hello Sam", True))
+        info = self.s.approvals("k")[0]
+        self.assertEqual((info["approved"], info["ready"], info["text"]), (False, False, None))
 
     def test_on_a_done_task_it_is_refused_until_the_task_is_open_again(self):
         self.approve()

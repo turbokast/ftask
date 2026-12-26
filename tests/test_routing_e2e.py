@@ -27,7 +27,7 @@ class RoutingPages(_First):
 
     def go(self, tab, path):
         tab.call("Page.navigate", url=f"http://localhost:{self.srv.server_address[1]}{path}")
-        self.until(tab, "document.readyState === 'complete' && location.pathname === %s && !!document.querySelector('[name=_ftoken]') && !!document.querySelector('[name=_ftoken]').value" % json.dumps(path.split("?")[0]))
+        self.until(tab, "document.readyState === 'complete' && location.pathname === %s && !!document.querySelector('[name=_ftoken]') && performance.getEntriesByType('resource').some(r => r.name.includes('/api/form-token') && r.responseStatus === 200)" % json.dumps(path.split("?")[0]))
 
     def fits(self, tab):
         self.assertTrue(self.ev(tab, "document.documentElement.scrollWidth <= innerWidth"))

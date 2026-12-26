@@ -144,6 +144,16 @@ class TooLarge(ValidationError):
     pass
 
 
+def not_attached(res, missed) -> FtaskError:
+    """The error for a task that is saved without some of its files: `res` is the result of upsert (kept as `saved`), `missed` the (path, error) of
+    each. It names the task: a retry of one without a key would make it a second time."""
+    e = missed[0][1]
+    e.args = (f"the task is on the board ({res['action']} {res['task']['id']}), but {'a file' if len(missed) == 1 else f'{len(missed)} files'} did not get there "
+              f"(attach {'it' if len(missed) == 1 else 'them'} to that task; do not add the task again): " + "; ".join(f"{p}: {x}" for p, x in missed),)
+    e.saved = res
+    return e
+
+
 # --------------------------------------------------------------------------
 # time helpers
 # --------------------------------------------------------------------------
@@ -1018,38 +1028,113 @@ def _approve_same(old, new) -> bool:
     before, after = old.get("not_before"), new.get("not_before")     # both UTC in one format, so they compare as text
     if before and (not after or after < before):
         return False
+    return _same_text(old, new)
+
+
+def _same_text(old, new) -> bool:
     return bool(new.get("approve")) and all(old.get(k) == new.get(k) for k in ("text", "value", "link", "to", "subject"))
 
 
-def _carry_answers(old_steps, old_answers, old_done, new_steps):
+def _text_mark(step) -> str:
+    """Which text a decision was on: its wording, link, recipient, subject and the agent's words, as one hash for the history."""
+    return text_sha256(json.dumps([step.get(k) or None for k in ("text", "value", "link", "to", "subject")], ensure_ascii=False))
+
+
+def _stale_note(a, at, why=None, same=False, used=False) -> dict:
+    """What takes the place of the decision `a` when it no longer counts. Their own version of the text stays in it as `words`
+    (never `text`: nothing may send it), so that the board can show it again; not one that was sent already. `same`: the text they
+    wrote it for is still the one they are asked to approve. `seq` is the decision's, so the board knows which words these are."""
+    note = {"decision": "stale", "was": a.get("decision"), "at": at}
+    if why:
+        note["why"] = why
+    if a.get("decision") == "changed" and a.get("text") and not used:
+        note.update(words=a["text"], same=same, seq=a.get("seq"))
+    elif _with_words(a.get("earlier")) and not used:      # they decided otherwise since: still there, but beside the box
+        note.update(words=a["earlier"]["words"], same=False, seq=a["earlier"].get("seq"))
+    return note
+
+
+def _with_words(a) -> bool:
+    return is_approval(a) and a.get("decision") == "stale" and bool(a.get("words"))
+
+
+def _place_words(old_steps, notes, new_steps) -> dict:
+    """Where their own versions go when the steps change: {old index: new index}. `notes`: the old indexes that have one. The very same
+    text comes first, at its place or at another; then the step it became (same wording and recipient, its old place, or the only text
+    left), where it is shown as approved for the earlier version. Never at a place that is another old text's. Without a text to
+    approve that it can belong to, it goes nowhere."""
+    places, to = [j for j, s in enumerate(new_steps) if s.get("approve")], {}
+    own = {j for j in places if j < len(old_steps) and _same_text(old_steps[j], new_steps[j])}
+    for i in notes:
+        at = [i] if i in own else [j for j in places if j not in own and j not in to.values() and _same_text(old_steps[i], new_steps[j])]
+        if at:
+            to[i] = at[0]
+    left = [i for i in notes if i not in to]
+    free = [j for j in places if j not in own and j not in to.values() and not any(_same_text(s, new_steps[j]) for s in old_steps)]
+    kind = lambda s: [s.get(k) for k in ("text", "to", "subject")]
+    changed = [k for k, s in enumerate(old_steps) if s.get("approve") and not any(_same_text(s, n) for n in new_steps)]
+    for i in left:
+        was, now_ = [k for k in changed if kind(old_steps[k]) == kind(old_steps[i])], [j for j in free if kind(new_steps[j]) == kind(old_steps[i])]
+        at = now_[was.index(i)] if i in was and len(was) == len(now_) else i if i in now_ else now_[0] if now_ else None     # several alike: in their order
+        if at is not None and at not in to.values():
+            to[i] = at
+    for i in left:
+        if i not in to and i in free and i not in to.values():
+            to[i] = i
+    left, free = [i for i in left if i not in to], [j for j in free if j not in to.values()]
+    if len(left) == len(free) == 1:
+        to[left[0]] = free[0]
+    return to
+
+
+def _carry_answers(old_steps, old_answers, old_done, new_steps, used=()):
     """What survives when an agent re-adds a task with different steps: (answers, ticked indexes, approvals cleared).
 
     Question answers: exactly as before (kept only while the step count is the same and that step's text, value, link and choices
     are unchanged; a different number of steps resets every tick and answer). An approval is kept while its approve step is
-    unchanged at the same position (also when steps were added elsewhere); if its text, value, link, to or subject changed it is
-    replaced by a note {"decision": "stale", "was": ...} (the board then says to approve again) and its tick goes."""
+    unchanged at the same position (also when steps were added elsewhere); if its text, value, link, to or subject changed, or
+    not_before was removed or moved earlier, it is replaced by a note {"decision": "stale", "was": ...} (the board then
+    says to approve again) and its tick goes. Adding not_before or moving it later keeps the approval. The note holds the version
+    they wrote themselves (_stale_note; `used`: the indexes of texts that were sent), and goes with its step to another place."""
     same_count = len(new_steps) == len(old_steps)
-    answers, cleared = {}, []
+    answers, cleared, moved = {}, [], {}
+    notes = {i: a if a.get("decision") == "stale" else _stale_note(a, now(), None, True, i in used) for i, a in old_answers.items() if is_approval(a)}
+    place = _place_words(old_steps, [i for i, n in notes.items() if _with_words(n)], new_steps)
     for i, a in old_answers.items():
+        to = place.get(i, i)
+        if to != i:
+            note = dict(notes[i], same=notes[i]["same"] and _same_text(old_steps[i], new_steps[to]))
+            if a.get("decision") != "stale":
+                cleared.append(to + 1)
+                if _same_text(old_steps[i], new_steps[to]):
+                    note["why"] = "moved"
+            moved[to] = note if note["words"] != new_steps[to].get("value") else {k: v for k, v in note.items() if k not in ("words", "same", "seq")}
+            continue
         if i >= len(new_steps):
             continue
         new = new_steps[i]
         if is_approval(a):
             if not new.get("approve"):
                 continue
-            if a.get("decision") == "stale" or _approve_same(old_steps[i], new):
+            same = _same_text(old_steps[i], new)
+            if a.get("decision") == "stale":
+                answers[i] = {**a, "same": a.get("same", False) and same} if a.get("words") else a
+            elif _approve_same(old_steps[i], new):
                 answers[i] = a
-            else:
-                answers[i] = {"decision": "stale", "was": a.get("decision"), "at": now()}
+            else:                                  # only the send time moved: the board says so
+                answers[i] = _stale_note(a, now(), "time" if same else None, same, i in used)
                 cleared.append(i + 1)
+            if _with_words(answers[i]) and (i not in place or answers[i]["words"] == new.get("value")):      # another text is here now, or the agent took their version over: it is in the box
+                answers[i] = {k: v for k, v in answers[i].items() if k not in ("words", "same", "seq")}
         elif same_count and all(new.get(k) == old_steps[i].get(k) for k in ("text", "value", "link", "choices")):
             answers[i] = a
+    answers.update(moved)
     live = lambda a: not (is_approval(a) and a.get("decision") == "stale")
     if same_count:
-        done = [i for i in old_done if i < len(new_steps) and (i not in old_answers or (i in answers and live(answers[i])))]
+        done = [i for i in old_done if i < len(new_steps) and i not in moved and (i not in old_answers or (i in answers and live(answers[i])))]
     else:
         done = sorted(i for i, a in answers.items() if is_approval(a) and live(a))
-    return answers, done, cleared
+    return answers, done, sorted(set(cleared))
 
 
 _BLANK = "\u115f\u1160\u2800\u3164\uffa0"                  # letters and signs that draw nothing
@@ -1224,9 +1309,16 @@ def _founder_timeline(c, lo=None, hi=None) -> list:
 
 
 def is_agent_task(t: dict) -> bool:
-    """A task that is the agents' own bookkeeping, not the human's work (names from settings.py). The UI hides the same
-    tasks from To do and Waiting (isAgentTask in ui.html)."""
+    """A task that is the agents' own bookkeeping, not the human's work (names from settings.py). The page hides these
+    from To do and Waiting; it is sent the answer with every task (sides)."""
     return settings.is_agent_task(t)
+
+
+def sides(t: dict, s: dict = None) -> dict:
+    """Whose a task is, for the page: worked out here, from the real key, because on air the page gets no keys (redact.py).
+    `s`: the settings (settings.get), read once by a caller with many tasks: each reading asks the disk whether the file changed."""
+    s = s or settings.get()
+    return {"agents_own": settings.is_agent_task(t, s), "is_ask": (t.get("key") or "").startswith(s["ask_key_prefix"])}
 
 
 def _came_due(c, task_id) -> bool:
@@ -1408,7 +1500,8 @@ def is_ask_key(key) -> bool:
 # A chat that has outgrown its task is moved to an ask (Store.move_chat). Three events hold it, all written in that one transaction:
 #   `moved` on the task {"ask", "nonce", "closed": did this end the task}: agents' replies go to that ask from here on, until the task is opened again;
 #   `carried` on the ask {"task", "start", "end", "upto"}: the ask shows what was said and attached on the task between those two event
-#   numbers. It is read from the task, never copied, and nothing that happens on the task later can change what the ask shows;
+#   numbers. It is read from the task, never copied, and nothing that is said on the task later can change what the ask shows. A file that an
+#   agent replaces there later is handed to the ask as it was (`kept` on the ask {"file_id", "name"}: Store.ingest), under its own id and where it lies in the store;
 #   `done` on the task by the board {"moved_to"}: not their Done.
 # A reply that was sent to the task and forwarded has "for" (the task) as the first thing in its detail. It answers what was carried, not
 # what they wrote in the ask since.
@@ -1525,6 +1618,7 @@ def _task(c, r) -> dict:
     t["files"] = [file_to_dict(f, root, t["key"]) for f in
                   c.execute("SELECT * FROM files WHERE task_id=? ORDER BY id", (t["id"],))]
     t.update(_threads(c, [t["id"]]).get(t["id"], _NO_THREAD))
+    t.update(sides(t))
     return t
 
 
@@ -1542,12 +1636,13 @@ def _tasks(c, rows) -> list:
     for f in c.execute(q + " ORDER BY id", ids or []):
         by_task.setdefault(f["task_id"], []).append(f)
     threads = _threads(c, ids)
-    lf = ln.load(c.db_path)
+    lf, names = ln.load(c.db_path), settings.get()
     out = []
     for r in rows:
         t = ln.annotate(row_to_task(r), lf)
         t["files"] = [file_to_dict(f, root, t["key"]) for f in by_task.get(t["id"], [])]
         t.update(threads.get(t["id"], _NO_THREAD))
+        t.update(sides(t, names))
         out.append(t)
     return out
 
@@ -1891,14 +1986,12 @@ class Store:
                 delta["version"] = version
                 return delta
             tasks = self._list(c, None, None, closed_limit)
-            counts = {}
-            for r in c.execute("SELECT project, status, COUNT(*) n FROM tasks GROUP BY project, status"):
-                counts.setdefault(r["project"], {s: 0 for s in STATUSES})[r["status"]] = r["n"]
+            counts, older = self._counts(c, {t["id"] for t in tasks})
             ranks = _ranks(c)
             for t in tasks:
                 t.update(ranks.get(t["id"], {}))
             c.execute("COMMIT")
-            out = {"version": version, "tasks": tasks, "counts": counts}
+            out = {"version": version, "tasks": tasks, "counts": counts, "older": older}
             if ranks:
                 out["ranks"] = ranks
             return out
@@ -1936,10 +2029,27 @@ class Store:
         if changed:
             q = "SELECT * FROM tasks WHERE id IN (%s)" % ",".join("?" * len(changed))
             sent = _tasks(c, c.execute(q, list(changed)).fetchall())
-        counts = {}
+        counts, older = self._counts(c, set(order))
+        return {"delta": True, "since": since, "order": order, "tasks": sent, "counts": counts, "older": older}
+
+    @staticmethod
+    def _counts(c, listed) -> tuple:
+        """({project: {status: number of tasks}}, the same for the finished asks ("asks") and agents' own tasks ("agents") that are
+        too old for the list). The page takes the ones it holds off by itself, and knew nothing of the older ones, so Done
+        counted them as the human's."""
+        counts, older = {}, {"asks": {}, "agents": {}}
         for r in c.execute("SELECT project, status, COUNT(*) n FROM tasks GROUP BY project, status"):
             counts.setdefault(r["project"], {s: 0 for s in STATUSES})[r["status"]] = r["n"]
-        return {"delta": True, "since": since, "order": order, "tasks": sent, "counts": counts}
+        if sum(sum(n.values()) for n in counts.values()) > len(listed):      # the list holds every task that is not finished
+            names = settings.get()
+            for r in c.execute("SELECT id, project, status, key, title, waiting_on FROM tasks WHERE status IN ('done','cancelled')"):
+                if r["id"] in listed:
+                    continue
+                side = sides(dict(r), names)
+                if side["is_ask"] or side["agents_own"]:
+                    by = older["asks" if side["is_ask"] else "agents"].setdefault(r["project"], {})
+                    by[r["status"]] = by.get(r["status"], 0) + 1
+        return counts, older
 
     def projects(self) -> list:
         c = self._conn()
@@ -2071,11 +2181,19 @@ class Store:
         res["left_out"] = [{"path": str(p), "step": None if i is None else i + 1} for i, p in attach
                            if not _has_file(res["task"], i, p)] if sealed else []
         if attach and not sealed:
-            nsteps = len(res["task"]["steps"])
+            nsteps, missed = len(res["task"]["steps"]), []
             for idx, path in attach:
                 if idx is not None and idx >= nsteps:
                     continue
-                res["attached"].append(self.attach_path(res["task"]["id"], path, step_index=idx, by=actor))
+                try:
+                    res["attached"].append(self.attach_path(res["task"]["id"], path, step_index=idx, by=actor))
+                except FtaskError as e:
+                    missed.append((path, e))
+                except (Exception, KeyboardInterrupt) as e:
+                    e.saved = res
+                    raise
+            if missed:
+                raise not_attached(res, missed)
             res["task"] = self.get(res["task"]["id"])
         return res
 
@@ -2144,7 +2262,7 @@ class Store:
         if "steps" in f and f["steps"] != ex["steps"]:
             sets["steps"] = json.dumps(f["steps"], ensure_ascii=False)
             changed.append("steps")
-            answers, done, cleared = _carry_answers(ex["steps"], ex["answers"], ex["steps_done"], f["steps"])
+            answers, done, cleared = _carry_answers(ex["steps"], ex["answers"], ex["steps_done"], f["steps"], self._sent(c, ex["id"], ex["answers"]))
             if len(f["steps"]) != len(ex["steps"]):
                 sets["steps_done"] = json.dumps(done)
                 steps_reset = ex["steps_done"] != done or ex["answers"] != answers
@@ -2601,13 +2719,11 @@ class Store:
     def _withdraw_approvals(c, t, ts, why="cancelled") -> dict:
         """The columns that change when a task is cancelled, or an agent changes a file the human had before them when they
         decided (`why`): its approvals become stale, except a text already used."""
-        used = Store._used_events(c)
-        gone = {i for i, a in t["answers"].items() if is_approval(a) and a.get("decision") != "stale"
-                and not (used.get((t["id"], i)) and used[(t["id"], i)]["seq"] > (a.get("seq") or 0))}
+        sent = Store._sent(c, t["id"], t["answers"])
+        gone = {i for i, a in t["answers"].items() if is_approval(a) and a.get("decision") != "stale" and i not in sent}
         if not gone:
             return {}
-        answers = {i: {"decision": "stale", "was": a.get("decision"), "at": ts, "why": why} if i in gone else a
-                   for i, a in t["answers"].items()}
+        answers = {i: _stale_note(a, ts, why, True) if i in gone else a for i, a in t["answers"].items()}
         return {"answers": json.dumps({str(i): a for i, a in answers.items()}, ensure_ascii=False),
                 "steps_done": json.dumps([i for i in t["steps_done"] if i not in gone])}
 
@@ -2683,10 +2799,11 @@ class Store:
             c.close()
 
     def mark_seen(self, ref, actor) -> bool:
-        """An agent read this task (`ftask show`): a `seen` event when a human message is newer than anything an agent has
-        read, replied or confirmed since, so the board can show Seen under it. One event per new message, never by the
-        human or the board itself. Returns whether one was written. Reading must not wait for this mark: when the database is
-        busy it is left out, and the next read writes it."""
+        """An agent read this task (`ftask show`): a `seen` event when a human message is newer than anything this agent has
+        read, replied or confirmed since, so the board can show Seen under it and _wrote_since knows who has read what. One event per
+        new message and agent, never by the human or the board itself. {"also": true} when another agent has it already and this one
+        has done nothing here yet: a look in passing, which puts the message in nobody's hands (start_claim). Returns whether one
+        was written. Reading must not wait for this mark: when the database is busy it is left out, and the next read writes it."""
         who = _actor(actor)
         if who == "founder" or who.startswith(NO_READERS):
             return False
@@ -2694,14 +2811,13 @@ class Store:
         try:
             c.execute("PRAGMA busy_timeout=300")
             t = resolve(c, ref)
-            unseen = lambda: self._unseen(c, t["id"]) or self._wrote_since(c, t["id"], who)     # noqa: E731
-            if not unseen():
+            if not self._to_mark(c, t["id"], who):
                 return False
             with _Tx(c):
-                last = unseen()
-                if last:
-                    _event(c, t["id"], who, "seen", {"upto": last})
-                return bool(last)
+                mark = self._to_mark(c, t["id"], who)
+                if mark:
+                    _event(c, t["id"], who, "seen", mark)
+                return bool(mark)
         except DatabaseBusy:
             return False
         finally:
@@ -2718,7 +2834,7 @@ class Store:
     @classmethod
     def _may_close(cls, c, task_id, actor) -> None:
         if cls._wrote_since(c, task_id, actor):
-            raise ValidationError(f"the human wrote again after you last read this task: read it (`ftask show {task_id} --by {shlex.quote(_actor(actor))}`), answer that too, then close it")
+            raise ValidationError(f"the human wrote again after you last read this task: read it (`ftask show {task_id} --by={shlex.quote(_actor(actor))}`), answer that too, then close it")
 
     @staticmethod
     def _started(c, task_id) -> dict:
@@ -2727,9 +2843,15 @@ class Store:
             "SELECT k.session, s.detail FROM events s JOIN events k ON k.seq=s.seq+1 AND k.task_id=s.task_id WHERE s.task_id=? AND s.kind='starting' "
             "AND k.kind='taken' AND k.session!=''", (task_id,))}
 
+    @staticmethod
+    def _first_message(c, task_id):
+        """The seq of their first message in this chat, also when it began on the task this ask was moved from; None when there is none."""
+        return c.execute("SELECT MIN(seq) FROM events WHERE actor='founder' AND kind='message' AND (task_id=? OR task_id IN "
+                         "(SELECT json_extract(detail, '$.task') FROM events WHERE task_id=? AND kind='carried'))", (task_id, task_id)).fetchone()[0]
+
     @classmethod
     def _wrote_since(cls, c, task_id, actor):
-        """The seq of their newest message when this agent has read (or confirmed) an earlier one and has not read this one, else None. What
+        """The seq of their newest message when this agent has read (or answered, or confirmed) an earlier one and has not read this one, else None. What
         it wrote since, a reply or a `handled`, says nothing: it can be about the earlier message, and closing the task on it would leave
         this one unread for good, with nothing in `ftask unhandled`. Never for whom mark_seen writes nothing down: the human, a person at
         a terminal, the board and scripts."""
@@ -2740,16 +2862,28 @@ class Store:
         started = cls._started(c, task_id).get(session) if session else None
         read = [started["upto"]] if started else []
         read += [json.loads(e["detail"] or "{}").get("upto") or e["seq"] for e in c.execute(
-            "SELECT seq, actor, session, detail FROM events WHERE task_id=? AND (kind='seen' OR (kind='handled' AND seq<?)) AND actor!='founder'", (task_id, last))
+            # an answer or a `handled` counts only when they had written something by then; what it did on the task that the chat came from counts too
+            # until the chat moved
+            "SELECT seq, actor, session, detail FROM events e WHERE (task_id=? OR EXISTS (SELECT 1 FROM events m WHERE m.task_id=? AND m.kind='carried' "
+            "AND json_extract(m.detail, '$.task')=e.task_id AND e.seq<json_extract(m.detail, '$.end'))) AND actor!='founder' AND (kind='seen' OR (kind IN ('reply','handled') AND seq>? AND seq<?))",
+            (task_id, task_id, cls._first_message(c, task_id), last))
             if _same_agent(session, who, e["session"] or "", e["actor"])]
         return last if read and max(read) < last else None
 
-    @staticmethod
-    def _unseen(c, task_id):
-        """The seq of their newest message when no agent has read, answered or confirmed anything since, else None."""
+    @classmethod
+    def _to_mark(cls, c, task_id, who):
+        """The detail of the `seen` event that this agent's reading makes now, or None: there is no message, or it has read the newest."""
         last = c.execute("SELECT MAX(seq) FROM events WHERE task_id=? AND actor='founder' AND kind='message'", (task_id,)).fetchone()[0]
-        return last if last and not c.execute("SELECT 1 FROM events e WHERE task_id=? AND seq>? AND actor!='founder' AND kind IN "
-                                              "('seen','reply','handled') AND NOT " + FORWARDED + " LIMIT 1", (task_id, last)).fetchone() else None
+        if not last:
+            return None
+        session = agent_session()
+        read = [(e["seq"] > last, _same_agent(session, who, e["session"] or "", e["actor"]), bool(json.loads(e["detail"] or "{}").get("also")))
+                for e in c.execute("SELECT seq, actor, session, detail FROM events e WHERE task_id=? AND actor!='founder' AND kind IN "
+                                   "('seen','reply','handled') AND NOT " + FORWARDED, (task_id,))]
+        if any(since and mine for since, mine, _ in read) and not cls._wrote_since(c, task_id, who):
+            return None
+        passing = any(since for since, _, _ in read) and not any(mine and not also for _, mine, also in read)
+        return {"upto": last, **({"also": True} if passing else {})}
 
     # ---- the Ask page (ftask/ask.py) ---------------
 
@@ -2857,8 +2991,8 @@ class Store:
                 "FROM tasks t WHERE t.key >= ? AND t.key < ? AND t.status != 'cancelled' ORDER BY last DESC LIMIT ?",
                 (prefix, prefix + "\U0010ffff", limit)).fetchall()
             out = []
-            for r in rows:
-                t = _as_ask(c, _task(c, r))
+            for t in _tasks(c, rows):
+                t = _as_ask(c, t)
                 t["ask_events"] = self._ask_events(c, t["id"])
                 out.append(t)
             return out
@@ -2885,7 +3019,7 @@ class Store:
         try:
             ids = [r[0] for r in c.execute("SELECT id FROM tasks WHERE key >= ? AND key < ? AND status != 'cancelled'",
                                            (prefix, prefix + "\U0010ffff"))]
-            return sum(1 for i in ids if _threads(c, [i]).get(i, _NO_THREAD)["unread_replies"])
+            return sum(1 for n in range(0, len(ids), IDS_MAX) for e in _threads(c, ids[n:n + IDS_MAX]).values() if e["unread_replies"])
         finally:
             c.close()
 
@@ -3052,6 +3186,8 @@ class Store:
                     if e["session"] in ended and e["kind"] == "seen":
                         read[e["session"]] = max(read[e["session"]], d["upto"])
                         continue
+                    if d.get("also"):                       # it only looked at what another agent had: that one counts, or has ended
+                        continue
                     if e["seq"] < seq or (e["kind"] == "reply" and read.get(e["session"], seq) < seq):
                         continue
                     got = (d.get("upto") or e["seq"]) >= seq
@@ -3217,7 +3353,7 @@ class Store:
         if act["kind"] != "message" or t["status"] in CLOSED or not (t["key"] or "").startswith(settings.ask_prefix()):
             return False
         evs = c.execute("SELECT kind, at FROM events e WHERE task_id=? AND seq>? AND actor!='founder' AND kind NOT IN ('routed','asked-of','seen','delivered',"
-                        "'starting','start-failed','released') AND NOT " + FORWARDED + " ORDER BY seq", (t["id"], act["seq"])).fetchall()
+                        "'starting','start-failed','released','kept') AND NOT " + FORWARDED + " ORDER BY seq", (t["id"], act["seq"])).fetchall()
         if not evs or any(e["kind"] == "handled" for e in evs):
             return False
         last = _parse_at(evs[-1]["at"])
@@ -3492,9 +3628,11 @@ class Store:
                 cur = answers.get(str(index))
                 ts = now()
                 if decision == "clear":
-                    if cur is None:
+                    if cur is None or _with_words(cur):      # withdrawn meanwhile: there is nothing to undo, and their words stay
                         return {"task": _task(c, t), "changed": False}
                     answers.pop(str(index))
+                    if is_approval(cur) and _with_words(cur.get("earlier")):
+                        answers[str(index)] = cur["earlier"]
                     done = [i for i in done if i != index]
                     record, label = None, None
                 else:
@@ -3520,13 +3658,19 @@ class Store:
                     record = {"decision": decision, "text": text, "sha256": text_sha256(text) if text is not None else None, "at": ts}
                     if is_approval(cur) and all(cur.get(k) == record[k] for k in ("decision", "text", "sha256")):
                         return {"task": _task(c, t), "changed": False}
+                    if is_approval(cur):                     # what they approved before that: Undo brings it back
+                        earlier = cur if _with_words(cur) else cur.get("earlier")
+                        if earlier:
+                            record["earlier"] = earlier
                     done = sorted(set(done) | {index})
                     label = _approval_label(record, t["key"] or t["id"], index + 1)
                 question = step["text"]
                 detail = {"index": index, "step": index + 1, "question": question, "chosen": [label] if label else [],
                           "other": ""}
                 if record:
-                    detail["approval"] = {"decision": record["decision"], "sha256": record["sha256"]}
+                    detail["approval"] = {"decision": record["decision"], "sha256": record["sha256"], "of": _text_mark(step)}
+                elif is_approval(cur):
+                    detail["undone"] = _text_mark(step)
                 seq = _event(c, t["id"], actor, "answer", detail, ts)
                 if record:
                     record["seq"] = seq
@@ -3536,6 +3680,14 @@ class Store:
                 return {"task": _task(c, c.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)).fetchone()), "changed": True}
         finally:
             c.close()
+
+    @staticmethod
+    def _sent(c, task_id, answers) -> set:
+        """The indexes of the approved texts of this task that an agent has marked used since they approved them."""
+        if not any(is_approval(a) for a in answers.values()):
+            return set()
+        used = Store._used_events(c)
+        return {i for i, a in answers.items() if is_approval(a) and (task_id, i) in used and used[(task_id, i)]["seq"] > (a.get("seq") or 0)}
 
     @staticmethod
     def _used_events(c) -> dict:
@@ -3601,6 +3753,36 @@ class Store:
         finally:
             c.close()
 
+    def was_sent(self, ref, text, seen, seq=None, after=None) -> bool:
+        """Did they approve these exact words for this very text (`seen`: the step as their page had it) and did an agent then mark it used?
+        Only the decision `seq` or a later one, or one later than the event `after` (the newest their page had read when they wrote the words), counts: the
+        same words sent earlier, or to somebody else, do not; nor do words whose approval they undid after that. From the history, so also when the step is gone. The board asks before it
+        tells them that words they typed were not saved; False when in doubt."""
+        number = lambda x: isinstance(x, int) and not isinstance(x, bool)
+        if not number(seq) and not number(after):
+            return False
+        try:
+            sha, mark = text_sha256(text.replace("\r\n", "\n")), _text_mark(seen)
+        except (TypeError, ValueError):
+            return False
+        c = self._conn()
+        try:
+            t, live, sent = resolve(c, ref), {}, False
+            for r in c.execute("SELECT seq, kind, detail FROM events WHERE task_id=? AND kind IN ('answer', 'used') ORDER BY seq", (t["id"],)):
+                d = json.loads(r["detail"])
+                a, i = d.get("approval") or {}, d.get("index")
+                if r["kind"] == "answer":
+                    if live.get(i) and d.get("undone") == mark:
+                        sent = False
+                    late = r["seq"] >= seq if number(seq) else r["seq"] > after
+                    # no mark: decided before the board kept one; its number says which decision it was
+                    live[i] = late and a.get("sha256") == sha and (a.get("of") == mark or (r["seq"] == seq and "of" not in a))
+                elif d.get("sha256") == sha and live.get(i):
+                    sent = True
+            return sent
+        finally:
+            c.close()
+
     def files_root(self) -> Path:
         return fs.files_root(self.path)
 
@@ -3657,13 +3839,55 @@ class Store:
         to = self._goes_to(c, t["id"]) if direction == "agent" and step_index is None else None
         return to or t, {"moved_from": t["id"]} if to else {}
 
+    @staticmethod
+    def _ask_that_shows(c, f):
+        """The id of the ask that carries on the chat in which this file of a task was attached, or None."""
+        came = next((e["seq"] for e in c.execute("SELECT seq, detail FROM events WHERE task_id=? AND kind IN ('upload','attached') ORDER BY seq", (f["task_id"],))
+                     if json.loads(e["detail"]).get("file_id") == f["id"]), None)
+        m = came and c.execute("SELECT detail FROM events WHERE task_id=? AND kind='moved' AND seq>? ORDER BY seq LIMIT 1", (f["task_id"], came)).fetchone()
+        return json.loads(m["detail"])["ask"] if m else None
+
+    def _recorded(self, stored) -> bool:
+        """Does a file record point at this place in the store? Yes when it cannot be read: a stray file is better than a lost one."""
+        try:
+            c = self._conn()
+            try:
+                return c.execute("SELECT 1 FROM files WHERE stored_path=?", (stored,)).fetchone() is not None
+            finally:
+                c.close()
+        except (sqlite3.Error, FtaskError, OSError):
+            return True
+
+    @staticmethod
+    def _put_back(c, old, new, aside, path) -> None:
+        """A replacement by the bytes with the sha256 `new` was broken off: the bytes set aside go back to `path` when the record `old` still stands. It does not when the COMMIT
+        had already happened (an interruption while the hooks ran), or when another process replaced the file since. When the database or
+        the disk refuses even this, `aside` stays: the only copy is never deleted."""
+        try:
+            if c.in_transaction:                                  # a COMMIT that failed can leave it open
+                c.execute("ROLLBACK")
+            c.execute("BEGIN IMMEDIATE")                          # nobody else replaces it meanwhile
+            try:
+                # two processes can fail at once, and then one has set aside the other's new bytes: those never go over the bytes of the record.
+                # Bytes that are not the record's (a file edited in the store) go back too, as long as our own new ones are in their place
+                there = fs.sha256(path)
+                if (there != old["sha256"] and (there in ("", new) or fs.sha256(aside) == old["sha256"])
+                        and c.execute("SELECT 1 FROM files WHERE id=?", (old["id"],)).fetchone()):
+                    osdep.replace(aside, path)
+                if os.path.lexists(aside):
+                    os.unlink(aside)
+            finally:
+                c.execute("ROLLBACK")
+        except (sqlite3.Error, OSError):
+            pass
+
     def ingest(self, ref, reader, *, name, size=None, step_index=None, label="", client_mime=None,
                by="cli", direction="agent", max_size=None, dedupe=False) -> dict:
         """Stream `reader` (anything with .read(n)) into the file store and record it on the task.
 
         Memory use is one chunk. `size`: exact number of bytes expected (HTTP uploads) or None to read to EOF.
         With dedupe=True (agent attachments) an identical file with the same name/step is a no-op and a changed
-        file with the same name/step replaces the old one.
+        file with the same name/step replaces the old one; an ask that shows the old one keeps it (_ask_that_shows).
         When the human has moved the chat to an ask, an agent's file goes there as its reply does (add_reply), unless it is for a step.
         Returns {"file": dict, "action": "created"|"unchanged"|"replaced"}, and then `moved_from`: the task.
         """
@@ -3726,7 +3950,7 @@ class Store:
                 raise
             sha = digest.hexdigest()
             mime = fs.guess_mime(name, client_mime)
-            removed = []
+            removed, reuse, aside = [], None, None
             c = self._conn()
             try:
                 with _Tx(c):
@@ -3737,13 +3961,16 @@ class Store:
                         same = c.execute(
                             "SELECT * FROM files WHERE task_id=? AND direction=? AND name=? AND step_index IS ? "
                             "ORDER BY id", (t["id"], direction, name, step_index)).fetchall()
+                        earlier = {json.loads(e["detail"])["file_id"] for e in c.execute("SELECT detail FROM events WHERE task_id=? AND kind='kept'", (t["id"],))}
+                        same = [old for old in same if old["id"] not in earlier]
                         for old in same:
                             if old["sha256"] == sha and old["label"] == label:
                                 os.unlink(tmp)
                                 return {"file": file_to_dict(old, _root(c), t["key"]), "action": "unchanged", **moved}
                         removed = list(same)
-                    reuse = None  # a replaced file keeps its path, so the name the human sees never changes
-                    if removed:
+                    to_ask = {old["id"]: a for old in removed for a in [self._ask_that_shows(c, old)] if a}
+                    reuse = None  # a replaced file keeps its path, so the name the human sees never changes; not when an ask keeps what lies there
+                    if removed and removed[0]["id"] not in to_ask:
                         try:
                             cand = fs.resolve_stored(root, removed[0]["stored_path"])
                             if stat.S_ISREG(os.lstat(cand).st_mode):
@@ -3765,7 +3992,11 @@ class Store:
                         (t["id"], step_index, direction, label, name, stored, total, sha, mime, _actor(by), ts))
                     fid = cur.lastrowid
                     for old in removed:
-                        c.execute("DELETE FROM files WHERE id=?", (old["id"],))
+                        if old["id"] in to_ask:
+                            c.execute("UPDATE files SET task_id=?, step_index=NULL WHERE id=?", (to_ask[old["id"]], old["id"]))
+                            _event(c, to_ask[old["id"]], "board/ask", "kept", {"file_id": old["id"], "name": old["name"]}, ts)
+                        else:
+                            c.execute("DELETE FROM files WHERE id=?", (old["id"],))
                         _event(c, t["id"], by, "detached", {"file_id": old["id"], "name": old["name"],
                                                           "reason": "replaced"}, ts)
                     if direction == "agent" and any(old["sha256"] != sha for old in removed):
@@ -3778,16 +4009,33 @@ class Store:
                     c.execute("UPDATE tasks SET updated_at=? WHERE id=?", (ts, t["id"]))
                     if reuse is not None:
                         try:
-                            osdep.replace(tmp, reuse)  # last step before COMMIT
-                        except PermissionError:
+                            aside = tmp.with_name(tmp.name + ".old")
+                            osdep.set_aside(reuse, aside)    # the old bytes, put back if the COMMIT fails
+                            osdep.replace(tmp, reuse)        # last step before COMMIT
+                        except OSError as e:
+                            if fs.is_enospc(e):
+                                raise StorageError("the disk is full: the file could not be stored")
+                            if not isinstance(e, PermissionError):
+                                raise
                             raise StorageError(f"{name} is open in another program, so it could not be replaced: close it and try again")
+            except BaseException:
+                if aside is not None:
+                    self._put_back(c, removed[0], sha, aside, reuse)
+                raise
             finally:
                 c.close()
+            if aside is not None:
+                try:
+                    os.unlink(aside)
+                except OSError:
+                    pass
             for old in removed:
-                if old["stored_path"] != stored:
+                if old["stored_path"] != stored and old["id"] not in to_ask:
                     fs.delete_stored(root, old["stored_path"])
             return {"file": d, "action": "replaced" if removed else "created", **moved}
         except BaseException:
+            if final is not None and self._recorded(f"{t['id']}/{final.name}"):      # interrupted after the COMMIT: the file is the task's now
+                final = None
             for leftover in (tmp, final):
                 if leftover is not None:
                     try:

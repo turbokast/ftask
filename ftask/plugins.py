@@ -22,7 +22,7 @@ to answer a form POST to /x/<mount><sub> (an ordinary application/x-www-form-url
 board does the safety work first, so the plugin never sees a request that failed it: the Host check, a same-origin
 Origin or Referer, the human's signed-in session cookie, and a per-session token that the page must carry in a hidden
 field. A plugin writes that field as `<input type="hidden" name="_ftoken" value="__FTASK_FORM_TOKEN__">`; the board
-serves it empty and adds one small script that fills it for the signed-in tab (from /api/form-token, which answers only to
+serves it empty and adds one small script that puts the token in what the signed-in tab sends, never in the page (from /api/form-token, which answers only to
 the session header, so the cookie alone, which other local servers can receive, never gets a token). The body is at most MAX_FORM_BYTES. Return
 (303, "/x/<mount>/...") to send the browser to a page (post, redirect, get: a reload never posts twice), or any other
 status with a whole HTML page. A plugin without board_post answers 405 and behaves exactly as before.

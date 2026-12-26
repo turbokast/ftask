@@ -14,8 +14,9 @@ Security model (it listens on localhost):
   * at most MAX_CONNECTIONS at once, and a client that is not signed in has REQUEST_WAIT seconds for a whole request
   * plugin form posts (/x/<mount>/...): Host, a positive same-origin Origin/Referer, the session COOKIE, a per-session form token,
     form content type and a body limit (plugins.MAX_FORM_BYTES). The form token is an HMAC with a server secret that is
-    never served; pages carry an empty field and the board's one small script (FORM_JS) fills it from /api/form-token,
-    which answers only to the session HEADER (from the browser's localStorage), never to the cookie
+    never served; pages carry an empty field and the board's one small script (FORM_JS) puts the token in what is sent, never
+    in the page. It gets it from /api/form-token, which answers only to the session HEADER (from the browser's localStorage),
+    never to the cookie
   * the Ask page (/x/ask, ftask/ask.py): the same gates as a plugin form post; its own script and FORM_JS are allowed by one nonce
   * strict CSP, no CORS headers, no external resources
   * chat messages, task notes and own answers are refused when they look like a credential (store.py, redact.looks_like_credential)
@@ -82,6 +83,7 @@ PLUGIN_HEADERS = {"Content-Security-Policy": pl.CSP, "Referrer-Policy": "same-or
 SESSION_HEADER = "X-Ftask-Session"
 AWAY_HEADER = "X-Ftask-Away"      # "1": read by a tab nobody is looking at
 COOKIE_AGE = 30 * 86400         # how long a browser keeps the cookie; how long it opens anything is up to auth.SESSION_TTL
+COOKIE_RE = re.compile("[0-9a-f]{64}")
 SESSION_COOKIE = "ftask_session"  # the session's separate READ-ONLY token, for reads a page cannot add a header to (downloads, /x/ pages)
 # Reads anyone may make.
 # The page shell carries no task text; version is a number; session, csrf and config hold nothing about the work.
@@ -101,11 +103,12 @@ OUT_JS = r"""(() => {
   try { sessionStorage.removeItem('ftask_went'); } catch (e) {}      // the page opened: no going round in circles (ui.html, openWanted)
   const mark = () => { try { return localStorage.getItem('ftask_out') || ''; } catch (e) { return ''; } }, seen = mark();
   const left = () => { if (mark() === seen) return; for (const f of document.forms) f.reset(); document.body.hidden = true;
-    try { sessionStorage.removeItem('ftask_drafts'); } catch (e) {} location.replace('/'); };
+    try { for (const k of ['ftask_drafts', 'ftask_put_by', 'ftask_words_back', 'ftask_last_own']) sessionStorage.removeItem(k); } catch (e) {} location.replace('/'); };
   for (const e of ['storage', 'pageshow', 'focus']) addEventListener(e, left);
   document.addEventListener('visibilitychange', left);
 })();"""
-# On Ask pages and plugin pages with a form: puts this session's form token in every form. The token comes from /api/form-token,
+# On Ask pages and plugin pages with a form: puts this session's form token in every form as it is sent, never in the page's own
+# elements (a hidden field's value is an attribute, there for a saved page or a style rule to read). The token comes from /api/form-token,
 # which answers only to the session token this browser keeps in localStorage (ui.html, SESSION_KEY), never to the cookie.
 FORM_JS = r"""(() => {
   let tok = '', out = false, fresh = false, busy = false;
@@ -114,14 +117,12 @@ FORM_JS = r"""(() => {
     p.className = 'err pf-form-err'; p.setAttribute('role', 'alert');
     p.textContent = out ? 'You are not signed in, so this cannot be sent. Sign in on the board, in this tab or another one, then send it again.'
       : 'The board did not answer, so this was not sent. Try again in a moment.'; f.prepend(p); };
-  const fill = () => { document.documentElement.dataset.ftoken = tok; for (const i of document.querySelectorAll('input[name=_ftoken]')) i.value = tok;
-    if (tok) document.dispatchEvent(new Event('ftokenready')); };
   const get = async () => {
     let s = ''; try { s = localStorage.getItem('ftask_session') || ''; } catch (e) {}
     if (!s) { tok = ''; out = true; }
     else try { const r = await fetch('/api/form-token', { cache: 'no-store', credentials: 'same-origin', headers: { 'X-Ftask-Session': s } });
       out = r.status === 401; if (r.ok) tok = (await r.json()).token || ''; else if (out) tok = ''; } catch (e) { out = false; }   // no answer: the one we have may still do
-    fill(); return tok;
+    document.dispatchEvent(new CustomEvent('ftokenready', { detail: tok })); return tok;      // the Ask page's own script reports what was read (ask.py)
   };
   get();
   document.addEventListener('visibilitychange', () => { if (!document.hidden) get(); });
@@ -136,14 +137,16 @@ FORM_JS = r"""(() => {
   document.addEventListener('submit', e => {
     const f = e.target, i = f.querySelector && f.querySelector('input[name=_ftoken]');
     if (!i) return;
-    if (fresh) { fresh = false; i.value = tok; return; }
+    if (fresh) return;                                    // ours, on its way: formdata below adds the token
     e.preventDefault(); e.stopPropagation();              // a new token for every send: the board may have restarted since the page was opened
     const by = e.submitter, was = sent.get(f);
     if (busy || (was && was.by === by && (Date.now() - was.at < 2000 ||       // a double press; later they may mean it
       !window.confirm('This was sent already, and the answer may still be on its way. Send it again?')))) return;
     busy = true;
-    get().then(t => { busy = false; if (!t) return note(f); fresh = true; f.requestSubmit ? f.requestSubmit(by) : f.submit(); fresh = false; });
+    get().then(t => { busy = false; if (!t) return note(f); fresh = true;
+      try { f.requestSubmit ? f.requestSubmit(by) : f.submit(); } finally { fresh = false; } });
   }, true);
+  document.addEventListener('formdata', e => { if (fresh && e.formData.has('_ftoken')) e.formData.set('_ftoken', tok); });
   document.addEventListener('submit', e => { if (!e.defaultPrevented) sent.set(e.target, { by: e.submitter, at: Date.now() }); });   // it really goes
 })();"""
 
@@ -360,7 +363,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _known(self) -> bool:
         """Signed in, by the page's own header or by the cookie (a link, a form)."""
-        return self.app.sessions.known(self._session_token(), self._cookie_token())
+        return self.app.sessions.known(self._session_token(), *self._cookie_tokens())
 
     def handle_one_request(self):
         self._track(until=time.monotonic() + REQUEST_WAIT, waiting=True)
@@ -459,8 +462,7 @@ class Handler(BaseHTTPRequestHandler):
             cookie = self.app.sessions.cookie_for(self._session_token())
             if not cookie:
                 return self._error(401, "sign in as the human first", "login")
-            if self._cookie_token() != cookie:
-                self._set_session_cookie(cookie)
+            self._set_session_cookie(cookie)        # always: what this request carries does not say what a form on /x/ will (a cookie can have a path)
             return self._json(200, {"token": self._form_token(cookie)}, mask=False)
         link = path.startswith(("/x/", "/api/files/")) or re.fullmatch(r"/api/tasks/[^/]+/go/\d+", path)
         # the cookie opens links only; the lists, tasks and events the page fetches itself need its session header
@@ -564,7 +566,7 @@ class Handler(BaseHTTPRequestHandler):
     def _form_token(self, cookie: str) -> str:
         """The hidden-field token of a plugin or Ask form: bound to the session's cookie token and keyed with a secret of
         this server run that is never served, so nothing can work it out. Handed out only by /api/form-token (session
-        header); pages carry an empty field that FORM_JS fills. Never stored."""
+        header); pages carry an empty field, and FORM_JS sends the token in its place. Never stored."""
         return hmac.new(self.app.form_secret, b"plugin-form:" + cookie.encode(), "sha256").hexdigest()
 
     # ---- the Ask page (ftask/ask.py) ---------------------------
@@ -573,7 +575,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _ask_get(self, sub, query):
         """/x/ask, /x/ask/<task id>, and /live of each (JSON for the page's own refresh)."""
-        s, token = self.app.store, ""          # pages never carry the form token: FORM_JS fills it
+        s, token = self.app.store, ""          # pages never carry the form token: FORM_JS sends it
         sub = sub.rstrip("/")
         if sub == "/live":
             return self._json(200, ask.live(s, "", token))
@@ -639,8 +641,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._ask_page(404, pl.error_page("Not found", "No such page on this board."))
 
     def _plugin_reply(self, status, body):
-        """Send a plugin's answer: swap the form-token placeholder for this session's token, or follow a 303 to a
-        page of the same plugin."""
+        """Send a plugin's answer: empty the form-token placeholder (FORM_JS sends the token from the signed-in tab), or follow a
+        303 to a page of the same plugin."""
         if 300 <= status < 400:
             target = str(body)
             # a page of the same site only; it may name a place in that page (#preview), which never leaves the browser
@@ -648,7 +650,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(502, pl.error_page("Plugin", "The plugin sent the browser somewhere it may not go.").encode("utf-8"),
                                   "text/html; charset=utf-8", PLUGIN_HEADERS)
             return self._send(status, b"", "text/html; charset=utf-8", {**PLUGIN_HEADERS, "Location": target})
-        body = str(body).replace(pl.FORM_TOKEN_PLACEHOLDER, "")      # FORM_JS fills it for the signed-in tab
+        body = str(body).replace(pl.FORM_TOKEN_PLACEHOLDER, "")      # FORM_JS sends the token from the signed-in tab
         m = re.match(r"/x/([a-z][a-z0-9-]{0,30})", self.path or "")
         # the board's own shell around the plugin's page: same theme, same navigation
         body = frame_mod.frame(body, m.group(1) if m else "", [ask.MOUNT, *self.app.plugins.items.values()], self.path or "",
@@ -684,9 +686,14 @@ class Handler(BaseHTTPRequestHandler):
             return refuse(403, "This page is hidden while streaming mode is on.")
         if not self._origin_strict():
             return refuse(403, "This request did not come from a page of this board, so it was refused.")
-        cookie = self._cookie_token()
-        if not cookie or not self.app.sessions.valid_cookie(cookie):
+        live = self.app.sessions.live_cookies(self._cookie_tokens())
+        if not live:
             return refuse(401, "Sign in on the board first, then try again.")
+        made_for = []                                   # the live cookie its form token was made for
+
+        def token_ok(sent: str) -> bool:
+            made_for[:] = [c for c in live if hmac.compare_digest(sent.encode(), self._form_token(c).encode())]
+            return bool(made_for)
         ctype_full = self.headers.get("Content-Type") or ""
         ctype = ctype_full.split(";")[0].strip().lower()
         files = refused = None
@@ -708,10 +715,9 @@ class Handler(BaseHTTPRequestHandler):
             refused = [] if not is_ask and self.app.plugins.wants_refusals(mount) else None
             if n < 0 or n > (mp.lenient_body(lim) if refused is not None else lim.body):
                 return refuse(413, "That is too large for one form (at most %d %ss, %d MB in all)." % (lim.files, lim.noun, lim.total_bytes // (1024 * 1024)))
-            expect = self._form_token(cookie).encode()
             reader = _CountedReader(self)
             try:
-                form, files, left = mp.parse(reader.read, n, boundary, lambda v: hmac.compare_digest(v.encode(), expect), lim, refused)
+                form, files, left = mp.parse(reader.read, n, boundary, token_ok, lim, refused)
             except mp.UploadRefused as e:
                 return refuse(e.status, e.message)
             self._unread = left
@@ -731,10 +737,9 @@ class Handler(BaseHTTPRequestHandler):
                 form = parse_qs(raw.decode("utf-8"), keep_blank_values=True, max_num_fields=200)
             except (ValueError, UnicodeDecodeError):
                 return refuse(400, "The form could not be read.")
-            sent = (form.pop("_ftoken", [""])[0] or "").encode()
-            if not hmac.compare_digest(sent, self._form_token(cookie).encode()):
+            if not token_ok(form.pop("_ftoken", [""])[0] or ""):
                 return refuse(403, FORM_REFUSED)
-        if not self.app.sessions.valid_cookie(cookie):      # it ended while the form was on its way
+        if not self.app.sessions.live_cookies(made_for):      # it ended while the form was on its way
             return refuse(401, "Sign in on the board first, then try again.")
         reset = st.VIA.set("ui-session")
         try:
@@ -748,12 +753,12 @@ class Handler(BaseHTTPRequestHandler):
     def _session_token(self) -> str:
         return (self.headers.get(SESSION_HEADER) or "").strip()
 
-    def _cookie_token(self) -> str:
-        for part in (self.headers.get("Cookie") or "").split(";"):
-            k, _, v = part.strip().partition("=")
-            if k == SESSION_COOKIE:
-                return v.strip()
-        return ""
+    def _cookie_tokens(self) -> list[str]:
+        """Every value sent under the session cookie's name. Another local server can plant one of its own for localhost, and with a
+        longer path the browser sends that one first and signing in again does not replace it: junk beside the real one is passed over.
+        What cannot be ours (auth.py, _cookie: 64 hex digits) is dropped here, so a pile of it costs next to nothing."""
+        pairs = (part.strip().partition("=") for part in (self.headers.get("Cookie") or "").split(";"))
+        return list(dict.fromkeys(v.strip() for k, _, v in pairs if k == SESSION_COOKIE and COOKIE_RE.fullmatch(v.strip())))
 
     def _set_session_cookie(self, token: str) -> None:
         """The session's COOKIE token (not the session token) as an HttpOnly, SameSite=Strict cookie, so links (downloads,
@@ -771,11 +776,11 @@ class Handler(BaseHTTPRequestHandler):
         head = self._session_token()
         if head and self.app.sessions.valid(head):
             cookie = self.app.sessions.cookie_for(head)
-            if cookie and self._cookie_token() != cookie:
+            whole_list = self.path.split("?")[0] == "/api/tasks" and "since=" not in self.path      # the board is being opened: always put it right
+            if cookie and (whole_list or cookie not in self._cookie_tokens()):
                 self._set_session_cookie(cookie)
             return True
-        cookie = self._cookie_token()
-        return bool(cookie) and self.app.sessions.valid_cookie(cookie)
+        return bool(self.app.sessions.live_cookies(self._cookie_tokens()))
 
     def _login(self):
         data = self._body()
@@ -832,12 +837,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.stream:
                 return self._error(403, "hidden on stream: switch streaming mode off to change your board", "streaming")
             return self._json(200, yours.act(self.app.store, data.get("do"), data.get("id"), data.get("set"), actor=ACTOR), mask=False)
-        m = re.fullmatch(r"/api/tasks/([^/]+)/(step|answer|approve|note|status|copy|message|read|to-ask)", path)
+        m = re.fullmatch(r"/api/tasks/([^/]+)/(step|answer|approve|note|status|copy|message|read|to-ask|was-sent)", path)
         if not m:
             self._body()  # drain
             return self._error(404, "not found", "NotFound")
         ref, action = m.groups()
-        data = self._body(MAX_DECISION_BODY if action in ("answer", "approve") else MAX_BODY)
+        data = self._body(MAX_DECISION_BODY if action in ("answer", "approve", "was-sent") else MAX_BODY)
         s = self.app.store
         if action == "copy":
             return self._copy(ref, data)
@@ -889,6 +894,13 @@ class Handler(BaseHTTPRequestHandler):
             if files is not None and not (isinstance(files, list) and all(isinstance(x, int) for x in files)):
                 raise st.ValidationError("files must be a list of file ids")
             r = s.set_approval(ref, data.get("index"), data.get("decision"), text, actor=ACTOR, seen=seen, files=files)
+        elif action == "was-sent":        # were these words of theirs approved for that step and then used by an agent? Changes nothing
+            if self.stream:
+                return self._error(403, "hidden on stream", "streaming")
+            text, seen, since = data.get("text"), data.get("seen"), data.get("since")
+            if not isinstance(text, str) or not isinstance(seen, dict) or not isinstance(since, dict):
+                raise st.ValidationError("text must be a string, seen and since must be objects")
+            return self._json(200, {"sent": s.was_sent(ref, text, seen, seq=since.get("seq"), after=since.get("after"))})
         elif action == "message":
             text = data.get("text")
             if not isinstance(text, str):

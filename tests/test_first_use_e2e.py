@@ -41,6 +41,17 @@ class FirstUseTests(CardCase):
         self.assertEqual(self.ev(tab, "[sessionStorage.getItem('ftask_drafts'), localStorage.getItem('ftask_session'), localStorage.getItem('ftask-ask-new')]"), [None, None, None])
         self.assertNotIn("Ring the insurer", self.ev(tab, "document.body.innerText"))
 
+    def test_sign_out_forgets_an_edit_that_waits_for_undo(self):
+        self.board()
+        tab, _ = self.open("#task=t/a")
+        self.until(tab, "!!document.querySelector('.ap-text')")
+        self.ev(tab, "const t = document.querySelector('.ap-text'); t.value = 'My edit'; t.dispatchEvent(new Event('input')); true")
+        self.store.set_approval("t/a", 1, "as_written")      # on another device
+        self.until(tab, "(sessionStorage.getItem('ftask_put_by') || '').includes('My edit')")
+        self.ev(tab, "sessionStorage.setItem('ftask_words_back', '[\"x:1\"]'); sessionStorage.setItem('ftask_last_own', '{}'); window.confirm = () => true; document.getElementById('sign-out').click(); true")
+        self.until(tab, "!!document.getElementById('signin') && document.getElementById('signin').open")
+        self.assertEqual(self.ev(tab, "[sessionStorage.getItem('ftask_put_by'), sessionStorage.getItem('ftask_words_back'), sessionStorage.getItem('ftask_last_own')]"), [None, None, None])
+
     def test_sign_out_asks_when_only_an_ask_is_half_typed(self):
         self.board()
         tab, token = self.open("")

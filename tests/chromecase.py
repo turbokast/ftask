@@ -95,6 +95,14 @@ class ChromeCase(TempDbCase):
             self.fail("page script failed: " + json.dumps(r["exceptionDetails"])[:400])
         return r.get("result", {}).get("value")
 
+    def settles(self, read, want, timeout=20):
+        """What the page shows becomes `want` and stays so: a slow computer may need longer than any fixed pause."""
+        end = time.time() + timeout
+        while read() != want and time.time() < end:
+            time.sleep(0.15)
+        time.sleep(0.7)
+        self.assertEqual(read(), want)
+
     def until(self, tab, expr, timeout=15):
         end = time.time() + timeout
         while time.time() < end:

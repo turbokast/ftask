@@ -15,6 +15,7 @@ ftask add --project P --title T [--why ..] [--minutes N] [--priority N] [--key K
           [--approve [--to ADDR] [--subject TEXT] [--not-before ISO]]  # after a --step: approve this exact text
           [--lane LANE] [--size chore|build|watch|recurring] [--defer-reason TEXT]   # agent-queue tasks
 ftask add --json FILE|-            # whole task (or an array of tasks) as JSON; best for long values
+                                   # an array that stops half-way: the saved tasks are printed, and from which one to send it again
 ftask list [--project P] [--line ID] [--kind KIND] [--status open|waiting|done|cancelled|active|all] [--json]
 ftask show ID|KEY [--json] [--by A] # steps, ticks, answers, thread, note, full history
 ftask done ID|KEY [--evidence TEXT]   # agent builds need --evidence
@@ -59,6 +60,15 @@ ftask snippet [--append FILE]      # CLAUDE.md / AGENTS.md instructions for agen
 ftask yours [--why TEXT --json JSON|- | --original]   # propose how the board looks and opens; the human decides
 ftask backup [DEST]   ftask path   ftask --version
 ```
+
+**When an approval stops counting** (the text, link, recipient or a file changed, it may go out earlier than agreed, the step moved, or the task was
+cancelled), `ftask show --json` has `{"decision": "stale", "was": ..., "at": ...}` in its place, with `"why"`: `time`, `cancelled`, `file` or `moved`; none when the text changed.
+If the human had approved a version of their own, that note keeps it as `words`, with `same` (the original is still the text they wrote it for). **It is
+not approved: never send it.** The board puts it back in the box when `same`, else shows it beside the new text, and asks again. `ftask approved` never prints it.
+A new decision on that step holds the note as `earlier`, so that Undo brings it back. The `words` in there are not approved either.
+Before the board says that words the human typed were not saved, it asks `POST /api/tasks/ID/was-sent`: `text`, `seen` (the step they wrote them for) and `since`,
+either `{"after": N}` (the newest event their page had read then) or `{"seq": N}` (the decision they were in: that one or a later one counts). The answer, `{"sent": true}` or `{"sent": false}`, comes from the history: only words
+approved for that very text and recipient after they were written, and then marked used, count as sent. Refused in streaming mode.
 
 `ftask --help` and `ftask <command> --help` have examples. Exit codes: 0 ok, 1 error, 2 usage/validation, 3 not found, 6 disk full, 7 wait: the chat moved to an ask, 124 wait timed out,
 4 ambiguous id, 5 database busy. Environment: `FTASK_DB` (database path), `FTASK_BY` (default actor label).
@@ -310,8 +320,8 @@ carries a DIFFERENT token that only opens links (`/api/files/N/...`, `/x/` pages
 `localhost` cookies to every port, so another local server could receive it. With it alone nothing can be changed and the task
 list, tasks, events, budget and config answer 401; files and `/x/` pages can be read until you sign out or the session ends. Form posts on `/x/` pages (the Ask page,
 plugins) need the cookie plus a form token, an HMAC with a server secret that is never served; pages carry an empty
-`_ftoken` field and the board's one small script fills it from `GET /api/form-token`, which answers only to the session
-header. A browser that has the cookie but no session can read the page but shows "not signed in" when you send. Passphrase
+`_ftoken` field, and the board's one small script adds the token as the form is sent, so it is never in the page. It gets it from
+`GET /api/form-token`, which answers only to the session header. A browser that has the cookie but no session can read the page but shows "not signed in" when you send. Passphrase
 attempts are limited per client address: after 5 wrong ones in 5 minutes that address is locked, twice as long each time
 it comes back (up to an hour; an address quiet for an hour after its lock starts over), and 100 failures from all addresses
 together pause sign-in for everyone. Programs on the same machine, and everything behind a local proxy such as
@@ -330,7 +340,8 @@ change anything: put every change in `board_post`, behind a form with the token.
 JSON API (used by the UI): `GET /api/version`, `GET /api/session`, `GET /api/csrf`, `GET /api/form-token` (session header only), `GET /api/tasks`, `GET /api/tasks/ID`,
 `GET /api/tasks/ID/go/N` (opens step N's link), `GET /api/events`, `GET /api/config`, `GET /api/budget`,
 `GET /api/files/N/download`, `GET /api/files/N/view`, `POST /api/login`, `POST /api/logout`,
-`POST /api/tasks/ID/{step,answer,approve,note,status,copy,message,read}`, `POST /api/tasks/ID/to-ask` (moves the chat to an ask), `GET /api/tasks/ID/activity` (who is on it),
+`POST /api/tasks/ID/{step,answer,approve,note,status,copy,message,read}`, `POST /api/tasks/ID/to-ask` (moves the chat to an ask),
+`POST /api/tasks/ID/was-sent` (were these words of theirs approved and then used? Changes nothing), `GET /api/tasks/ID/activity` (who is on it),
 `POST /api/tasks/ID/upload?name=..&step=..` (raw body),
 `POST /api/files/N/remove`; `answer` and `approve` (except `clear`) need `"seen"`: the step's `text`, `value`, `link`, `to`, `subject`, `not_before`
 and `choices` as the page showed them, or `{"rev": ...}` from the masked step in streaming mode. A step that has changed since
@@ -508,7 +519,7 @@ cp "$COPY" restored.db && mkdir "$OLD" && find . -maxdepth 1 -name 'tasks.db*' -
 ```
 
 `tasks.db*` takes the `-wal` file along: one left by a board that was killed would undo the restore. Delete the `before-restore-...` folder
-once the board looks right.
+once the board looks right. Reload every page of the board that was still open: it may go on showing the newer list.
 
 On Windows, in PowerShell:
 

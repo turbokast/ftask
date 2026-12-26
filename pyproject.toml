@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ftask"
-version = "0.6.0"
+version = "0.6.1"
 description = "A human-in-the-loop task inbox for AI coding agents: hand the human exact steps, get notified when they are done."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -25,6 +25,9 @@ classifiers = [
     "Topic :: Utilities",
 ]
 dependencies = ["tzdata; sys_platform == 'win32'"]   # standard library only; Windows has no time zone list of its own
+
+[project.optional-dependencies]
+vault = ["ftask-vault>=0.1.0a2"]   # the logins and secrets add-on: a test release, Python 3.10 or newer
 
 [project.urls]
 Homepage = "https://ftask.dev"

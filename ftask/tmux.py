@@ -172,7 +172,7 @@ def _moot(conn, task_id, seq, close_only) -> str:
                 return "a later event carries it"
         elif e["kind"] == "delivered" and d.get("how") in st.FINAL_HOWS and (d.get("upto") or 0) >= seq:
             return "it was delivered another way"
-        elif e["kind"] == "seen" and last != e["actor"]:
+        elif e["kind"] == "seen" and (last != e["actor"] or d.get("also")):
             continue                                            # somebody else had a look
         elif e["kind"] not in NOT_A_SIGN and not str(e["actor"] or "").startswith(hooks.unattended()):
             return "an agent is on it"

@@ -188,6 +188,7 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(s.valid_cookie(cookie))
         self.assertFalse(s.valid(cookie))                       # never a session token
         self.assertFalse(s.valid_cookie(token))
+        self.assertEqual(s.live_cookies(["b" * 64, cookie, token, ""]), [cookie])
         self.assertEqual(s.cookie_for(cookie), "")
         now[0] = 11
         self.assertFalse(s.valid_cookie(cookie))                # expires with its session

@@ -408,6 +408,9 @@ video.fmedia { max-height: 24rem; background: #000; border-radius: var(--r2); }
 .actions .btn.primary { min-width: 9rem; }
 .detail .card .actions:has(> .not-closed:not([hidden])) { flex-wrap: wrap; }
 .actions .not-closed { flex: 1 0 100%; order: -1; margin: 0; }
+.actions.is-left > :not(.left-note) { display: none; }
+.left-note { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
+.left-note p { flex: 1 1 100%; margin: 0; font-size: var(--t-sm); }
 .foot { margin: var(--s4) 0 0; font-size: var(--t-xs); color: var(--ink-3); overflow-wrap: anywhere; line-height: 1.6; }
 .foot code { font: .74rem var(--mono); background: var(--sunken); padding: 1px 5px; border-radius: 4px; }
 
@@ -875,7 +878,7 @@ const OUT_KEY = 'ftask_out';
 const outMark = () => { try { return localStorage.getItem(OUT_KEY) || ''; } catch (e) { return ''; } };
 const outSeen = outMark();
 try {                                                     // a sign-out while this tab was elsewhere, asleep or closed: its words go now
-  if ((sessionStorage.getItem('ftask_out_seen') || '') !== outSeen) sessionStorage.removeItem('ftask_drafts');
+  if ((sessionStorage.getItem('ftask_out_seen') || '') !== outSeen) for (const k of ['ftask_drafts', 'ftask_put_by', 'ftask_words_back', 'ftask_last_own']) sessionStorage.removeItem(k);
   sessionStorage.setItem('ftask_out_seen', outSeen);
 } catch (e) {}
 // Which tabs hold words that are not sent: a time per tab, never the words. Sign out asks when there is one, so no other tab needs to be
@@ -896,7 +899,7 @@ function halfTyped() {
   try { return !!drafts.size || inBoxes() || saving() || Object.keys(localStorage).some(k => k.startsWith('ftask-ask-') || (k.startsWith(TYPED) && Date.now() - localStorage.getItem(k) < TYPED_FOR)); }
   catch (e) { return !!drafts.size || inBoxes(); }
 }
-function forgetTyped() { drafts.clear(); try { sessionStorage.removeItem(DRAFTS_KEY); } catch (e) {} markTyped(false); }   // this tab's words; the asks, which all tabs share, go with the click on Sign out
+function forgetTyped() { drafts.clear(); unusedEdits.clear(); lastOwn.clear(); backIn.clear(); try { for (const k of [DRAFTS_KEY, PUT_KEY, BACK_KEY, OWN_KEY]) sessionStorage.removeItem(k); } catch (e) {} markTyped(false); }   // this tab's words; the asks, which all tabs share, go with the click on Sign out
 function leftElsewhere() {
   if (outMark() === outSeen) return false;
   forgetTyped();
@@ -951,6 +954,8 @@ function readStream() {                                   // at page load: the U
   return readPersisted();
 }
 let streamOn = readStream();
+// The framed pages only have the cookie: put a lost or replaced one back. Not for a guess (a store that cannot be read): that must not outlast this page.
+try { if (streamOn && !cookieOn() && localStorage.getItem(SKEY) !== null) writeStream(true); } catch (e) { /* on air on this page only */ }
 document.documentElement.toggleAttribute('data-stream', streamOn);
 const $toggle = document.getElementById('stream-toggle');
 const $toggleLabel = document.getElementById('stream-label');
@@ -1031,10 +1036,13 @@ function structSig(t) {
 }
 
 // ---------- API ----------
-async function api(path, body, opts) {
-  const doFetch = () => fetch(path, body === undefined
+function fetcher(path, body) {
+  return () => fetch(path, body === undefined
     ? { cache: 'no-store', headers: { 'X-Ftask-Session': getSession(), 'X-Ftask-Stream': streamOn ? '1' : '0', ...(document.hidden ? { 'X-Ftask-Away': '1' } : {}) } }
     : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.token, 'X-Ftask-Session': getSession(), 'X-Ftask-Stream': streamOn ? '1' : '0' }, body: JSON.stringify(body) });
+}
+async function api(path, body, opts) {
+  const doFetch = fetcher(path, body);
   if (body !== undefined) {                               // a save: lists read while it runs are stale (loadOnce)
     writesInFlight++;
     try { return await track(path, body, apiCall(doFetch, path, body, opts)); }
@@ -1045,6 +1053,7 @@ async function api(path, body, opts) {
   }
   return apiCall(doFetch, path, body, opts);
 }
+function askServer(path, body) { return apiCall(fetcher(path, body), path, body, { quiet: true }); }      // a question with a body: not a save, so no list read waits for it
 async function apiCall(doFetch, path, body, opts) {
   const sent = getSession();
   let r = await doFetch();
@@ -1098,7 +1107,7 @@ function signIn() {                                       // one dialog at a tim
 // - A list read before a save finished is stale (it would put back the old tick), so it is dropped and read again.
 // - After the first full list only the changed tasks come down (/api/tasks?since=version); the whole list again every
 //   5 minutes, on air (masked ids), after a mode switch, or when a delta does not fit.
-let loading = null, loadAgain = false, writesInFlight = 0, writeEpoch = 0, lastFull = 0, droppedForWrite = false, reads = 0;
+let loading = null, loadAgain = false, writesInFlight = 0, writeEpoch = 0, lastFull = 0, droppedForWrite = false, reads = 0, readNow = 0, readAt = 0;      // the read the list on the page came from, and when it began
 let linked = '';                                          // the id of a task that is open and not in the list the server sends (askForIt)
 const byId = new Map();
 function load(opts) {
@@ -1114,7 +1123,7 @@ function readAgain() {                                    // they closed the sig
   return load().catch(e => { if (e.message === 'not signed in' && look && !look.done) { look.done = look.out = true; render(); } throw e; });
 }
 async function loadOnce(opts) {
-  const g = gen, epoch = writeEpoch, n = ++reads;
+  const g = gen, epoch = writeEpoch, n = ++reads, began = Date.now();
   const full = (opts && opts.full) || streamOn || !state.loaded || !state.version || Date.now() - lastFull > 300000;
   const snap = await api(full ? '/api/tasks' : '/api/tasks?since=' + encodeURIComponent(state.version));
   const was = linked && state.tasks.find(t => t.id === linked), extra = was && await oneTask(linked).catch(() => was);
@@ -1140,7 +1149,8 @@ async function loadOnce(opts) {
     const t = byId.get(id);
     if (t) { t.rank = r.rank; t.rank_why = r.rank_why; t.rank_later = r.rank_later; }
   }
-  state.counts = snap.counts; state.version = snap.version; state.loaded = true;
+  state.counts = snap.counts; state.older = snap.older || {}; state.version = snap.version; state.loaded = true;
+  readNow = n; readAt = began;
   if (look && n > look.after) look.done = true;
   render(); tell();
   refreshBudget();                                        // their hours move with every action they take
@@ -1148,6 +1158,7 @@ async function loadOnce(opts) {
 function enterMode(on) {                                  // switch the page to the other mode, wiping what it showed
   if (document.activeElement && document.activeElement.blur) document.activeElement.blur();   // first: leaving a box saves it, still in the old mode
   gen++; known = null; hush();
+  if (leftId) leftId = focus.id = '';                     // a kept card goes with the rest: its task is opened again, where it is now
   notClosed.clear();                                      // what it says was written for the other mode: it can name a file
   streamOn = on;
   document.documentElement.toggleAttribute('data-stream', on);
@@ -1173,8 +1184,9 @@ async function poll() {
   try {
     const v = await api('/api/version');
     setConn(true);
-    if ((v.yours || 0) !== yours.rev || (yours.ask && v.version !== state.version)) await loadYours();   // its card may be closed
-    if (v.version !== state.version || (look && !look.done)) await readAgain();
+    const newer = state.version === null || v.version > state.version;      // the list also counts the marks of tasks being opened, this number does not: lower is no news
+    if ((v.yours || 0) !== yours.rev || (yours.ask && newer)) await loadYours();   // its card may be closed
+    if (newer || (look && !look.done)) await readAgain();
     else if (budget && Date.now() - budgetAt > 300000) refreshBudget();   // the week turns over without any event
   } catch (e) { setConn(false); return; }
   tell();
@@ -1353,13 +1365,14 @@ function yoursPanel() {                                   // on the proposal's c
 }
 async function decideYours(what, btn, id) {               // id: the proposal that was in front of them when they pressed
   if (!id || btn.disabled) return;
-  btn.disabled = true;
+  const task = yours.ask && yours.ask.task;
+  btn.disabled = true; theirMove.set(task, 'any');
   try {
     const y = await api('/api/yours', { do: what, id });
     preview = '';
     await loadYours(y); await load();
     toast(what === 'use' ? 'Your board has changed. Undo is under Make it yours.' : 'Left as it was. Your agent has been told.');
-  } catch (e) { toast('Not saved: ' + e.message); loadYours().catch(() => {}); }
+  } catch (e) { theirMove.delete(task); toast('Not saved: ' + e.message); loadYours().catch(() => {}); }
   finally { btn.disabled = false; }
 }
 function startPreview() {
@@ -1419,7 +1432,8 @@ function hashFor(view, project, task, list) {
   return '#' + p.toString();
 }
 // one-at-a-time view: where we were, so a task that leaves the view (done, cancelled) is replaced by the next one
-const focus = { id: '', idx: 0 };
+const focus = { id: '', idx: 0, where: '' };
+let followedTo = null;                                    // { id, after: the last read started before }: a task opened by a link, until a list read after that is here
 let query = '';
 function openTask(id) { const r = route(); location.hash = hashFor(r.view, r.project, id, r.list); }
 function closeFocus() {
@@ -1432,7 +1446,12 @@ function closeFocus() {
 }
 function stepFocus(d) {
   const r = route(); if (!r.task) return;
-  const all = visibleTasks(r), i = all.findIndex(t => t.id === r.task);
+  const all = visibleTasks(r);
+  if (leftId === r.task) {                                // its card was kept after it left: what took its place is the next one
+    if (d > 0 ? focus.idx < all.length : focus.idx > 0) goOn(d > 0 ? 0 : -1);
+    return;
+  }
+  const i = all.findIndex(t => t.id === r.task);
   const j = i + d;
   if (i < 0 || j < 0 || j >= all.length) return;
   location.hash = hashFor(r.view, r.project, all[j].id, r.list);
@@ -1474,15 +1493,10 @@ async function askForIt() {
 let showClaude = false;
 try { showClaude = sessionStorage.getItem('ftask_show_claude') === '1'; } catch (e) {}
 function today() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
-// The agents' own tasks: the names come from the user's settings.json (settings.py), never built in.
+// What the server puts in the page (settings.public).
 const AGENT = (() => { try { return JSON.parse(document.getElementById('agentcfg').textContent); } catch (e) { return {}; } })();
-function isAgentTask(t) {
-  const low = v => String(v || '').trim().toLowerCase();
-  const marker = low(AGENT.agent_marker), project = low(AGENT.agent_project), part = String(AGENT.agent_key_part || ''),
-        prefix = low(AGENT.agent_title_prefix);
-  return !!((marker && low(t.waiting_on).includes('(' + marker + ')')) || (project && low(t.project) === project)
-    || (part && ('/' + (t.key || '')).includes('/' + part + '/')) || (prefix && low(t.title).startsWith(prefix)));
-}
+// Whose a task is comes with it from the server (store.sides): on air the page gets no keys, so it cannot work it out itself.
+function isAgentTask(t) { return !!t.agents_own; }
 function needsHuman(t) {
   if (t.upload || (t.steps || []).some(s => s.upload)) return true;
   // any question step, answered or not: after ticking an answer they still have to press Done, so it must stay on screen
@@ -1501,7 +1515,7 @@ function claudeHides(t) {
   return (t.status === 'open' || t.status === 'waiting') && isAgentTask(t) && !needsHuman(t) && !agentOverdue(t);
 }
 // Their asks (the Ask page) are read and answered there: here they show only when one needs something from them.
-function isAsk(t) { return (t.key || '').startsWith(AGENT.ask_key_prefix || 'ask/'); }
+function isAsk(t) { return !!t.is_ask; }
 function askHides(t) { return isAsk(t) && (CLOSED.includes(t.status) || !needsHuman(t)); }
 function hiddenClaude(t) {
   return askHides(t) || (!showClaude && claudeHides(t));
@@ -1574,8 +1588,12 @@ function sumCounts(statuses, project) {
     if (project && proj.toLowerCase() !== project.toLowerCase()) continue;
     for (const s of statuses) n += c[s] || 0;
   }
-  n -= state.tasks.filter(t => statuses.includes(t.status) && hiddenClaude(t) &&
+  // state.older: finished ones that are not theirs and too old for the list. The one they opened by a link (linked) is among them.
+  n -= state.tasks.filter(t => t.id !== linked && statuses.includes(t.status) && hiddenClaude(t) &&
       (!project || t.project.toLowerCase() === project.toLowerCase())).length;
+  for (const [what, by] of Object.entries(state.older || {})) if (what === 'asks' || !showClaude) for (const [proj, c] of Object.entries(by)) {
+    if (!project || proj.toLowerCase() === project.toLowerCase()) for (const s of statuses) n -= c[s] || 0;
+  }
   const one = statuses.length === 1 ? statuses[0] : '';
   if (one === 'open' || one === 'waiting') {          // ring tasks outside their call times count under Waiting
     const k = state.tasks.filter(t => offCall(t) && (!project || t.project.toLowerCase() === project.toLowerCase())).length;
@@ -1680,12 +1698,14 @@ function inMine(t, m) {                                   // does this task belo
     (!m.max_minutes || (t.minutes != null && t.minutes <= m.max_minutes)) && (!m.words || (hs => wordsOf(m.words).every(w => hs.includes(w)))(haystack(t)));
 }
 const mineCount = m => state.tasks.filter(t => inView(t, m.show) && !hiddenClaude(t) && inMine(t, m)).length;
+function belongs(t, r) {
+  return inView(t, r.view) && !hiddenClaude(t) && (!r.project || t.project.toLowerCase() === r.project.toLowerCase()) && (!r.mine || inMine(t, r.mine));
+}
+function holdsWords(t, words) { if (!words.length) return true; const hs = haystack(t); return words.every(w => hs.includes(w)); }
 function visibleTasks(r) {
   const view = VIEWS[r.view];
   const words = wordsOf(query);
-  const ts = state.tasks.filter(t => inView(t, r.view) && !hiddenClaude(t) &&
-    (!r.project || t.project.toLowerCase() === r.project.toLowerCase()) && (!r.mine || inMine(t, r.mine)) &&
-    (!words.length || (hs => words.every(w => hs.includes(w)))(haystack(t))));
+  const ts = state.tasks.filter(t => belongs(t, r) && holdsWords(t, words));
   const byPri = (a, b) => a.priority - b.priority || a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id);
   if (r.view === 'done') ts.sort((a, b) => (b.done_at || b.updated_at).localeCompare(a.done_at || a.updated_at));
   else if (r.view === 'waiting') ts.sort((a, b) => {   // dated waits first, soonest first; then the rest by priority
@@ -1727,11 +1747,11 @@ document.getElementById('order-budget').addEventListener('click', () => setOrder
 document.getElementById('order-kind').addEventListener('click', () => setOrder('kind'));
 
 const $pager = document.getElementById('pager');
-function renderPager(r, all, i) {
+function renderPager(r, all, i, gone) {                     // gone: the open task has left this list, and the one at i took its place
   document.querySelector('#pg-back .lbl').textContent = r.list || VIEWS[r.view].label + (r.project ? ' \u00b7 ' + r.project : '');
-  document.getElementById('pg-pos').textContent = (i + 1) + ' of ' + all.length;
+  document.getElementById('pg-pos').textContent = gone ? '' : (i + 1) + ' of ' + all.length;
   document.getElementById('pg-prev').disabled = i <= 0;
-  document.getElementById('pg-next').disabled = i >= all.length - 1;
+  document.getElementById('pg-next').disabled = i >= all.length - (gone ? 0 : 1);
 }
 const isPhone = () => window.matchMedia('(max-width: 759px)').matches;
 function fmtMin(m) { if (!m) return ''; if (m < 60) return m + ' min'; const hr = Math.floor(m / 60), r = m % 60; return hr + ' h' + (r ? ' ' + r + ' min' : ''); }
@@ -1742,10 +1762,92 @@ document.getElementById('notice-hidden-btn').addEventListener('click', () => {
   render();
 });
 document.getElementById('claude-hidden-btn').addEventListener('click', () => {
+  const now = state.tasks.find(t => t.id === focus.id);
+  if (showClaude && now && claudeHides(now)) theirMove.set(now.id, 'any');      // they hide the one that is open: it may go
   showClaude = !showClaude;
   try { sessionStorage.setItem('ftask_show_claude', showClaude ? '1' : '0'); } catch (e) {}
   render();
 });
+// The open task leaves this view while they are typing on it: an agent closed or parked it or took its question away, its call time ended,
+// or they closed it on their phone. The next task used to take the pane, and their words were gone. The card now stays until they go on
+// by themselves, with a line in the bar of its buttons that says what happened.
+let leftId = '', leftWords = false, leftKeys = '';        // that task, while its card is kept; whether words that were not saved or sent were on it; the task whose bar they pressed with a key
+const theirMove = new Map();                              // task -> the status they have just given it here ('any': it goes, whatever it gets): that card may go
+function staysOpen(id, t, r) {
+  const move = theirMove.get(id);
+  if (focus.id === id && move === 'open' && liveCard(id) && (leftId === id || unsaved(liveCard(id)))) return true;      // reopened from its own bar, or with words not sent: they go along with it (follow)
+  if (focus.id !== id || !liveCard(id) || move === 'any' || (move && (t ? t.status === move : move !== 'open'))) return false;
+  if (leftId === id) return true;
+  return !(t && belongs(t, r)) && hasWords(liveCard(id));  // still belongs: only their search left it out
+}
+// On from a kept card, once what they wrote there is stored. What is not gets said, and a second press goes on without it.
+let goSaid = '', going = false;
+async function goOn(d) {
+  if (going) return;
+  const id = leftId, old = liveCard(id);
+  going = true;
+  const left = await unsentWords(old, id).finally(() => { going = false; }), card = liveCard(id) || old;
+  if (leftId !== id || route().task !== id) return;       // they have gone another way meanwhile, or the task came back
+  const box = left && left[0], why = !left ? '' : box && box._held ? 'your own answer is not sent' : left[1].replace(/\. (Press|Attach|Look) .*$/s, '');
+  if (why && goSaid !== id + why) {
+    goSaid = id + why;
+    card.querySelector('.left-note p').textContent = 'Not yet: ' + why + '. Press again to go on without it.';
+    return;
+  }
+  const r = route(), seq = visibleTasks(r);
+  if (seq.length) location.hash = hashFor(r.view, r.project, seq[Math.max(0, Math.min(focus.idx + d, seq.length - 1))].id, r.list); else closeFocus();
+}
+function leftBar(t, r, all) {
+  const card = liveCard(leftId), bar = card.querySelector('.actions'), id = leftId, closed = !!t && CLOSED.includes(t.status), here = r.list || VIEWS[r.view].label;
+  const still = !!t && inView(t, r.view) && !hiddenClaude(t), shut = closed && !still;       // still: only the project, their list or their search leaves it out
+  const edit = shut && [...card.querySelectorAll('.ap-text')].some(x => x.value !== x.dataset.saved);
+  const boards = !!t && (t.key || '').startsWith('ftask/make-it-yours/');       // a change to this board: once closed it is not on offer any more
+  const what = !t ? 'This task has left ' + here
+    : still ? (belongs(t, r) ? 'This task is not in your search' : r.mine ? 'This task has left your list ' + r.list : 'This task moved to ' + t.project)
+    : t.status === 'done' ? 'This task was marked done' : t.status === 'cancelled' ? 'This task was cancelled'
+    : hiddenClaude(t) ? 'This task needs nothing from you any more'
+    : offCall(t) ? 'The time to ring has passed, so this task went to Waiting' : t.status === 'waiting' ? 'This task went to Waiting' : 'This task went back to To do';
+  if (unsaved(card)) leftWords = true;
+  const sig = JSON.stringify([what, edit, closed, all.length > 0, leftWords, still, t && t.status, t && t.moved_to]), el = bar.querySelector('.left-note');
+  if (el && el.dataset.sig === sig) return;
+  const go = h('button', { type: 'button', class: 'btn primary' }, all.length ? 'Go to the next task' : 'Back to the list'), at = placeOn(card, '.actions');
+  go.addEventListener('click', () => goOn(0));
+  const parked = !!t && t.status === 'waiting' && !still, moves = (shut || parked) && !boards;
+  const back = t && !hiddenClaude(t) && (moves || !shut) ? h('button', { type: 'button', class: 'btn' }, !moves ? 'Stay on it' : shut ? 'Reopen it' : 'Move to To do') : null;
+  if (back) back.addEventListener('click', async () => {
+    if (byKeys(back)) leftKeys = id;
+    if (!moves) { follow(id); return; }
+    await setStatus(card, id, 'open', '', back);          // render() follows once a list that has it open is here: a save that still runs holds it back
+    if (!back.disabled) leftKeys = '';                    // refused
+  });
+  const fresh = h('div', { class: 'left-note', dataset: { sig } }, h('p', { role: 'status' }, h('b', null, what + (leftWords ? ' while you were writing.' : ' while you had it open.')),
+    !leftWords ? '' : ' Your words are still here.' + (edit ? ' Reopen it to approve your text.' : t && t.moved_to ? ' The chat carries on in Ask.' : closed ? ' To be sure the agent reads them, send them as a message.' : '')), go, back);
+  if (el) el.replaceWith(fresh); else bar.append(fresh);
+  bar.classList.add('is-left');
+  putBack(card, at);
+}
+function follow(id) {                                     // the kept task is theirs, but not in this view or list: on to where it is, with its card
+  const t = state.tasks.find(x => x.id === id);
+  if (!t || leftId !== id || route().task !== id || hiddenClaude(t)) return;
+  const v = Object.keys(VIEWS).find(k => inView(t, k));
+  const elsewhere = v && !belongs(t, route()), had = query;
+  if (query && (!elsewhere || !holdsWords(t, wordsOf(query)))) { query = ''; document.getElementById('q').value = ''; }      // a search for what it waited on would leave it out there too
+  if (elsewhere) location.hash = hashFor(v, sameProject(t), id);
+  else if (had) render();
+}
+function sameProject(t) { const p = route().project; return p.toLowerCase() === t.project.toLowerCase() ? p : ''; }      // their project filter comes along while the task is in it
+function notKept(card, id) {                               // words that look like a secret: only their box has them
+  return [...card.querySelectorAll('.note textarea, .chat textarea, .ap-text')].some(x => {
+    const what = x.matches('.ap-text') ? 'ap:' + x.id.split('-').pop() : x.closest('.note') ? 'note' : 'chat';
+    return x.value !== (x.dataset.saved || '') && (drafts.get(draftKey(id, what)) || {}).text !== x.value;
+  });
+}
+function leftOver() {                                     // the task is back in this view, or they have gone on
+  if ((leftKeys && leftKeys === focus.id) || byKeys($detailBody.querySelector('.left-note button:focus'))) setTimeout(() => handBack($detailBody.querySelector('.card h3')), 0);      // the button they pressed is gone
+  leftId = goSaid = leftKeys = '';
+  $detailBody.querySelectorAll('.ap-text').forEach(x => { delete x._said; delete x._drop; });       // Done asks again
+  $detailBody.querySelectorAll('.actions.is-left').forEach(b => { b.classList.remove('is-left'); b.querySelector('.left-note').remove(); });
+}
 function render() {
   if (!state.loaded) return;
   const r = route();
@@ -1755,22 +1857,53 @@ function render() {
   if (!wanted || wanted.id !== noticeOpen) noticeOpen = wanted && r.view === 'todo' && freshNotice(wanted) ? wanted.id : '';
   renderChrome(r);
   const ts = visibleTasks(r);
-  let open = null, moved = false;
+  let open = null, moved = false, stays = false;
   if (r.task) {
+    // the board's own addresses hold the id and the view: any other is a link they followed, also to the task that is open (then
+    // also one that names another view, list or project than the one it is open in)
+    const where = r.view + '|' + r.list + '|' + r.project;
+    let followed = !!wanted && (r.task !== wanted.id || (focus.id === wanted.id && focus.where !== where) || !new URLSearchParams(location.hash.slice(1)).has('view'));
     let i = ts.findIndex(t => t.id === r.task);
+    const checked = followedTo && readNow > followedTo.after;
+    if (followed && !(i < 0 && askHides(wanted))) {       // the list here may be some seconds old: read it again
+      followedTo = null;
+      if (Date.now() - readAt > 1000) { followedTo = { id: wanted.id, after: reads }; load().catch(() => {}); }
+    } else if (checked) {                               // it had left this view before they followed the link: open it where it is now
+      followed = i < 0 && !!wanted && followedTo.id === wanted.id && focus.id === wanted.id && !theirMove.has(wanted.id) && !(liveCard(wanted.id) && hasWords(liveCard(wanted.id)));
+      followedTo = null;
+    }
     if (i < 0) {
+      const t = state.tasks.find(x => x.id === r.task);
+      stays = (!followed || (!!t && askHides(t))) && staysOpen(r.task, t, r);      // an ask would open on its own page, without their words
+      if (stays) {
+        if (leftId !== r.task) leftWords = false;
+        leftId = r.task;
+        const old = liveCard(leftId);                     // the chat was moved to Ask: this box cannot send, so the card is drawn with what they typed beside the link there
+        if (t && t.moved_to && old.querySelector('.chat textarea') && !moving.has(t.id) && ![...old.querySelectorAll('.q-own input')].some(x => x.value.trim() !== x.dataset.saved) && !notKept(old, t.id)) { leftWords = leftWords || unsaved(old); old.remove(); }
+        if (t) placeCards($detailBody, [t]);
+        leftBar(t, r, ts);
+        renderPager(r, ts, focus.idx, true);
+        if (t && t.status === 'open' && theirMove.get(t.id) === 'open') { follow(t.id); if (leftId !== t.id) return; }      // return: follow() has drawn the page
+      }
+    }
+    if (i < 0 && !stays) {
       const t = state.tasks.find(x => x.id === r.task || x.key === r.task);
-      if (t && askHides(t)) { location.replace('/x/ask/' + t.id); return; }   // an ask lives on the Ask page
+      if (t && askHides(t)) {                             // an ask lives on the Ask page, which shows nothing on air
+        if (!streamOn) { location.replace('/x/ask/' + t.id); return; }
+        history.replaceState(null, '', hashFor(r.view, r.project, '', r.list));
+        toast('Your asks are hidden while streaming.');
+        return render();
+      }
       if (!t && !look) { look = { task: r.task, after: reads, done: false }; readAgain().catch(() => {}); }
       if (!t && !look.done) return;
       if (!t && focus.id !== r.task) { askForIt(); return; }
       if (!t) look = null;                                // it was open and has been deleted: the next one, as when it leaves this view
-      if (t && (focus.id !== t.id || r.task !== t.id || !location.hash.includes('view='))) {      // the board's own addresses hold the id and the view
+      if (t && (followed || focus.id !== t.id)) {
         if (hiddenClaude(t)) showClaude = true;             // a link to one of the agents' own tasks: show them, or it could never open
         // a link straight to a task (by id or key): open it in the view it belongs to, unfiltered
         const v = Object.keys(VIEWS).find(k => inView(t, k));
         query = ''; document.getElementById('q').value = '';
-        history.replaceState(null, '', hashFor(v, '', t.id)); return render();
+        history.replaceState(null, '', hashFor(v, sameProject(t), t.id)); return render();
       }
       if (!ts.length) {                                   // nothing left here: back to the (empty) list
         history.replaceState(null, '', hashFor(r.view, r.project, '', r.list)); focus.id = '';
@@ -1780,13 +1913,24 @@ function render() {
       i = Math.min(focus.idx, ts.length - 1);             // the task left this view: show the one that took its place
       history.replaceState(null, '', hashFor(r.view, r.project, ts[i].id, r.list));
     }
-    open = ts[i];
-    moved = focus.id !== open.id;
-    focus.id = open.id; focus.idx = i;
-    if (moved) noteOpened(open.id);
+    if (!stays) {
+      open = ts[i];
+      if (followed) {                                     // from here on it is one of the board's own addresses: done with it, the next one comes
+        const p = new URLSearchParams(location.hash.slice(1));
+        p.set('view', r.view); p.set('task', open.id);
+        history.replaceState(null, '', '#' + p);
+      }
+      moved = focus.id !== open.id;
+      if (moved) theirMove.clear();
+      if (theirMove.get(open.id) === open.status) theirMove.delete(open.id);   // they reopened it and it is here: the next time it leaves is not their doing
+      if (leftId) leftOver();
+      focus.id = open.id; focus.idx = i; focus.where = where;
+      if (moved) noteOpened(open.id);
+      renderPager(r, ts, i);
+    }
     document.documentElement.setAttribute('data-focus', '');
-    renderPager(r, ts, i);
   } else {
+    leftId = goSaid = leftKeys = ''; theirMove.clear();
     document.documentElement.removeAttribute('data-focus');
     focus.id = '';
   }
@@ -1831,7 +1975,7 @@ function render() {
   $listSum.textContent = !ts.length ? '' : (r.view === 'done' && !query && all > ts.length)
     ? 'the latest ' + ts.length + ' of ' + all.toLocaleString()                // the server sends recent finished tasks only
     : ts.length + (ts.length === 1 ? ' task' : ' tasks') + (mins ? ' \u00b7 about ' + fmtMin(mins) : '');
-  document.getElementById('focus-start').disabled = !ts.length; document.getElementById('focus-start').hidden = !!open;   // with a task open it would do nothing
+  document.getElementById('focus-start').disabled = !ts.length; document.getElementById('focus-start').hidden = !!open || stays;   // with a task open it would do nothing
   firstRun(open);
   document.getElementById('de-start').hidden = $detailEmpty.querySelector('.keys').hidden = !ts.length;
   const hr = new Date().getHours();
@@ -1840,9 +1984,9 @@ function render() {
   document.getElementById('de-big').textContent = ts.length ? (r.view === 'todo' ? (need || 'Nothing') + (need > 1 ? ' things need you' : need ? ' thing needs you' : ' needs you') : ts.length + ' in ' + (r.list || VIEWS[r.view].label)) : r.mine ? 'Nothing here now' : VIEWS[r.view].emptyBig;
   document.getElementById('de-sub').textContent = ts.length ? (mins ? 'About ' + fmtMin(mins) + ' in all. ' : '') + (ts.length === 1 ? 'Open it, answer it, then press Mark done.' : 'Pick one on the left, or open the first and go through them with Next.') : r.mine ? 'No task fits this list at the moment.' : VIEWS[r.view].empty;
   // the open task
-  placeCards($detailBody, open ? [open] : []);
+  if (!stays) placeCards($detailBody, open ? [open] : [], true);
   if (moved || !open) markTyped();                         // another card, or none: boxes went with the one before
-  $detailEmpty.hidden = !!open;
+  $detailEmpty.hidden = !!open || stays;
   if (open && moved) {
     const card = $detailBody.firstElementChild;
     if (card) { card.classList.remove('arrive'); void card.offsetWidth; card.classList.add('arrive'); }
@@ -1953,7 +2097,36 @@ function placeRows(box, ts, openId) {                     // `box` holds exactly
   });
 }
 
-function placeCards(box, ts) {                           // make `box` hold exactly these tasks' cards, in this order
+// A card with words that are not sent can be drawn again when all of them come along: from this tab's drafts (note, message, edited text) or by
+// hand (an own answer, a message that is not kept). Not while they are in one of its boxes or on one of its buttons, or a file is on its way.
+function carries(el, t) {
+  const at = document.activeElement, kept = (x, what) => { const d = drafts.get(draftKey(t.id, what)); return x.value === x.dataset.saved || (!!d && d.text === x.value); };
+  if ((el.classList.contains('status-' + t.status) && (el._steps === stepsSig(t) || (saves.get(t.id) || []).size)) || uploading(t.id) || moving.has(t.id) || chatSends.has(t.id)) return false;
+  if (el.contains(at) && !at.matches('h3.title') && !at.disabled && !(at.dataset.back && at.value === at.dataset.saved)) return false;      // a button they have gone to stays under their fingers too
+  const note = el.querySelector('.note textarea'), chat = el.querySelector('.chat textarea');
+  if (chat && chat.value.trim() && !kept(chat, 'chat') && (CLOSED.includes(t.status) || t.moved_to)) return false;      // that card may have no box for them
+  return (!note || (!note.disabled && kept(note, 'note'))) && [...el.querySelectorAll('.ap-text')].every(x => {
+    const i = x.id.split('-').pop(), s = t.steps[+i], here = drafts.get(draftKey(t.id, 'ap:' + i));
+    const d = here && here.text === x.value ? here : ([...drafts].find(([k, v]) => k.startsWith(t.id + ':ap:') && v.text === x.value && v.sig === x._sig) || [])[1];      // resettle has put it at its text's new place already
+    if (x.value === x.dataset.saved || heldWords(t, x.value, x._sig, x._from && x._from())) return true;      // the store has them: the new card shows them itself
+    if (streamOn || !d) return false;                      // only this box has it
+    if (el.classList.contains('status-' + t.status)) return movedTo(t, d.sig) >= 0;      // only for steps elsewhere on the card: their own text stays in front of them, and the server refuses the click
+    return !s || !approveDecided(t, +i) || d.sig !== JSON.stringify(seenOf(s));      // of a text that has changed or gone: the new card shows it in a notice (draftsLeft). Decided elsewhere: this box puts it by for Undo first (sync)
+  }) && [...el.querySelectorAll('.q-own input')].every(x => {
+    const s = t.steps[+x.id.split('-').pop()];             // an answer to the question as it was is never put to a changed one
+    return x.value.trim() === x.dataset.saved || (!!s && x._sig === JSON.stringify(seenOf(s)));
+  });
+}
+function stepsSig(t) { return JSON.stringify(t.steps.map(s => [seenOf(s), !!s.approve])); }      // what the steps ask: a card kept for their words is drawn again when this changes
+function carry(el, n) {
+  for (const x of el.querySelectorAll('.q-own input, .chat textarea')) {
+    const y = n.querySelector('#' + CSS.escape(x.id));
+    if (!y || (x.matches('input') ? x.value.trim() === x.dataset.saved : !x.value)) continue;
+    if (y.value !== x.value) { y.value = x.value; y.dispatchEvent(new Event('input')); }
+    y._held = x._held;                                    // held or not, as it was: Done tries an answer that is not held once more
+  }
+}
+function placeCards(box, ts, here) {                     // make `box` hold exactly these tasks' cards, in this order; here: they belong in this view, none is kept
   const existing = new Map([...box.children].map(c => [c.dataset.id, c]));
   const keep = new Set(ts.map(t => t.id));
   for (const [id, el] of existing) if (!keep.has(id)) {
@@ -1965,13 +2138,15 @@ function placeCards(box, ts) {                           // make `box` hold exac
     if (!el) el = buildCard(t);
     else {
       if (el.dataset.sig !== structSig(t)) {
-        if (isBusy(el)) { patchCard(el, t); }          // don't yank the card from under the user; retry later
+        const again = isBusy(el) && here && carries(el, t);       // open again, or parked, with words not sent: its buttons and badges are for what it was
+        if (isBusy(el) && !again) { if (here) newHead(el, t); patchCard(el, t); }          // don't yank the card from under the user; retry later
         else {
           const inIt = el.contains(document.activeElement), at = placeIn(el), n = buildCard(t);
+          if (again) carry(el, n);
           el.replaceWith(n); el = n;
           if (inIt) backToPlace(n, at);
         }
-      } else patchCard(el, t);
+      } else { if (here) newHead(el, t); patchCard(el, t); }
     }
     const cur = box.children[idx];
     if (cur !== el) box.insertBefore(el, cur || null);
@@ -2012,27 +2187,40 @@ function toNotice(id) {                                   // refused, because th
 }
 function isBusy(card) {                                  // the title has the focus from the moment they open a task: that is not busy
   const at = document.activeElement;
-  return (card.contains(at) && !at.matches('h3, .ap-moved, [data-back]')) || [...card.querySelectorAll('textarea')].some(ta => ta.value !== ta.dataset.saved)
-    || [...card.querySelectorAll('.q-own input')].some(x => x.value.trim() !== x.dataset.saved)
-    || uploading(card.dataset.id);
+  return (card.contains(at) && !at.matches('h3, .ap-moved, [data-back]')) || hasWords(card) || uploading(card.dataset.id);
+}
+// they are in one of its text boxes, or one of them holds words that are not saved or sent
+function hasWords(card) {
+  const at = document.activeElement;
+  return (card.contains(at) && at.matches('textarea, .q-own input') && !at.readOnly && !at.dataset.back) || unsaved(card);
+}
+function unsaved(card) {
+  return [...card.querySelectorAll('textarea')].some(ta => ta.value !== ta.dataset.saved)
+    || [...card.querySelectorAll('.q-own input')].some(x => x.value.trim() !== x.dataset.saved);
 }
 
+// Step i is ticked, and still the step this was drawn for: not the tick of another one that is at its place now. By its words, as the board keeps
+// a tick when only the link or the value changed. On air two steps can read the same once they are masked, so there by the mark of the whole step.
+function tickKey(s) { return streamOn ? s.rev : s.text; }
+function tickOf(t, i, key) { return t.steps_done.includes(i) && !!t.steps[i] && tickKey(t.steps[i]) === key; }
 function patchCard(card, t) {
+  card.querySelectorAll('[data-parked], [name=parked]').forEach(x => { x.hidden = t.status !== 'waiting' || ('parked' in x.dataset && x.dataset.parked !== t.waiting_on); });       // drawn while it was parked, and kept since
   card.querySelectorAll('input[data-index]').forEach(cb => {
     if (cb.dataset.busy) return;
-    const want = t.steps_done.includes(+cb.dataset.index);
+    const want = tickOf(t, +cb.dataset.index, cb._key);
     if (cb.checked !== want) { cb.checked = want; cb.closest('li').classList.toggle('is-done', want); }
   });
   card.querySelectorAll('.choices').forEach(g => {
     if (g.dataset.busy) return;
-    const i = +g.dataset.index, picked = pickedIdx(t, i);
+    const li = g.closest('li'), own = li.querySelector('.q-own input');
+    // while they type, the question stays as they saw it; what is at its place now may be another one, or a text to approve, and its answer is not for here
+    const i = +g.dataset.index, same = !!t.steps[i] && own._sig === JSON.stringify(seenOf(t.steps[i])), picked = same ? pickedIdx(t, i) : [];
     g.querySelectorAll('.choice').forEach(b => b.setAttribute('aria-pressed', String(picked.includes(+b.dataset.ci))));
-    const li = g.closest('li'), done = t.steps_done.includes(i);
-    const own = li.querySelector('.q-own input'), ownVal = ownText(t, i);
-    if (own && document.activeElement !== own && own.value === own.dataset.saved && own.dataset.saved !== ownVal) {
+    const done = same && t.steps_done.includes(i), ownVal = same ? ownText(t, i) : '';
+    if (document.activeElement !== own && own.value === own.dataset.saved && own.dataset.saved !== ownVal) {
       own.value = ownVal; own.dataset.saved = ownVal;
     }
-    if (own) own.closest('.q-own').classList.toggle('has-own', !!own.dataset.saved);
+    own.closest('.q-own').classList.toggle('has-own', !!own.dataset.saved);
     li.classList.toggle('is-done', done);
     const m = li.querySelector('.q-mark'); if (m) m.textContent = done ? '\u2713' : '?';
   });
@@ -2449,12 +2637,14 @@ function moveChat(t, card) {
         : [...crypto.getRandomValues(new Uint8Array(6))].map(x => x.toString(16).padStart(2, '0')).join('');
       b._move = { text, nonce };
       if (text) keepDraft(ckey, text, { move: nonce });
+      if (closes) theirMove.set(id, 'any');
       const r = await api('/api/tasks/' + id + '/to-ask', { text, nonce, upto: (cur.thread || []).reduce((n, m) => Math.max(n, m.seq), 0) });
       const kept = drafts.get(ckey), now_ = (liveCard(id) || card).querySelector('.chat textarea');
       if (kept && kept.move === nonce) keepDraft(ckey, '');
       if (now_ && now_.value.trim() === text) now_.value = '';
+      if (closes) dropSaid(liveCard(id) || card, id);
       location.href = '/x/ask/' + r.ask;
-    } catch (e) { say('Not moved: ' + e.message); if (e.code === 'ChatMoved') load().catch(() => {}); }
+    } catch (e) { theirMove.delete(id); say('Not moved: ' + e.message); if (e.code === 'ChatMoved') load().catch(() => {}); }
     finally { moving.delete(id); lockChat(id); }
   });
   if (moving.has(id)) { b.disabled = true; b.textContent = 'Moving\u2026'; }
@@ -2468,26 +2658,130 @@ function unanswered(cur) {
 }
 function noAnswer(blank) { return blank.length === 1 ? 'Step ' + (blank[0] + 1) + ' has' : 'Steps ' + blank.map(i => i + 1).join(', ') + ' have'; }
 function undoAsked(t) { const m = (t.thread || []).slice(-1)[0]; return t.kind === 'notice' && !!m && m.kind === 'message' && m.text === UNDO && !(m.status || {}).answered; }   // answered: a reply, or the agent confirmed it (handled)
-function buildCard(t) {
+const isBoards = t => (t.key || '').startsWith('ftask/make-it-yours/');      // a change to this board: decided with its own buttons
+const onOffer = t => !streamOn && yours.ask && yours.ask.task === t.id && !CLOSED.includes(t.status);
+const waitsOn = t => t.status === 'waiting' && t.waiting_on ? h('p', { class: 'banner', dataset: { parked: t.waiting_on } }, h('b', null, 'Waiting on: '), t.waiting_on) : null;
+function badgesOf(t, card) {
   const id = t.id;
-  const card = h('article', { class: 'card status-' + t.status, 'aria-labelledby': 'title-' + id, dataset: { id, sig: structSig(t), stream: streamOn ? '1' : '0' } });
-  const main = h('div', { class: 'c-main' }), side = h('div', { class: 'c-side' });   // two columns on the full page
-  const pchip = h('span', { class: 'pchip' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), t.project);
-  pchip.firstChild.style.setProperty('--hue', hue(t.project));
   const badges = h('span', { class: 'badges' });
   if (t.status === 'done' || t.status === 'cancelled') badges.append(h('span', { class: 'badge st' }, t.status === 'done' ? 'Done' : 'Cancelled'));
   if (t.status === 'open' && t.priority <= 10) badges.append(h('span', { class: 'badge urgent' }, 'Urgent'));
   if (t.status === 'waiting' && dueDate(t)) {
     const d = dueDate(t), today = new Date().toISOString().slice(0, 10);
-    badges.append(h('span', { class: 'badge' + (d <= today ? ' due' : '') }, d < today ? 'Due since ' + d : d === today ? 'Due today' : 'From ' + d));
+    badges.append(h('span', { class: 'badge' + (d <= today ? ' due' : ''), dataset: { parked: t.waiting_on } }, d < today ? 'Due since ' + d : d === today ? 'Due today' : 'From ' + d));
   }
   if (t.minutes != null) badges.append(h('span', { class: 'badge' }, '~' + t.minutes + ' min'));
-  const boards = (t.key || '').startsWith('ftask/make-it-yours/');      // a change to this board: decided with its own buttons
-  if (stepCount(t) && !boards) badges.append(h('span', { class: 'badge progress' }, doneCount(t) + ' of ' + stepCount(t) + (stepCount(t) === 1 ? ' step' : ' steps')));
+  if (stepCount(t) && !isBoards(t)) badges.append(h('span', { class: 'badge progress' }, doneCount(t) + ' of ' + stepCount(t) + (stepCount(t) === 1 ? ' step' : ' steps')));
   if (openDays(t) >= 7) badges.append(h('span', { class: 'badge due', title: 'Added ' + new Date(t.created_at).toLocaleDateString() }, 'Open ' + openDays(t) + ' days'));
   const newReply = h('button', { type: 'button', class: 'badge reply-new', hidden: true });
   newReply.addEventListener('click', () => { markRead(id, false); const c = card.querySelector('.chat textarea'); if (c) c.focus(); });
   badges.append(newReply);
+  return badges;
+}
+function actionsOf(t, card) {
+  const id = t.id, boards = isBoards(t), offer = onOffer(t);
+  const actions = h('div', { class: 'actions' });
+  const why = h('p', { class: 'save-state err not-closed', role: 'status', hidden: true });    // beside the button that was pressed, never over it
+  const said = notClosed.get(id);
+  if (said && Date.now() - said.at < 60000) { why.textContent = said.text; why.hidden = false; }
+  const unsent = async (b, label) => {                    // true: their words are not all sent, and the card says which
+    why.hidden = true; notClosed.delete(id); b.disabled = true; b.textContent = 'Saving\u2026';
+    const left = await unsentWords(card, id).finally(() => { b.disabled = false; b.textContent = label; });
+    if (!left) return false;                               // the card may have been drawn again meanwhile, and may be again: buildCard reads notClosed
+    notClosed.set(id, { text: 'Not closed yet: ' + left[1] + '.', at: Date.now() });
+    const p = (liveCard(id) || card).querySelector('.not-closed');
+    p.textContent = notClosed.get(id).text; p.hidden = false;
+    if (left[0]) left[0].focus();
+    return true;
+  };
+  const act = (label, cls, status, confirmMsg) => {
+    const b = h('button', { type: 'button', class: 'btn ' + cls }, label);
+    b.setAttribute('aria-label', label + ': ' + t.title);
+    // Pressing takes the focus from the box being typed in, which saves it, and the line under that box may get shorter: the button
+    // would move away between press and release and the click would be lost. So the box lets go at the click, not at the press.
+    b.addEventListener('mousedown', e => { if (e.button === 0) e.preventDefault(); });
+    b.addEventListener('click', async () => {
+      const box = document.activeElement, keys = byKeys(b);
+      if (box && box !== b && card.contains(box)) box.blur();
+      const stay = status !== 'open' && await unsent(b, label);
+      if (keys) handBack(b);                             // it was off while the last words were saved
+      if (stay) return;
+      if (confirmMsg && !window.confirm(confirmMsg)) return;
+      if (status === 'done') {                            // pressing Done sends the task to the agent: catch unanswered questions
+        const cur = state.tasks.find(x => x.id === id) || t;
+        const blank = unanswered(cur);
+        if (blank.length && !window.confirm(noAnswer(blank) +
+          ' no answer yet. Mark done anyway? The agent will see ' + (blank.length === 1 ? 'it' : 'them') + ' unanswered.')) {
+          notClosed.set(id, { text: 'Not done yet: ' + noAnswer(blank).replace(/^S/, 's') + ' no answer. Answer above, then press Mark done.', at: Date.now() });
+          const p = (liveCard(id) || card).querySelector('.not-closed');   // a browser that shows no such box says no by itself
+          p.textContent = notClosed.get(id).text; p.hidden = false;
+          return;
+        }
+      }
+      setStatus(card, id, status, label, b);
+    });
+    return b;
+  };
+  if (offer) {
+    const pid = yours.ask.id, b = (label, cls, fn) => { const x = h('button', { type: 'button', class: 'btn ' + cls }, label); x.addEventListener('mousedown', e => { if (e.button === 0) e.preventDefault(); }); x.addEventListener('click', () => fn(x)); return x; };
+    const say = (label, what) => b(label, '', async x => { if (!await unsent(x, label)) decideYours(what, x, pid); });
+    actions.append(b('Preview', 'primary', startPreview), say('Use it', 'use'), say('Leave as is', 'leave'));
+  }
+  else if (boards && !CLOSED.includes(t.status)) { if (!streamOn) actions.append(act('Cancel task', 'quiet', 'cancelled')); }
+  else if (t.status === 'open') actions.append(act('Mark done', 'primary', 'done'), act('Cancel task', 'quiet', 'cancelled', 'Cancel this task? The agent will see it as cancelled.'));
+  else if (t.status === 'waiting') actions.append(act('Mark done', 'primary', 'done'), Object.assign(act('Move to To do', '', 'open'), { name: 'parked' }), act('Cancel task', 'quiet', 'cancelled', 'Cancel this task? The agent will see it as cancelled.'));
+  else if (t.kind === 'notice' && t.status === 'done') {   // done for them (default and proceed): one tap undoes it
+    const u = h('button', { type: 'button', class: 'btn primary' }, 'Undo this');
+    u.setAttribute('aria-label', 'Undo this: ' + t.title);
+    if (undoAsked(t)) { u.disabled = true; u.textContent = 'Undo asked'; u.setAttribute('aria-label', 'Undo asked: ' + t.title); }
+    u.addEventListener('click', async () => {
+      const keys = byKeys(u);
+      u.disabled = true;
+      try { await api('/api/tasks/' + id + '/message', { text: UNDO }); toast('Sent: the agent will undo it and tell you here.'); await load(); if (keys && liveCard(id)) handBack(liveCard(id).querySelector('h3')); }
+      catch (e) { u.disabled = false; if (keys) handBack(u); toast('Not sent: ' + e.message); }
+    });
+    actions.append(u);
+  }
+  else if (!boards) actions.append(act('Reopen', 'primary', 'open'));
+  actions.append(why);
+  return actions;
+}
+function footOf(t) {
+  const foot = h('p', { class: 'foot' }, 'Added ', timeEl(t.created_at), t.created_by ? ' by ' + t.created_by : '');
+  if (t.done_at) foot.append(' · ' + (t.status === 'cancelled' ? 'cancelled ' : 'done '), timeEl(t.done_at));
+  foot.append(' · ID ', h('code', null, t.id));
+  if (t.key) foot.append(' · key ', h('code', null, t.key));
+  return foot;
+}
+// The task has another status than its card was drawn for, and words on it that cannot come along keep that card: what says the status, and
+// the buttons for it, are changed on it.
+function headFor(t) { return t.status + '|' + (t.waiting_on || ''); }
+// The button that has the focus is about to be replaced: the focus goes to the one that says the same there, else to the title. Never on to
+// another button: their next Enter would press it.
+function placeOn(card, sel) { const a = document.activeElement, part = card.contains(a) && a.closest(sel); return part ? { sel, text: a.disabled ? null : a.textContent } : null; }
+function putBack(card, at) {
+  if (!at) return;
+  const b = [...card.querySelectorAll(at.sel)].flatMap(x => [...x.querySelectorAll('button')]).find(x => x.textContent === at.text && !x.disabled && x.checkVisibility());
+  (b || card.querySelector('h3.title')).focus({ preventScroll: true });
+}
+function newHead(card, t) {
+  if (card.dataset.head === headFor(t)) return;
+  const old = card.querySelector('.actions'), at = placeOn(card, '.actions, .badges, .to-ask'), n = actionsOf(t, card), w = waitsOn(t);
+  card.dataset.head = headFor(t);
+  card.querySelector('.badges').replaceWith(badgesOf(t, card)); card.querySelector('.foot').replaceWith(footOf(t)); old.replaceWith(n);
+  card.querySelectorAll('.c-main > .banner[data-parked]').forEach(x => x.remove());
+  if (w) [...card.querySelectorAll('.c-main > .title, .c-main > .why')].pop().after(w);
+  const mv = card.querySelector('.to-ask'); if (mv && !moving.has(t.id)) mv.replaceWith(moveChat(t, card));      // an open task is closed by it, and it says so
+  putBack(card, at);
+}
+function buildCard(t) {
+  const id = t.id;
+  const card = h('article', { class: 'card status-' + t.status, 'aria-labelledby': 'title-' + id, dataset: { id, sig: structSig(t), head: headFor(t), stream: streamOn ? '1' : '0' } });
+  card._steps = stepsSig(t);
+  const main = h('div', { class: 'c-main' }), side = h('div', { class: 'c-side' });   // two columns on the full page
+  const pchip = h('span', { class: 'pchip' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), t.project);
+  pchip.firstChild.style.setProperty('--hue', hue(t.project));
+  const badges = badgesOf(t, card), boards = isBoards(t);
   const who = h('span', { class: 'who' }, pchip);          // the project label, then a quiet chip each for the line and the kind (only when set)
   const lineLabel = t.line_group || t.line;                // no second chip when it would only repeat the project label
   if (t.line && String(lineLabel).toLowerCase() !== String(t.project || '').toLowerCase()) who.append(h('span', { class: 'qchip', title: 'Product line: ' + t.line }, lineLabel));
@@ -2499,11 +2793,11 @@ function buildCard(t) {
   if (t.kind === 'notice') main.append(h('p', { class: 'why' }, h('strong', {}, 'Done for you. '), 'Nothing to do unless you want it undone.'));
   if (t.why) main.append(h('p', { class: 'why' }, t.why));
   if (t.tried) main.append(h('p', { class: 'why tried' }, h('strong', {}, 'What the agent tried: '), t.tried));
-  if (t.status === 'waiting' && t.waiting_on) main.append(h('p', { class: 'banner' }, h('b', null, 'Waiting on: '), t.waiting_on));
+  if (waitsOn(t)) main.append(waitsOn(t));
 
   keepLeft(t); draftsLeft(t);
   for (const g of goneOf(id)) main.append(goneEl('div', id, g));
-  const offer = !streamOn && yours.ask && yours.ask.task === id && (t.status === 'open' || t.status === 'waiting');   // a change to this board
+  const offer = onOffer(t);
   if (boards) card.dataset.yours = '1';
   if (offer) main.append(yoursPanel());
   else if (boards && !CLOSED.includes(t.status)) main.append(h('p', { class: 'banner' }, streamOn ? 'Switch streaming mode off to see this change and decide.' : 'This change is no longer on offer. Ask your agent to propose it again.'));
@@ -2522,13 +2816,14 @@ function buildCard(t) {
   if (filesSec && t.upload) side.append(filesSec);         // the agent asked for a file: it comes first
 
   // chat with the agent that owns the task: the message reaches it at once, its replies show here
-  if (open || (t.thread || []).length) {
+  const writes = open || leftId === id || drafts.has(draftKey(id, 'chat'));      // closed under them: what they typed can still be sent
+  if (writes || (t.thread || []).length) {
     const cid = 'chat-' + id;
     const chat = h('section', { class: 'chat', 'aria-labelledby': cid + '-h' },
-      h('h4', { id: cid + '-h' }, open ? 'Message the agent' : 'Messages', t.created_by ? h('span', { class: 'who' }, ' (' + t.created_by + ')') : null, readTag()),
+      h('h4', { id: cid + '-h' }, writes ? 'Message the agent' : 'Messages', t.created_by ? h('span', { class: 'who' }, ' (' + t.created_by + ')') : null, readTag()),
       h('ol', { class: 'thread', role: 'log', 'aria-label': 'Messages on this task', hidden: true }),
       h('p', { class: 'act', hidden: true }, h('i', { 'aria-hidden': 'true' }), h('span')));
-    if (open && !t.moved_to) {
+    if (writes && !t.moved_to) {
       const cta = h('textarea', { id: cid, rows: '2', placeholder: 'Type a message', 'aria-label': 'Message to the agent', 'aria-describedby': cid + '-s' });
       cta.dataset.saved = '';
       const send = h('button', { type: 'button', class: 'btn primary' }, 'Send');
@@ -2687,76 +2982,7 @@ function buildCard(t) {
 
   if (filesSec && !t.upload) side.append(filesSec);
 
-  // actions
-  const actions = h('div', { class: 'actions' });
-  const why = h('p', { class: 'save-state err not-closed', role: 'status', hidden: true });    // beside the button that was pressed, never over it
-  const said = notClosed.get(id);
-  if (said && Date.now() - said.at < 60000) { why.textContent = said.text; why.hidden = false; }
-  const unsent = async (b, label) => {                    // true: their words are not all sent, and the card says which
-    why.hidden = true; notClosed.delete(id); b.disabled = true; b.textContent = 'Saving\u2026';
-    const left = await unsentWords(card, id).finally(() => { b.disabled = false; b.textContent = label; });
-    if (!left) return false;                               // the card may have been drawn again meanwhile, and may be again: buildCard reads notClosed
-    notClosed.set(id, { text: 'Not closed yet: ' + left[1] + '.', at: Date.now() });
-    const p = (liveCard(id) || card).querySelector('.not-closed');
-    p.textContent = notClosed.get(id).text; p.hidden = false;
-    if (left[0]) left[0].focus();
-    return true;
-  };
-  const act = (label, cls, status, confirmMsg) => {
-    const b = h('button', { type: 'button', class: 'btn ' + cls }, label);
-    b.setAttribute('aria-label', label + ': ' + t.title);
-    // Pressing takes the focus from the box being typed in, which saves it, and the line under that box may get shorter: the button
-    // would move away between press and release and the click would be lost. So the box lets go at the click, not at the press.
-    b.addEventListener('mousedown', e => { if (e.button === 0) e.preventDefault(); });
-    b.addEventListener('click', async () => {
-      const box = document.activeElement, keys = byKeys(b);
-      if (box && box !== b && card.contains(box)) box.blur();
-      const stay = status !== 'open' && await unsent(b, label);
-      if (keys) handBack(b);                             // it was off while the last words were saved
-      if (stay) return;
-      if (confirmMsg && !window.confirm(confirmMsg)) return;
-      if (status === 'done') {                            // pressing Done sends the task to the agent: catch unanswered questions
-        const cur = state.tasks.find(x => x.id === id) || t;
-        const blank = unanswered(cur);
-        if (blank.length && !window.confirm(noAnswer(blank) +
-          ' no answer yet. Mark done anyway? The agent will see ' + (blank.length === 1 ? 'it' : 'them') + ' unanswered.')) {
-          notClosed.set(id, { text: 'Not done yet: ' + noAnswer(blank).replace(/^S/, 's') + ' no answer. Answer above, then press Mark done.', at: Date.now() });
-          const p = (liveCard(id) || card).querySelector('.not-closed');   // a browser that shows no such box says no by itself
-          p.textContent = notClosed.get(id).text; p.hidden = false;
-          return;
-        }
-      }
-      setStatus(card, id, status, label, b);
-    });
-    return b;
-  };
-  if (offer) {
-    const pid = yours.ask.id, b = (label, cls, fn) => { const x = h('button', { type: 'button', class: 'btn ' + cls }, label); x.addEventListener('mousedown', e => { if (e.button === 0) e.preventDefault(); }); x.addEventListener('click', () => fn(x)); return x; };
-    const say = (label, what) => b(label, '', async x => { if (!await unsent(x, label)) decideYours(what, x, pid); });
-    actions.append(b('Preview', 'primary', startPreview), say('Use it', 'use'), say('Leave as is', 'leave'));
-  }
-  else if (boards && !CLOSED.includes(t.status)) { if (!streamOn) actions.append(act('Cancel task', 'quiet', 'cancelled')); }
-  else if (t.status === 'open') actions.append(act('Mark done', 'primary', 'done'), act('Cancel task', 'quiet', 'cancelled', 'Cancel this task? The agent will see it as cancelled.'));
-  else if (t.status === 'waiting') actions.append(act('Mark done', 'primary', 'done'), act('Move to To do', '', 'open'), act('Cancel task', 'quiet', 'cancelled', 'Cancel this task? The agent will see it as cancelled.'));
-  else if (t.kind === 'notice' && t.status === 'done') {   // done for them (default and proceed): one tap undoes it
-    const u = h('button', { type: 'button', class: 'btn primary' }, 'Undo this');
-    u.setAttribute('aria-label', 'Undo this: ' + t.title);
-    if (undoAsked(t)) { u.disabled = true; u.textContent = 'Undo asked'; u.setAttribute('aria-label', 'Undo asked: ' + t.title); }
-    u.addEventListener('click', async () => {
-      const keys = byKeys(u);
-      u.disabled = true;
-      try { await api('/api/tasks/' + id + '/message', { text: UNDO }); toast('Sent: the agent will undo it and tell you here.'); await load(); if (keys && liveCard(id)) handBack(liveCard(id).querySelector('h3')); }
-      catch (e) { u.disabled = false; if (keys) handBack(u); toast('Not sent: ' + e.message); }
-    });
-    actions.append(u);
-  }
-  else if (!boards) actions.append(act('Reopen', 'primary', 'open'));
-  actions.append(why);
-
-  const foot = h('p', { class: 'foot' }, 'Added ', timeEl(t.created_at), t.created_by ? ' by ' + t.created_by : '');
-  if (t.done_at) foot.append(' · ' + (t.status === 'cancelled' ? 'cancelled ' : 'done '), timeEl(t.done_at));
-  foot.append(' · ID ', h('code', null, t.id));
-  if (t.key) foot.append(' · key ', h('code', null, t.key));
+  const actions = actionsOf(t, card), foot = footOf(t);
   side.append(foot);
   card.append(main, side, actions);   // the actions belong to the whole card, so they stay pinned while any of it is on screen
   patchChat(card, t);
@@ -2805,7 +3031,7 @@ function patchChat(card, t) {
   const ae = document.activeElement;                      // they are typing in this chat right now: a new reply is seen at once
   if (unread && lookingOn() && ae && ae.matches && ae.matches('.chat textarea') && card.contains(ae)) markRead(t.id, true);
   let mv = card.querySelector('.to-ask');
-  if (mv && t.moved_to && card.querySelector('.chat-row')) {   // moved in another tab, and unsent words kept this card from being drawn again
+  if (mv && t.moved_to && card.querySelector('.chat-row') && !notKept(card, t.id)) {   // moved in another tab, and unsent words kept this card from being drawn again
     card.querySelectorAll('.chat .chat-row, .chat .note-foot').forEach(x => x.remove());
     mv.replaceWith(mv = moveChat(t, card));
   }
@@ -2922,7 +3148,7 @@ function briefEl(t, s, i) {
 function plainStep(t, s, i) {
   const cid = 's-' + t.id + '-' + i;
   const cb = h('input', { type: 'checkbox', id: cid, dataset: { index: i } });
-  cb.checked = t.steps_done.includes(i);
+  cb.checked = t.steps_done.includes(i); cb._key = tickKey(s);
   cb.addEventListener('change', () => toggleStep(t.id, i, cb, s));
   return h('li', { class: cb.checked ? 'is-done' : '' },
     h('div', { class: 'step-main' }, cb, h('label', { for: cid, class: 'step-text' }, s.text)),
@@ -2941,11 +3167,11 @@ function questionStep(t, s, i, draft) {
   const own = h('input', { type: 'text', id: ownId, maxlength: '2000', autocomplete: 'off', placeholder: s.multi ? 'Add your own' : 'Or type your own' });
   own.value = ownText(t, i); own.dataset.saved = own.value;
   // words put back for the question as it was are kept in the tab, like an edited text, until they are sent, changed or emptied
-  const dkey = draftKey(t.id, 'own:' + i), sig = JSON.stringify(seenOf(s)), earlier = drafts.get(dkey);
+  const dkey = draftKey(t.id, 'own:' + i), sig = JSON.stringify(seenOf(s)), earlier = (!CLOSED.includes(t.status) || !(own.value || picked.length)) && drafts.get(dkey);      // once closed, never over an answer that is stored
   if (draft) keepDraft(dkey, draft, { sig });
-  else if (earlier && earlier.sig === sig && (t.status === 'open' || t.status === 'waiting')) draft = earlier.text;
+  else if (earlier && earlier.sig === sig) draft = earlier.text;
   if (draft) own.value = draft;
-  own._held = !!draft;                                    // written for the question as it was: only Enter or an edit makes it the answer to this one
+  own._sig = sig; own._held = !!draft;                                    // written for the question as it was: only Enter or an edit makes it the answer to this one
   const ownState = h('span', { class: 'save-state', role: 'status' }, draft ? 'Unsaved: press Enter to send it' : '');
   s.choices.forEach((c, ci) => {
     const b = h('button', { type: 'button', class: 'choice', 'aria-pressed': String(picked.includes(ci)), dataset: { ci } }, c);
@@ -3013,10 +3239,10 @@ function noteShown(id, i, s) {
   const other = !!last && last.sig !== sig, twin = shownSteps.get((streamOn ? '' : 'air:') + id + ':' + i);   // twin: the same place in the other mode
   const fresh = other || (!last && shownCards.has((streamOn ? 'air:' : '') + id));   // also at a place that had no such step: steps were added or removed
   const until = fresh ? performance.now() + SETTLE : Math.max((last && last.until) || 0, (twin && twin.until) || 0);
-  const now = { sig, changed: other || !!(last && last.changed), kept: (last && last.kept) || '', until };
+  const now = { sig, changed: other || !!(last && last.changed), kept: (last && last.kept) || '', parts: (last && last.parts) || [], until };      // `parts`: the words in `kept`, each with the text they were written for
   shownSteps.set(key, now);
   shownAt.set(id + '|' + sig, i);
-  const it = { get now() { return shownSteps.get(key); }, get rest() { return Math.max(0, it.now.until - performance.now()); }, done: () => { if (!streamOn) letGo(id, it.now.kept); it.now.changed = false; it.now.kept = ''; } };
+  const it = { get now() { return shownSteps.get(key); }, get rest() { return Math.max(0, it.now.until - performance.now()); }, done: () => { if (!streamOn) letParts(id, it.now); it.now.changed = false; it.now.kept = ''; it.now.parts = []; } };
   return it;                                               // `now`: also after the card was drawn again
 }
 function keptEl(text) { return text ? [' What you wrote for the earlier version:', h('pre', null, text)] : null; }
@@ -3042,29 +3268,34 @@ function sameKind(s, old) { return !!s && !!s.approve === !!old.approve && !s.ap
 function redrawStep(li, t, i, old, draft) {
   const s = (t.steps || [])[i];
   if (!li.parentNode || !sameKind(s, old)) return false;
+  const was = drafts.get(draftKey(t.id, 'ap:' + i));
+  if (draft && (heldWords(t, draft, JSON.stringify(seenOf(old)), was && was.text === draft ? was.from : undefined) || inText(t, draft, JSON.stringify(seenOf(old))))) draft = null;            // the step it belongs to shows what they approved by itself
+  if (!draft) resettle(t);
   const sigOf = x => JSON.stringify(seenOf(x)), at = shownAt.get(t.id + '|' + sigOf(s));
   // another step came to this place: it was at another place before, or the one they wrote for is still in the list elsewhere
   const other = (at !== undefined && at !== i) || t.steps.some((x, k) => k !== i && sigOf(x) === sigOf(old));
   if (draft && (streamOn || other || !['text', 'to', 'subject'].every(k => s[k] === old[k]))) {   // on air the page cannot tell: beside it
-    const now = noteShown(t.id, i, s).now; now.kept = words(now.kept, draft); if (!streamOn) keepBeside(t.id, draft); draft = null;
+    const now = noteShown(t.id, i, s).now, own = streamOn ? undefined : hadApproved(t.id, draft, i, sigOf(old)); now.kept = words(now.kept, draft); now.parts = [...now.parts, { text: draft, of: sigOf(old), at: i, own }]; if (!streamOn) keepBeside(t.id, draft, { of: sigOf(old), at: i, own }); draft = null;
     shownSteps.get(shownKey(t.id, i)).sig = '';                 // still new on the screen
   }
   const had = li.contains(document.activeElement), n = s.approve ? approveStep(t, s, i, draft) : questionStep(t, s, i, draft);
-  li.replaceWith(n);
-  const note = had && n.querySelector('.ap-moved');         // they were in this step: on to the line that says it changed, not to the top of the page
+  li.replaceWith(n); unusedLeft(t, n.closest('.steps'));
+  const note = had && [...n.querySelectorAll('.ap-moved')].find(x => x.checkVisibility());         // they were in this step: on to the line that says it changed, not to the top of the page
   if (note) { note.tabIndex = -1; note.focus({ preventScroll: true }); }
   return true;
 }
 // The step they were on is gone, or is another kind of step now, so there is no box to put their words back in. A notice with
 // those words is shown above the new steps until they dismiss it. While they have something else unsaved on the card, or are in
 // a text box, the card is not drawn again yet (isBusy): the notice takes the old step's place until then.
-const goneSteps = new Map();                                // task -> [{ draft, air, changed }]
+// `sig`: the text they wrote the words for (asks the server whether they were sent); `of`: the same, only to leave alike words for somebody else alone; `own`: they had approved them; `at`: the place they were written at.
+const goneSteps = new Map();                                // task -> [{ draft, air, changed, put, own, sig, of, since, key }]
 // On air only what was written on air is shown; what was written there is also there in normal mode.
 function goneOf(id) { return (goneSteps.get(id) || []).filter(g => g.air || !streamOn); }
 function addGone(id, g, air = streamOn) {
   g.air = air; goneSteps.set(id, [...(goneSteps.get(id) || []), g]);
-  if (!g.draft || air || g.key) return;
-  g.key = keepBeside(id, g.draft);                         // from here on the notice keeps them
+  if (!g.draft || air) return;
+  if (!g.key) g.key = keepBeside(id, g.draft, g);                         // from here on the notice keeps them
+  if (g.sig) dropSent(id, g.draft, g.sig, (drafts.get(g.key) || g).since, null, g);
 }
 // Words shown beside a changed step (shownSteps) whose step has now gone, or was on air and is not any more: a notice has them.
 function keepLeft(t) {
@@ -3072,19 +3303,23 @@ function keepLeft(t) {
     const air = key.startsWith('air:'), [id, i] = (air ? key.slice(4) : key).split(':'), s = t.steps[+i];
     if (id !== t.id || !x.kept || (streamOn && !air)) continue;
     if (air === streamOn && s && (s.approve || (s.choices || []).length)) continue;
-    addGone(id, { draft: x.kept, changed: !!s && (!!s.approve || !!(s.choices || []).length) }, air); x.kept = '';
+    if (!air) letParts(id, x);
+    addGone(id, { draft: x.kept, changed: !!s && (!!s.approve || !!(s.choices || []).length), ...lastOf(x) }, air); x.kept = ''; x.parts = [];
   }
+}
+function showGone(g) { g.asking = false; if (g.el) g.el.hidden = false; }      // the board does not know these words as sent, or has not said so in time
+function dismissGone(id, g) {
+  const left = (goneSteps.get(id) || []).filter(x => x !== g);
+  if (left.length) goneSteps.set(id, left); else goneSteps.delete(id);
+  if (g.key) keepDraft(g.key, '');
+  if (g.el) g.el.remove();
 }
 function goneEl(tag, id, g) {
   const ok = h('button', { type: 'button', class: 'btn quiet small' }, 'Dismiss');
-  const el = h(tag, { class: 'banner ap-moved step-gone', role: 'status' }, 'The agent ' + (g.changed ? 'changed' : 'replaced or removed') + ' the step you were on. Nothing was saved.',
-    g.draft ? [' What you wrote:', h('pre', null, g.draft)] : null, ok);
-  ok.addEventListener('click', () => {
-    const left = (goneSteps.get(id) || []).filter(x => x !== g);
-    if (left.length) goneSteps.set(id, left); else goneSteps.delete(id);
-    if (g.key) keepDraft(g.key, '');
-    el.remove();
-  });
+  const el = h(tag, { class: 'banner ap-moved step-gone', role: 'status' }, g.own ? 'You approved this for a text that has changed or gone. It is not approved now, and it is not in the box:' : g.put ? 'You wrote this for a text here. It is not approved, and it is not in the box:' : 'The agent ' + (g.changed ? 'changed' : 'replaced or removed') + ' the step you were on. Nothing was saved.',
+    g.draft ? [g.put || g.own ? null : ' What you wrote:', h('pre', null, g.draft)] : null, ok);
+  ok.addEventListener('click', () => dismissGone(id, g));
+  g.el = el; el.hidden = !!g.asking;
   return el;
 }
 function liveCard(id) { return $detailBody.querySelector('.card[data-id="' + CSS.escape(id) + '"]'); }
@@ -3097,7 +3332,7 @@ function addNotice(live, id, g) {                          // on a card that was
 // air is never shown on air. `live`: the card in front of them now, if there is one.
 function leaveNotice(id, g, air = streamOn, live = liveCard(id)) {
   addGone(id, g, air);
-  if (g.changed && !air) emptyBox(id, g.draft);            // the step is still there, so its new box may hold the same words
+  if (g.changed && !air) emptyBox(id, g.draft, g.sig || g.of, g.at);            // the step is still there, so its new box may hold the same words
   if (live && (air || !streamOn)) addNotice(live, id, g);
 }
 // The server refused a save because the step has changed (StepChanged; decide and answer): load the change and move their words on.
@@ -3109,35 +3344,65 @@ async function refused(e, { li, id, i, s, g, onAir, shown, unsent, task }) {
   const here = g === gen && (announce(e.message), await loadChanged(id, i, s));
   setTimeout(drawn, 0);                                    // right after the lines below, and the caller's
   const draft = unsent();
-  if (g !== gen) { keepWords(li, id, draft, onAir); return true; }
+  if (g !== gen) { keepWords(li, id, draft, onAir, s, i); return true; }
   if (!li.parentNode) return true;
   const t = here && task();
   if (!t) return false;
   movedOn(li, t, i, s, draft, shown);
   return true;
 }
+// The text they wrote these words for only moved: the card is drawn again, with their words in its box at the new place. False when
+// that would take something from them (they are in a text box, or something else is not kept or still being saved): the caller goes on.
+function onlyMoved(li, t, i, old, draft) {
+  const id = t.id, sig = JSON.stringify(seenOf(old)), to = streamOn || !draft ? -1 : movedTo(t, sig);
+  if (to < 0 || to === i) return false;
+  const kept = [...drafts].filter(([k]) => k.startsWith(id + ':ap:')), its = kept.filter(([, d]) => d.sig === sig), live = liveCard(id);
+  if (its.length !== 1 || its[0][1].text !== draft || (its[0][0] === draftKey(id, 'ap:' + to) && !li.isConnected)) return false;      // they wrote something else since, or a new card has them there already
+  if (!live) return true;                                  // its next card has them (resettle)
+  const at = document.activeElement, open = x => x.classList.contains('ap-text') ? x._busy() || (x.value !== x.dataset.saved && !kept.some(([, d]) => d.sig === x._sig && d.text === x.value)) : x.value !== x.dataset.saved;
+  if (uploading(id) || live.querySelector('[data-busy]') || (live.contains(at) && at.matches('textarea, .q-own input') && !at.readOnly)
+    || [...live.querySelectorAll('textarea')].some(open) || [...live.querySelectorAll('.q-own input')].some(x => x.value.trim() !== x.dataset.saved)) return false;
+  const inside = live.contains(at), step = inside && at.closest('.steps > li'), boxAt = step && step.querySelector('.ap-text'), n = boxAt ? movedTo(t, boxAt._sig) : -1;
+  const fresh = buildCard(t); live.replaceWith(fresh);
+  if (!inside) return true;
+  // they had gone on to another button meanwhile: back to the question of that step (never a button that decides), or to the same button below the steps
+  const box = n >= 0 && fresh.querySelector('#ap-' + id + '-' + n), back = step ? box && box.closest('li').querySelector('.q-text')
+    : [...fresh.querySelectorAll('button')].find(x => !x.closest('.steps') && x.textContent === at.textContent && x.checkVisibility());
+  if (back) handBack(back); else fresh.querySelector('h3').focus({ preventScroll: true });
+  return true;
+}
+// The step they wrote these words for is elsewhere on the card now, as it was, and their words went with it (resettle).
+function wentAlong(t, text, old, i) {
+  const sig = JSON.stringify(seenOf(old)), to = streamOn || !t ? -1 : movedTo(t, sig), d = drafts.get(draftKey((t || {}).id, 'ap:' + to));
+  return to >= 0 && to !== i && !!d && d.sig === sig && d.text === text;
+}
 // A click on a step that has changed meanwhile was refused: draw the step again, or say that it went. Once for a step: Enter
 // and leaving the box can both have sent the same words.
 function movedOn(li, t, i, old, draft, shown) {
   if (li._movedOn) return;
   li._movedOn = true;
+  if (onlyMoved(li, t, i, old, draft)) return;
   if (li.isConnected && redrawStep(li, t, i, old, draft)) return;
-  if (li.isConnected || !sameKind((t.steps || [])[i], old)) { stepGone(li, t, draft, shown); return; }
-  if (draft) leaveNotice(t.id, { draft, changed: true });  // they left the task meanwhile, and its new card shows the change itself
+  const same = sameKind((t.steps || [])[i], old), along = !!draft && wentAlong(t, draft, old, i);
+  if (along) { draft = null; if (!li.isConnected && (same || !shown.now.kept)) return; }      // the box has them, at their text's new place
+  if (li.isConnected || !same) { stepGone(li, t, draft, shown, old, i, along); return; }
+  if (draft) leaveNotice(t.id, { draft, changed: true, of: JSON.stringify(seenOf(old)), at: i, own: streamOn ? undefined : hadApproved(t.id, draft, i, JSON.stringify(seenOf(old))) });  // they left the task meanwhile, and its new card shows the change itself
 }
 // The mode was switched while a save ran that was then refused: that card is gone, so a notice keeps the words, in the mode
 // they were written in (`air`).
-function keepWords(li, id, draft, air) {
+function keepWords(li, id, draft, air, old, i) {
   if (!draft || li._movedOn) return;
   li._movedOn = true;
-  leaveNotice(id, { draft, changed: true }, air);
+  leaveNotice(id, { draft, changed: true, of: JSON.stringify(seenOf(old)), at: i, own: air ? undefined : hadApproved(id, draft, i, JSON.stringify(seenOf(old))) }, air);
 }
-function stepGone(li, t, draft, shown) {
+function stepGone(li, t, draft, shown, old, i, moved) {      // `moved`: the step is still there, at another place
   const id = t.id, card = li.closest('.card');
   const live = card && card.isConnected ? card : liveCard(id);
   const there = live && live !== card && [...live.querySelectorAll('.ap-moved pre')].some(p => p.textContent === shown.now.kept);
-  const g = { draft: words(there ? '' : shown.now.kept, draft) };   // `there`: the new step on the redrawn card shows them already
-  shown.now.kept = '';                                     // the notice has them now
+  const g = { draft: words(there ? '' : shown.now.kept, draft), ...(draft && old ? { of: JSON.stringify(seenOf(old)), at: i, own: !streamOn && (there || !shown.now.kept || lastOf(shown.now).own) ? hadApproved(id, draft, i, JSON.stringify(seenOf(old))) : undefined } : lastOf(shown.now)) };   // `there`: the new step on the redrawn card shows them already
+  if (moved && !g.draft) g.changed = true;
+  if (!there && !streamOn) letParts(id, shown.now);      // written for an earlier version of the step
+  shown.now.kept = ''; shown.now.parts = [];                // the notice has them now
   if (!live && !g.draft) return;                           // they have left the task and lost nothing
   if (live && live !== card && !g.draft && live.querySelector('.step-gone')) {   // a notice is there (keepLeft, or an earlier step's): no second one
     toast('The agent replaced or removed that step. Nothing was saved.'); return;
@@ -3161,39 +3426,217 @@ const DRAFTS_KEY = 'ftask_drafts';
 const drafts = (() => { try { return new Map(Object.entries(JSON.parse(sessionStorage.getItem(DRAFTS_KEY) || '{}'))); } catch (e) { return new Map(); } })();
 function draftKey(id, what) { return (streamOn ? 'air:' : '') + id + ':' + what; }
 function keepDraft(key, text, more) {
-  if ((text || (more && more.empty)) && !looksSecret(text)) drafts.set(key, { sig: '', ...more, text }); else if (!drafts.delete(key)) return;
+  const was = drafts.get(key), since = (more && more.since) || (was && was.text === text && was.since) || { after: state.version };      // the newest event this page had read when they wrote them (no clock), or { seq }: the decision they were in
+  const from = (more && more.from) || (was && was.text === text && was.from) || undefined;      // the decision whose words went back in the box, untouched since: the store has them
+  const own = more && more.own !== undefined ? more.own : (!!was && was.text === text && !forNext(was.sig, more && more.sig) && was.own) || undefined;      // they had approved these words once
+  if ((text || (more && more.empty)) && !looksSecret(text)) drafts.set(key, { sig: '', ...more, text, since, from, own }); else if (!drafts.delete(key)) return;
   try { drafts.size ? sessionStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(drafts))) : sessionStorage.removeItem(DRAFTS_KEY); } catch (e) {}
   markTyped();
 }
 // Words shown beside a step or in a notice are kept under a name of their own, so a new edit of that step does not replace them.
 function holds(whole, part) { return ('\n\n' + whole + '\n\n').includes('\n\n' + part + '\n\n'); }
-function letGo(id, whole) {                                  // these words are kept elsewhere now, or no longer needed
-  const shown = (goneSteps.get(id) || []).map(g => g.key);
-  for (const [k, d] of [...drafts]) if ((k.startsWith(id + ':ap:') || k.startsWith(id + ':own:') || (k.startsWith(id + ':gone:') && !shown.includes(k))) && holds(whole || '', d.text)) keepDraft(k, '');
+function placeOf(id, k, d) { return k.startsWith(id + ':ap:') ? +k.split(':')[2] : d.at; }      // where they wrote them, if that is known
+function notThese(id, of, at, k, d) { const p = placeOf(id, k, d); return (at !== undefined && p !== undefined && p !== at) || forOther(of, d.sig || d.of || d.whose); }      // the same words, but written at another place or for somebody else
+function besideStep(id, k, d) {                              // a changed step on the screen shows these very words beside it
+  return [...shownSteps].some(([key, x]) => {
+    if (!key.startsWith(id + ':') || !holds(x.kept || '', d.text)) return false;
+    const parts = x.parts.filter(p => holds(p.text, d.text));
+    const at = placeOf(id, k, d);                          // beside the step they wrote them at they are in sight, whoever that text was for: not twice
+    return !parts.length || parts.some(p => at !== undefined && p.at !== undefined ? p.at === at : !notThese(id, p.of, p.at, k, d));
+  });
 }
+function letGo(id, whole, of, at) {                          // these words are kept elsewhere now, or no longer needed. `of`: what they were written for; the same words for somebody else stay, and those kept beside a step at another place than `at`
+  const shown = (goneSteps.get(id) || []).map(g => g.key), t = state.tasks.find(x => x.id === id);
+  const apart = (k, d) => notThese(id, of, at, k, d) || (!!of && k.startsWith(id + ':ap:') && d.sig !== of && !!t && t.steps.some(s => s.approve && JSON.stringify(seenOf(s)) === d.sig));      // or for a text that is still there
+  for (const [k, d] of [...drafts]) if ((k.startsWith(id + ':ap:') || k.startsWith(id + ':own:') || (k.startsWith(id + ':gone:') && !shown.includes(k))) && holds(whole || '', d.text) && !apart(k, d)) keepDraft(k, '');
+}
+// They had approved these very words, for this text (`sig`, wherever it is now) or an earlier version of it at place `i`: not for another one with the same words.
+function hadApproved(id, text, i, sig) {
+  return [...drafts].some(([k, d]) => { const w = d.sig || d.whose || d.of;
+    return !!d.own && d.text === text && (k.startsWith(id + ':ap:') || k.startsWith(id + ':gone:')) && (w === sig || (placeOf(id, k, d) === i && !forNext(sig, w))); }) || undefined;
+}
+function letParts(id, x) { for (const p of x.parts) letGo(id, p.text, p.of, p.at); }      // `x`: see noteShown
+function lastOf(x) { const p = x.parts[x.parts.length - 1] || {}; return { of: p.of, at: p.at, own: (x.parts.length > 0 && x.parts.every(q => q.own)) || undefined }; }
 let keptNo = 0;
-function keepBeside(id, text) { letGo(id, text); const key = id + ':gone:' + Date.now() + '-' + (++keptNo); keepDraft(key, text, { changed: true }); return key; }
+function keepBeside(id, text, g = {}) { letGo(id, text, g.sig || g.of, g.at); const key = id + ':gone:' + Date.now() + '-' + (++keptNo); keepDraft(key, text, { changed: true, put: g.put, own: g.own, of: g.sig, whose: g.sig || g.of, at: g.at, since: g.since }); return key; }
 // An edit whose text the agent changed or removed while they were away goes in a notice above the steps, never into another text.
 // Notices are kept in the tab too, until they dismiss them.
+// Their edit of a text, when something else was decided: 'task:ap:step' -> { sig, text }. It goes back in the box once that text waits for a
+// decision again (sync), on whatever card and device it was undone. Kept in the tab, except what looks like a secret: only the page has that.
+const PUT_KEY = 'ftask_put_by';
+const unusedEdits = (() => { try { return new Map(Object.entries(JSON.parse(sessionStorage.getItem(PUT_KEY) || '{}'))); } catch (e) { return new Map(); } })();
+function putBy(key, u) {                                    // no u: let it go
+  if (u) unusedEdits.set(key, u); else if (!unusedEdits.delete(key)) return;
+  const kept = [...unusedEdits].filter(([, x]) => !looksSecret(x.text));
+  try { kept.length ? sessionStorage.setItem(PUT_KEY, JSON.stringify(Object.fromEntries(kept))) : sessionStorage.removeItem(PUT_KEY); } catch (e) {}
+}
+// The version of a text they approved themselves, when that approval stopped counting (the task was cancelled, an agent changed or moved the
+// step): the store keeps it in the stale note, never as an approval. `same`: it was for the text as it is now, so it goes back in the box,
+// once for this tab (backIn: they may take it out again). Otherwise the step shows it as approved for the earlier version.
+function approvedWords(t, i) { const a = streamOn ? null : approvalOf(t, i); return a && a.decision === 'stale' && a.words ? a : null; }
+// The agent has taken their words over: a box shows them as its text. `sig`: what they wrote them for; the same words for somebody else do not count.
+function sameKindOfMail(a, b) { return ['text', 'to', 'subject'].every(k => a[k] === b[k]); }
+function sameMailOf(a, b) { return sameKindOfMail(a, b) && a.link === b.link; }      // two replies may differ only in the thread they link to
+function forOther(sig, sig2) { const a = parsed(sig), b = parsed(sig2); return !!a.text && !!b.text && !sameMailOf(a, b); }
+function forNext(sig, sig2) { const a = parsed(sig), b = parsed(sig2); return !!a.text && !!b.text && !sameKindOfMail(a, b); }      // at one place: a new link alone does not make it another text (redrawStep)
+function parsed(sig) { try { return JSON.parse(sig) || {}; } catch (e) { return {}; } }
+function inText(t, text, sig) { const o = parsed(sig); return t.steps.some(s => s.approve && s.value === text && sameMailOf(s, o)); }
+// They were writing `d` while that version was withdrawn, or pressed Approve on it: it stays in the box of every new card, with that version beside it.
+function isOver(d, a) { return !!d && !!a && !!d.over && (d.over === true || d.over === a.seq); }
+// The step that shows these words as approved before. `sig` as in inText; `from`: the decision they came from, also when its step has another recipient or link now.
+function heldAt(t, text, sig, from) {
+  const o = parsed(sig), at = t.steps.map((s, i) => approvedWords(t, i)), own = at.findIndex(a => a && a.words === text && !!from && a.seq === from);
+  return own >= 0 ? own : at.findIndex((a, i) => a && a.words === text && sameMailOf(t.steps[i], o));
+}
+function heldWords(t, text, sig, from) { return heldAt(t, text, sig, from) >= 0; }
+// Their edits go with the text they were written for, wherever that is now, and all at once: two steps may have changed places. The place
+// alone never says whose words they are. A text of which only the send time changed still counts for what is in the box from their approved
+// version (the store says that it is the same text).
+function untimed(sig) { try { const o = JSON.parse(sig); delete o.not_before; return JSON.stringify(o); } catch (e) { return sig; } }
+function resettle(t) {
+  if (streamOn) return;
+  const sigs = t.steps.map(s => s.approve ? JSON.stringify(seenOf(s)) : null), moves = [], taken = new Set();
+  const mine = [...drafts].filter(([k]) => k.startsWith(t.id + ':ap:')).map(([key, d]) => ({ key, d, n: +key.split(':')[2] }));
+  for (const m of mine) if (sigs[m.n] === m.d.sig) taken.add(m.n);
+  for (const m of mine) {
+    if (sigs[m.n] === m.d.sig) continue;
+    const near = sigs.map((x, j) => j).filter(j => { const a = approvedWords(t, j); return sigs[j] && a && a.same && (isBack(t.id, a) || isOver(m.d, a)) && untimed(sigs[j]) === untimed(m.d.sig); });
+    const exact = movedTo(t, m.d.sig), to = exact >= 0 ? exact : near.includes(m.n) ? m.n : near.length === 1 ? near[0] : -1;
+    if (to >= 0 && !taken.has(to)) { taken.add(to); moves.push({ ...m, to }); }
+  }
+  for (const m of moves) keepDraft(m.key, '');
+  // an edit whose text went elsewhere or is gone still has its old place: it gets a notice, not the box
+  for (const m of moves) {
+    const at = draftKey(t.id, 'ap:' + m.to), other = drafts.get(at);
+    if (other && !heldWords(t, other.text, other.sig, other.from)) addGone(t.id, { draft: other.text, changed: true, own: other.own, at: m.to, sig: other.sig, since: other.since });
+    keepDraft(at, m.d.text, { sig: sigs[m.to], beside: m.d.beside, over: m.d.over, since: m.d.since, from: m.d.from, own: m.d.own });
+  }
+}
+const BACK_KEY = 'ftask_words_back';
+const backIn = (() => { try { return new Set(JSON.parse(sessionStorage.getItem(BACK_KEY) || '[]')); } catch (e) { return new Set(); } })();
+function isBack(id, a) { return backIn.has(id + ':' + a.seq); }
+// Their own version in the decision that showed last on this page: 'task:ap:step' -> { sig, text, seq }. Undone on another device while they
+// were on another task, it goes in the box of the new card (undoneAway). Kept in the tab, the newest 30, except what looks like a secret.
+const OWN_KEY = 'ftask_last_own';
+const lastOwn = (() => { try { return new Map(Object.entries(JSON.parse(sessionStorage.getItem(OWN_KEY) || '{}'))); } catch (e) { return new Map(); } })();
+function setOwn(key, w) {                                   // no w: let it go
+  const was = lastOwn.get(key);
+  if (w ? was && was.seq === w.seq && was.sig === w.sig : !was) return;
+  lastOwn.delete(key); if (w) lastOwn.set(key, w);
+  const kept = [...lastOwn].filter(([, x]) => !looksSecret(x.text)).slice(-30);
+  try { kept.length ? sessionStorage.setItem(OWN_KEY, JSON.stringify(Object.fromEntries(kept))) : sessionStorage.removeItem(OWN_KEY); } catch (e) {}
+}
+function undoneAway(t) {
+  if (CLOSED.includes(t.status)) return;
+  const answers = t.steps.map((s, i) => approvalOf(t, i)), sigs = t.steps.map(s => s.approve ? JSON.stringify(seenOf(s)) : null);
+  for (const [key, w] of [...lastOwn]) {
+    const [id, , at] = key.split(':'), n = +at, there = sigs[n] === w.sig ? n : sigs.indexOf(w.sig), a = answers[there];      // where the text they wrote it for is now
+    if (id !== t.id || (there === n && approveDecided(t, n)) || answers.some((x, i) => x && x.seq === w.seq && approveDecided(t, i))) continue;
+    setOwn(key);
+    if (answers.some(x => x && x.words && x.seq === w.seq) || (a && a.words && a.seq > w.seq)) continue;      // withdrawn, not undone: the store's note has them, or a later version of theirs
+    const since = { seq: w.seq }, to = there === n ? n : movedTo(t, w.sig);
+    if (to < 0) {                                          // the text was decided again at another place, or changed or went after that: a notice
+      if (there >= 0) { if ((answers[there] || {}).text !== w.text) putBy(draftKey(id, 'ap:' + there), { sig: w.sig, own: true, text: w.text, since }); }
+      else if (!heldWords(t, w.text, w.sig) && !inText(t, w.text, w.sig)) addGone(id, { draft: w.text, own: true, at: n, sig: w.sig, since });
+      continue;
+    }
+    const box = draftKey(id, 'ap:' + to), u = unusedEdits.get(box), d = drafts.get(box);
+    const old = new Map([u, d].filter(x => x && x.sig === w.sig && x.text !== w.text).map(x => [x.text, x.since]));
+    if (answers[to] && answers[to].words) setBack(id, answers[to]);      // an older version of theirs: not over this one
+    if (u && u.sig === w.sig) putBy(box);                  // one for another text that was at this place: unusedLeft shows it
+    if (d && d.sig !== w.sig && !heldWords(t, d.text, d.sig, d.from) && !inText(t, d.text, d.sig)) addGone(id, { draft: d.text, changed: true, own: d.own, at: to, sig: d.sig, since: d.since });
+    keepDraft(box, '');
+    for (const [x, at] of old) addGone(id, { draft: x, put: true, at: to, sig: w.sig, since: at });
+    keepDraft(box, w.text, { sig: w.sig, since, own: true });
+    dropSent(id, w.text, w.sig, since, to);
+  }
+}
+// Words that were approved and sent need no notice, and do not wait for approval: this page may have seen none of it (they were elsewhere,
+// or it was asleep), so the server is asked: only a decision on this very text and recipient, made after they wrote them, counts. `to`: they are in the box of that step; without it, in the notice `g`.
+const sentAsked = new Set();
+async function dropSent(id, text, sig, since, to, g, tries = 0) {
+  const o = parsed(sig), v = (state.tasks.find(x => x.id === id) || {}).updated_at, k = JSON.stringify([id, text, sig, since, to, g && g.key, v]);
+  if (streamOn || !text || !o.text || !since || sentAsked.has(k)) return;
+  sentAsked.add(k);
+  if (g && !tries) { g.asking = true; setTimeout(showGone, 1500, g); }      // not on the screen for a moment and then gone again
+  let sent;
+  try { sent = (await askServer('/api/tasks/' + id + '/was-sent', { text, seen: o, since })).sent; }
+  catch (e) {                                              // the board was busy or away: once more in a while, or the notice would stay
+    sentAsked.delete(k); if (g) showGone(g);
+    if (tries < 5 && (g ? (goneSteps.get(id) || []).includes(g) : true)) setTimeout(() => dropSent(id, text, sig, since, to, g, tries + 1), 4000 * (tries + 1));
+    return;
+  }
+  if (!sent || streamOn) { if (g) showGone(g); return; }
+  if (g) { dismissGone(id, g); return; }
+  const key = draftKey(id, 'ap:' + to), d = drafts.get(key), live = liveCard(id), b = live && live.querySelector('#ap-' + id + '-' + to);
+  if (d && d.text === text && d.sig === sig) keepDraft(key, '');
+  if (b && b._sig === sig && !b._busy() && !b.readOnly && b.value === text && b.value !== b.dataset.saved) toAgentsText(b, id);      // not the box of the next email, nor one they have just pressed Approve on
+}
+function setBack(id, a) {                                   // not what looks like a secret: no draft of it is kept, so each new card gets it from the store
+  if (looksSecret(a.words)) return;
+  backIn.add(id + ':' + a.seq);
+  try { sessionStorage.setItem(BACK_KEY, JSON.stringify([...backIn])); } catch (e) {}
+}
+function unusedLeft(t, ol) {                                // what Undo would bring back, but the text it was written for has changed or gone: a notice. `ol`: the steps of a card that is there already
+  if (streamOn) return;
+  for (const [key, u] of [...unusedEdits]) {
+    const [id, , n] = key.split(':'), s = t.steps[+n], d = drafts.get(key), same = !!s && !!s.approve && JSON.stringify(seenOf(s)) === u.sig;
+    if (id !== t.id) continue;
+    if (same && (approveDecided(t, +n) || !d || d.sig !== u.sig)) continue;
+    if (same && d.text === u.text) { putBy(key); continue; }      // undone while they were elsewhere: their draft fills the box, and nothing may put it back once they drop it
+    if (heldWords(t, u.text, u.sig) || inText(t, u.text, u.sig)) { putBy(key); continue; }
+    const g = { draft: u.text, put: true, at: +n, sig: u.sig, since: u.since };
+    putBy(key); addGone(id, g);
+    if (ol) ol.before(goneEl('div', id, g));
+  }
+}
+function movedTo(t, sig) {                                  // the one place where a text to approve is now, not decided yet; -1: none, or more than one
+  const at = t.steps.map((s, i) => i).filter(i => t.steps[i].approve && JSON.stringify(seenOf(t.steps[i])) === sig);
+  return at.length === 1 && !approveDecided(t, at[0]) ? at[0] : -1;
+}
 function draftsLeft(t) {
   if (streamOn) return;
+  // the notices of an earlier page first: a new one with the same words is then one more, and does not take their place
+  for (const [key, d] of [...drafts]) if (key.startsWith(t.id + ':gone:') && !besideStep(t.id, key, d) && !(goneSteps.get(t.id) || []).some(g => g.key === key)) addGone(t.id, { draft: d.text, changed: d.changed, put: d.put, own: d.own, sig: d.of, of: d.whose, at: d.at, since: d.since, key });
+  resettle(t); undoneAway(t);
+  if (!CLOSED.includes(t.status)) t.steps.forEach((s, i) => {      // their approved version goes in the box of this card: an older edit is beside it
+    const theirs = approvedWords(t, i), key = draftKey(t.id, 'ap:' + i);
+    if (!theirs || !theirs.same || isBack(t.id, theirs) || isOver(drafts.get(key), theirs)) return;
+    const u = unusedEdits.get(key), d = drafts.get(key), here = x => !!x && untimed(x.sig) === untimed(JSON.stringify(seenOf(s)));      // written for this text, not for one that was at this place
+    const old = [here(u) && u.text, here(d) && d.text];
+    if (here(u)) putBy(key);
+    if (here(d)) keepDraft(key, '');
+    for (const w of new Set(old)) if (w && w !== theirs.words) addGone(t.id, { draft: w, put: true, at: i, of: JSON.stringify(seenOf(s)) });
+  });
+  unusedLeft(t);
   for (const [key, d] of [...drafts]) {
     const [id, what, n] = key.split(':'), s = t.steps[+n];
     if (id !== t.id) continue;
-    const inSight = [...shownSteps].some(([k, x]) => k.startsWith(id + ':') && holds(x.kept || '', d.text));   // a changed step shows these words beside it already
-    if (what === 'gone' && !inSight && !(goneSteps.get(id) || []).some(g => g.key === key)) addGone(id, { draft: d.text, changed: d.changed, key });
-    const same = !!s && (what === 'ap' ? !!s.approve : !!(s.choices || []).length);
-    if (!['ap', 'own'].includes(what) || (same && JSON.stringify(seenOf(s)) === d.sig)) continue;
-    if (!inSight) addGone(id, { draft: d.text, changed: same });
+    const inSight = besideStep(id, key, d);   // a changed step shows these words beside it already
+    if (drafts.get(key) !== d) continue;                      // a notice above has it already
+    const kind = !!s && (what === 'ap' ? !!s.approve : !s.approve && !!(s.choices || []).length);
+    if ((what !== 'ap' && what !== 'own') || (kind && JSON.stringify(seenOf(s)) === d.sig)) continue;
+    if (what === 'ap' && inText(t, d.text, d.sig)) { keepDraft(key, ''); continue; }
+    if (what === 'ap' && heldWords(t, d.text, d.sig, d.from)) {             // the step that has them shows them: in its box when it is the same text
+      const j = heldAt(t, d.text, d.sig, d.from), at = draftKey(id, 'ap:' + j), a = approvedWords(t, j);
+      keepDraft(key, '');
+      if (a.same && isBack(id, a) && !drafts.has(at)) keepDraft(at, d.text, { sig: JSON.stringify(seenOf(t.steps[j])), from: a.seq, own: true });
+      continue;
+    }
+    if (!inSight) addGone(id, { draft: d.text, changed: kind, own: what === 'ap' ? d.own : undefined, at: what === 'ap' ? +n : undefined, sig: what === 'ap' ? d.sig : '', of: d.sig, since: d.since });
   }
 }
 // Their words are in a notice now: a box on the card in front of them that still holds the same words goes back to the agent's text.
-function emptyBox(id, draft) {
-  const live = liveCard(id), t = state.tasks.find(x => x.id === id);
-  if (live) for (const b of live.querySelectorAll('.ap-text')) if (!b.readOnly && b.value === draft && b.value !== b.dataset.saved) {
-    b.value = b.dataset.saved; if (document.activeElement === b) b.blur();
-    const li = b.closest('li'); if (t && li._sync) li._sync(t);
+function emptyBox(id, draft, of, at) {                       // `at`: the place they wrote them at; a post at another place may differ only in its own text
+  const live = liveCard(id), its = b => b._sig === of || at === undefined || +b.id.split('-').pop() === at;
+  if (live) for (const b of live.querySelectorAll('.ap-text')) if (!b.readOnly && b.value === draft && b.value !== b.dataset.saved && !forOther(of, b._sig) && its(b)) {
+    keepDraft(draftKey(id, 'ap:' + b.id.split('-').pop()), ''); toAgentsText(b, id);
   }
+}
+function toAgentsText(b, id) {
+  const t = state.tasks.find(x => x.id === id), li = b.closest('li');
+  b.value = b.dataset.saved; if (document.activeElement === b) b.blur();
+  if (t && li._sync) li._sync(t);
 }
 const agentFiles = t => (t.files || []).filter(f => f.direction === 'agent').map(f => f.id).sort((a, b) => a - b);
 function approveStep(t, s, i, draft) {
@@ -3201,12 +3644,13 @@ function approveStep(t, s, i, draft) {
   const ta = h('textarea', { id: 'ap-' + id + '-' + i, class: 'ap-text', rows: '9', spellcheck: 'true', 'aria-label': 'Text to approve for step ' + (i + 1) });
   ta.value = s.value || ''; ta.dataset.saved = ta.value;
   const seen = seenOf(s), sig = JSON.stringify(seen), shown = noteShown(t.id, i, s);
-  let settling = shown.rest > 0, fail = '', filesSeen = agentFiles(t);
+  let ownEdit = null, settling = shown.rest > 0, fail = '', filesSeen = agentFiles(t), wentBack = null, typedHere = false, prior = null;      // prior: their own text in the decision that shows, and which version they approved before it
   if (settling) setTimeout(() => { settling = false; sync(cur()); }, shown.rest);
-  const dkey = draftKey(id, 'ap:' + i), openNow = t.status === 'open' || t.status === 'waiting';
-  const earlier = draft == null && !onAir && openNow && !approveDecided(t, i) && drafts.get(dkey);
-  let beside = draft != null, unused = null;                      // beside: the agent changed the text under their edit, so the card shows both
-  if (draft != null) { ta.value = draft; keepDraft(dkey, draft, { sig, beside }); }
+  const dkey = draftKey(id, 'ap:' + i);
+  const earlier = draft == null && !onAir && !approveDecided(t, i) && drafts.get(dkey);     // also once the task is closed
+  typedHere = draft != null || isOver(earlier, approvedWords(t, i));
+  let beside = draft != null;                      // beside: the agent changed the text under their edit, so the card shows both
+  if (draft != null) { ta.value = draft; keepDraft(dkey, draft, { sig, beside, over: (drafts.get(dkey) || {}).over }); }
   else if (earlier && earlier.sig === sig) { ta.value = earlier.text; beside = !!earlier.beside; }
   // The whole text shows without scrolling inside the box: they approve what they can read. fit() sizes the box to its text;
   // grow() only ever makes it taller, so a box they dragged larger is left alone while they type.
@@ -3221,10 +3665,12 @@ function approveStep(t, s, i, draft) {
   const actions = h('div', { class: 'ap-actions' }, bWritten, bChanged, bRefuse);
   const stateEl = h('p', { class: 'ap-state', role: 'status' });
   const stale = h('p', { class: 'banner', hidden: true });
+  const ownPre = h('pre'), ownSaid = h('span'), ownEl = h('div', { class: 'banner ap-moved ap-own', hidden: true }, ownSaid, ownPre);
   const moved = h('div', { class: 'banner ap-moved', role: 'status', hidden: true }, 'The agent changed this after you opened it. Read it again, then decide.',
     beside ? [' Your edit is kept in the box; the agent\u2019s text is now:', h('pre', null, s.value || '')] : null, keptEl(shown.now.kept));
   const orig = h('details', { class: 'ap-orig', hidden: true }, h('summary', null, 'See the original text'), h('pre', null, s.value || ''));
-  const hint = h('p', { class: 'ap-hint' }, (earlier && earlier.sig === sig ? 'Your earlier edit is still in the box; it is not approved yet. ' : 'Edit the text if you want it different, then approve it. ') + 'The agent sends exactly what you approved.');
+  const hintText = (earlier && earlier.sig === sig ? 'Your earlier edit is still in the box; it is not approved yet. ' : 'Edit the text if you want it different, then approve it. ') + 'The agent sends exactly what you approved.';
+  const hint = h('p', { class: 'ap-hint' }, hintText);
   const mark = h('span', { class: 'q-mark', 'aria-hidden': 'true' }, '?');
   const li = h('li', { class: 'approve-step' },
     h('div', { class: 'step-main' }, mark, h('span', { class: 'q-text', id: qid }, s.text)),
@@ -3233,9 +3679,10 @@ function approveStep(t, s, i, draft) {
       s.to ? h('p', { class: 'ap-meta' }, h('b', null, 'To: '), s.to) : null,
       s.subject ? h('p', { class: 'ap-meta' }, h('b', null, 'Subject: '), s.subject) : null,
       s.not_before ? h('p', { class: 'ap-meta' }, h('b', null, 'Not before: '), approveWhen(s.not_before)) : null,
-      onAir ? h('p', { class: 'ap-meta' }, 'Hidden on stream: switch streaming mode off (Alt+Shift+S) to read and approve this text.') : [stale, moved, ta, orig, actions, hint],
+      onAir ? h('p', { class: 'ap-meta' }, 'Hidden on stream: switch streaming mode off (Alt+Shift+S) to read and approve this text.') : [stale, moved, ownEl, ta, orig, actions, hint],
       stateEl));
   let busy = false;
+  ta._sig = sig; ta._busy = () => busy; ta._from = () => (drafts.get(dkey) || {}).from || wentBack || undefined;
   const cur = () => state.tasks.find(x => x.id === id) || t;
   function buttons() {                                          // once they have edited the text, the main button is the one that uses their edit
     const edited = ta.value !== (s.value || '');
@@ -3247,12 +3694,15 @@ function approveStep(t, s, i, draft) {
     bChanged.disabled = busy || settling || !edited;
   }
   function sync(task) {
-    const typing = document.activeElement === ta || ta.value !== ta.dataset.saved;
+    const now = task.steps[i], other = !onAir && !(now && JSON.stringify(seenOf(now)) === sig);      // another text is at its place now, and this card stays while they type
+    const was0 = now && shownAt.get(id + '|' + JSON.stringify(seenOf(now)));      // the text there now was at another place: another email, also when the wording is the same
+    const sameMail = !!now && sameKindOfMail(now, s) && (!other || was0 === undefined || was0 === i), own = !other || sameMail ? approvedWords(task, i) : null, theirs = other ? null : own;
+    const typing = document.activeElement === ta || (ta.value !== ta.dataset.saved && !heldWords(task, ta.value, sig, ta._from()));
     if (!onAir && task.steps[i] && JSON.stringify(seenOf(task.steps[i])) !== sig && li.parentNode && (li.dataset.mode === 'decided' || !typing)) {
       if (redrawStep(li, task, i, s)) return;                     // while they type it stays as it is: the server refuses the click
     }
-    const step = s, a = approvalOf(task, i), open = task.status === 'open' || task.status === 'waiting';
-    const decided = approveDecided(task, i), isStale = !!a && a.decision === 'stale';
+    const at = approvalOf(task, i), step = s, a = other && at && !(at.decision === 'stale' && sameMail) ? null : at, open = task.status === 'open' || task.status === 'waiting';
+    const decided = !!a && approveDecided(task, i), isStale = !!a && a.decision === 'stale';
     const was = li.dataset.mode, files = agentFiles(task);
     if (String(files) !== String(filesSeen)) {                   // what they approve goes with these files, so they are told before they press
       if (!decided && open && !busy) fail = 'The agent changed the files on this task: look at them, then decide.';
@@ -3263,21 +3713,58 @@ function approveStep(t, s, i, draft) {
     mark.textContent = decided ? '\u2713' : '?';
     if (!onAir) {
       const before = ta.value;
-      if (decided) { ta.value = a.text != null ? a.text : step.value; ta.dataset.saved = ta.value; }
-      else if (was === 'decided' || (document.activeElement !== ta && ta.value === ta.dataset.saved)) { ta.value = step.value || ''; ta.dataset.saved = ta.value; }
+      if (decided) {
+        const text = a.text != null ? a.text : step.value;
+        if (ta.value !== ta.dataset.saved) putBy(dkey, ta.value !== text ? { sig, own: ownEdit === ta.value || hadApproved(id, ta.value, i, sig), text: ta.value, since: (drafts.get(dkey) || {}).since || { after: state.version } } : null);      // also typed while it was saving, or decided on another device
+        ta.value = text; ta.dataset.saved = ta.value; typedHere = false;
+        if ((drafts.get(dkey) || {}).text === text) keepDraft(dkey, '');      // decided on another device with these very words: nothing is left to send
+        if (a.decision === 'changed') setOwn(dkey, { sig, text, seq: a.seq }); else setOwn(dkey);
+      } else if (was === 'decided' || (document.activeElement !== ta && ta.value === ta.dataset.saved)) {      // undone, here or elsewhere, or no longer valid
+        if (was === 'decided') setOwn(dkey);
+        const u = unusedEdits.get(dkey), d = was === 'decided' && drafts.get(dkey);
+        let mine = was === 'decided' && ta.value !== (step.value || '') ? ta.value : '', held = u && u.sig === sig ? u.text : d && d.sig === sig ? d.text : '';
+        if (mine && held && held !== mine) { putBy(dkey); keepDraft(dkey, ''); leaveNotice(id, { draft: held, put: true, at: i, of: sig }); held = ''; }      // the words that were approved go in the box, the others beside it
+        const own = !!mine || (u && u.sig === sig ? !!u.own : !!(d && d.own));      // they had approved these, until they type
+        mine = mine || held;
+        ta.value = step.value || ''; ta.dataset.saved = ta.value;
+        if (mine && open) { ta.value = mine; putBy(dkey); keepDraft(dkey, mine, { sig, own }); }
+        else if (mine) putBy(dkey, { sig, own, text: mine });      // a closed task: once it is open again
+      }
+      if (theirs && prior && theirs.seq === prior.seq && ta.value === prior.text) { wentBack = theirs.seq; setBack(id, theirs); if (drafts.has(dkey)) keepDraft(dkey, ta.value, { ...drafts.get(dkey), from: theirs.seq }); }      // Undo: the box has the words of the decision they undid
+      if (decided) prior = a.earlier && a.decision === 'changed' ? { seq: a.earlier.seq, text: a.text } : null;
+      const typedOver = typedHere && !!own && !decided && !isBack(id, own) && ta.value !== ta.dataset.saved;      // what they are writing now stays in the box, and is what they approve
+      if (typedOver && !isOver(drafts.get(dkey), own)) keepDraft(dkey, ta.value, { sig, beside, over: own.seq });
+      if (theirs && theirs.same && open && !busy && !typedOver && !isBack(id, theirs) && wentBack !== theirs.seq && (ta.readOnly || document.activeElement !== ta)) {
+        const kept = (drafts.get(dkey) || {}).text, mine = [ta.value !== ta.dataset.saved && ta.value, kept].find(x => x && x !== theirs.words);
+        ta.value = theirs.words; wentBack = theirs.seq; setBack(id, theirs);
+        if (mine) leaveNotice(id, { draft: mine, put: true, at: i, of: sig });
+        if ((unusedEdits.get(dkey) || {}).text === theirs.words) putBy(dkey);
+        keepDraft(dkey, theirs.words, { sig, from: theirs.seq, own: true });
+      }
       if (ta.value !== before) fit();
-      ta.readOnly = decided || !open;
+      ta.readOnly = decided || (!open && !typing);          // closed while they edit: they can go on, and copy it or reopen the task
       actions.hidden = decided || !open;
-      hint.hidden = decided || !open;
+      const kept = !open && ta.value !== ta.dataset.saved;  // their edit, on a task that was closed before they approved it
+      hint.hidden = decided || (!open && !kept);
+      const inBox = !!theirs && ta.value === theirs.words;
+      hint.textContent = inBox ? 'This is the version you approved before. It is not approved now' + (open ? ': press Approve my changes if you still want it.' : '. Reopen the task to approve it.')
+        : kept ? 'This is your edit. It is not approved. Reopen the task to approve it.' : hintText;
+      const earlierOwn = own;      // on a card that stays while they type: of the same email
+      if (earlierOwn || !other) ownEl.hidden = !earlierOwn || ta.value === earlierOwn.words || (earlierOwn.same && open && !typedOver);
+      if (earlierOwn) {
+        ownSaid.textContent = earlierOwn.same ? open ? 'You approved this version before. It is not approved now, and it is not in the box:' : 'You approved this version before. It is not approved now. Reopen the task to approve it:' : 'You approved this for the earlier version. It is not approved now, and it is not in the box:';
+        if (ownPre.textContent !== earlierOwn.words) ownPre.textContent = earlierOwn.words;
+      }
+      if (other && !decided && ta.value !== ta.dataset.saved) dropSent(id, ta.value, sig, (drafts.get(dkey) || {}).since, i);      // written here, approved and sent from another device
       buttons();
       moved.hidden = !(shown.now.changed || beside) || decided || !open || (isStale && !beside && !shown.now.kept);
       bWritten.disabled = bRefuse.disabled = busy || settling;
       stale.hidden = !isStale || decided;
-      stale.textContent = isStale ? (a.why === 'cancelled' ? 'This task was cancelled after you decided: decide again.' : a.why === 'file' ? 'The agent changed or removed a file on this task after you decided: look at it, then decide again.' : a.was === 'refused' ? 'The text or link changed after you declined it: decide again.' : 'The text or link changed after you approved it: approve again.') : '';
+      stale.textContent = isStale ? (a.why === 'cancelled' ? 'This task was cancelled after you decided: decide again.' : a.why === 'moved' ? 'The agent moved this step after you decided: decide again.' : a.why === 'time' ? 'The send time was brought forward after you decided: decide again.' : a.why === 'file' ? 'The agent changed or removed a file on this task after you decided: look at it, then decide again.' : a.was === 'refused' ? 'The text or link changed after you declined it: decide again.' : 'The text or link changed after you approved it: approve again.') : '';
     }
-    const says = decided && JSON.stringify([a.decision, a.at, open]);
-    if (says && stateEl.dataset.says === says) return;       // the same line: Undo in it may have the focus, and nobody hears it twice
-    stateEl.dataset.says = says || '';
+    const says = JSON.stringify([decided, fail, a && a.decision, a && a.at, open]);
+    if (stateEl.dataset.says === says) return;       // the same line: Undo in it may have the focus, and nobody hears it twice
+    stateEl.dataset.says = says;
     stateEl.className = 'ap-state' + (decided ? ' ok' : '');
     stateEl.replaceChildren();
     if (!decided && fail) { stateEl.className = 'ap-state err'; stateEl.textContent = fail; }
@@ -3296,9 +3783,8 @@ function approveStep(t, s, i, draft) {
     const body = decision === 'clear' ? { index: i, decision } : { index: i, decision, seen, files: filesSeen };
     if (decision === 'changed') {
       body.text = ta.value;
-      if (looksSecret(body.text)) { stateEl.className = 'ap-state err'; stateEl.textContent = 'Not saved. ' + CRED_REFUSAL; return; }
+      if (looksSecret(body.text)) { fail = 'Not saved. ' + CRED_REFUSAL; sync(task); return; }
     }
-    const edit = ta.value !== ta.dataset.saved ? ta.value : null, was = approvalOf(task, i);
     busy = true; fail = ''; sync(task);
     stateEl.dataset.says = ''; stateEl.className = 'ap-state'; stateEl.textContent = 'Saving\u2026';
     try {
@@ -3306,15 +3792,15 @@ function approveStep(t, s, i, draft) {
       if (g !== gen) return;
       busy = false;
       const mine = state.tasks.find(x => x.id === id); if (mine && r.task) { mine.answers = r.task.answers; mine.steps_done = r.task.steps_done; mine.updated_at = r.task.updated_at; }
-      shown.done(); keepDraft(dkey, ''); beside = false;
-      sync(r.task);
-      if (decision !== 'clear') unused = edit;                // their words come back with Undo, used or not
-      else if (unused != null || (was && was.decision === 'changed' && was.text)) { ta.value = unused != null ? unused : was.text; unused = null;   // also when they left the task in between
-        fit(); buttons(); keepDraft(dkey, ta.value, { sig }); }
+      ownEdit = !onAir && hadApproved(id, ta.value, i, sig) ? ta.value : null;      // before its draft goes: Undo gives it back as what it was
+      shown.done(); if (decision !== 'clear') keepDraft(dkey, ''); beside = false;
+      sync(r.task);                                         // puts their words by, or back in the box
       announce(decision === 'clear' ? 'Decision undone' : APPROVE_LABEL[decision]);
     } catch (e) {
       busy = false;
       // a task that has left the list: the old one still does, their words are kept (answer() says that it could not save)
+      const next = drafts.get(dkey);                        // resettle may have given their place to the next text's words, or they wrote on in a new card
+      if (e.code === 'StepChanged' && decision === 'changed' && !(next && (next.sig !== sig || (!li.isConnected && next.text !== ta.value))) && (li.isConnected || !wentAlong(cur(), ta.value, s, i))) keepDraft(dkey, ta.value, { sig, beside, over: true });      // these are the words they want to approve
       if (e.code === 'StepChanged' && await refused(e, { li, id, i, s, g, onAir, shown, task: cur,
         unsent: () => ta.value !== ta.dataset.saved ? ta.value : null })) { if (keys) toNotice(id); return; }
       fail = 'Not saved: ' + e.message;                     // stays until they type or press again, whatever the page reloads
@@ -3329,8 +3815,8 @@ function approveStep(t, s, i, draft) {
   bWritten.addEventListener('click', () => decide('as_written'));
   bChanged.addEventListener('click', () => decide('changed'));
   bRefuse.addEventListener('click', () => decide('refused'));
-  ta.addEventListener('input', () => { grow(); if (fail) { fail = ''; sync(cur()); } buttons();
-    keepDraft(dkey, ta.value === ta.dataset.saved ? '' : ta.value, { sig, beside }); });
+  ta.addEventListener('input', () => { grow(); typedHere = true; if (fail) { fail = ''; sync(cur()); } buttons();
+    keepDraft(dkey, ta.value === ta.dataset.saved ? '' : ta.value, { sig, beside, over: (drafts.get(dkey) || {}).over }); });
   li._sync = sync;
   sync(t);
   return li;
@@ -3479,8 +3965,9 @@ async function unsentWords(old, id, moving) {             // moving: the chat bo
   if (!moving && chat && chat.value.trim()) return [chat, 'you typed a message but did not send it. Press Send, or empty the box'];
   if (uploading(id)) return [null, 'a file is still uploading'];
   // These two are said once: a second press closes without them.
-  const edit = [...card.querySelectorAll('.ap-text')].find(x => !x.readOnly && x.value !== x.dataset.saved && x._said !== x.value);
-  if (edit) { edit._said = edit.value; return [edit, 'your changes to the text in step ' + stepNo(edit) + ' are not approved. Press Approve my changes, or press again here to drop them']; }
+  const now = state.tasks.find(x => x.id === id);         // closed: nothing left to approve there, and the bar or the text itself says so
+  const edit = !(now && CLOSED.includes(now.status)) && [...card.querySelectorAll('.ap-text')].find(x => !x.readOnly && x.value !== x.dataset.saved && x._said !== x.value);
+  if (edit) { edit._said = edit.value; if (!going) edit._drop = edit.value; return [edit, 'your changes to the text in step ' + stepNo(edit) + ' are not approved. Press Approve my changes, or press again here to drop them']; }
   const failed = (failedUps.get(id) || []).filter(e => !e.said);
   if (failed.length) { failed.forEach(e => { e.said = true; }); return [null, 'a file was not uploaded (' + failed.map(failedName).join(', ') + '). Attach it again, or press again to close without it']; }
   const lost = lostClicks.get(id);                        // said once: the card shows what is stored, and a second press takes it as it is
@@ -3508,7 +3995,7 @@ async function toggleStep(id, i, cb, s) {
       const li = cb.closest('li'), had = document.activeElement === cb;
       const here = await loadChanged(id, i, s), t = state.tasks.find(x => x.id === id), now = t && t.steps[i];
       if (!here || !t || !li.isConnected) return;
-      if (!now || i >= stepCount(t)) { stepGone(li, t, null, { now: { kept: '' } }); return; }
+      if (!now || i >= stepCount(t)) { stepGone(li, t, null, { now: { kept: '', parts: [] } }); return; }
       const n = now.approve ? approveStep(t, now, i) : (now.choices || []).length ? questionStep(t, now, i) : plainStep(t, now, i);
       li.replaceWith(n);
       const box = had && n.querySelector('input[data-index]'); if (box) box.focus({ preventScroll: true });
@@ -3520,24 +4007,29 @@ async function toggleStep(id, i, cb, s) {
   }
 }
 
+function dropSaid(card, id) {                             // edits they were told are dropped, and then closed the task without. (Going on from a kept card says less, and drops nothing.)
+  card.querySelectorAll('.ap-text').forEach(x => { if (x._drop === x.value) keepDraft(draftKey(id, 'ap:' + x.id.split('-').pop()), ''); });
+}
 async function setStatus(card, id, status, label, btn) {
   const neighbour = card.nextElementSibling || card.previousElementSibling;
   const hadFocus = card.contains(document.activeElement), keys = byKeys(btn);
-  btn.disabled = true;
+  btn.disabled = true; theirMove.set(id, status);
   try {
     const r = await api('/api/tasks/' + id + '/status', { status });
     failedUps.delete(id); notClosed.delete(id);
+    if (status !== 'open') dropSaid(liveCard(id) || card, id);
     const sentence = { done: 'Done', cancelled: 'Cancelled', open: 'Reopened' }[status] || label;
     const inFocus = !!route().task;
     toast((r.notified ? sentence + '. The agent has been told.' : sentence + '.') + (inFocus && status !== 'open' ? ' Here is the next one.' : ''));
     await load();
+    if (keys && inFocus && liveCard(id)) handBack(liveCard(id).querySelector('h3'));      // the same task is still open: the button they pressed is off
     if (inFocus) return;                                  // render() already moved to the next task and focused it
     if (hadFocus || document.activeElement === document.body) {
       const target = (neighbour && neighbour.isConnected && neighbour.querySelector('h3')) || $listH;
       target.focus();
     }
   } catch (e) {
-    btn.disabled = false;
+    btn.disabled = false; theirMove.delete(id);
     if (keys) handBack(btn);
     announce('Could not update: ' + e.message);
     $conn.textContent = 'Could not update: ' + e.message;

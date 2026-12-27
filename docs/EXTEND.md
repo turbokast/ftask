@@ -13,7 +13,8 @@ You do not have to write any of this yourself. Give your agent this page and say
 | something to happen when you answer or finish a task | [a hook](#a-message-in-your-chat-app) | [chat-hook](../examples/chat-hook) |
 | agents that take the next job by themselves | [their own queue](#a-queue-for-your-agents) | [own-queue](../examples/own-queue) |
 | your own program to put tasks on the board or read answers | [the command](#your-own-programs) | |
-| other names, time zone, phone alerts, product lines | [settings](../README.md#settings) and [optional files](REFERENCE.md#optional-files) | |
+| other names, time zone, product lines | [settings](../README.md#settings) and [optional files](REFERENCE.md#optional-files) | |
+| an alert on your phone when an agent needs you | *Alerts on my phone* on the board: [how it works](REFERENCE.md#alerts-on-your-phone) | |
 | something none of these can do | [ftask's own code](#change-ftask-itself) | |
 
 This page is for the free ftask on your own computer. A hosted board (ftask Cloud) runs no code of yours: there, only
@@ -113,8 +114,8 @@ Finish a task to try it. There is nothing to restart.
   unless `FTASK_HOOKS_DIR` names their folder.
 * Taking an answer back counts as an answer too.
 * **On Windows** save the file in the `hooks` folder itself, once for each name: `on-done.py`, `on-answer.py`.
-* What an agent does starts no hook. For a message when an urgent task is waiting for you, turn on
-  [phone alerts](REFERENCE.md#optional-files).
+* What an agent does starts no hook. To be told when an agent needs you, turn on
+  [alerts on your phone](REFERENCE.md#alerts-on-your-phone) or [on your computer](REFERENCE.md#alerts-on-your-computer).
 
 Hooks can also hand your answer to an agent that has stopped:
 [Push human replies](REFERENCE.md#push-human-replies-to-the-agent-that-owns-the-task).

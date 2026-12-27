@@ -44,6 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from . import alerts
 from . import ask
 from . import auth
 from . import files as fs
@@ -183,6 +184,7 @@ class App:
         self.sessions = auth.Sessions(generation=auth.generation, path=sessions_file)
         self.ui = load_ui()
         self.plugins = pl.Plugins()  # optional read-only pages from other local tools (ftask/plugins.py)
+        self.phone = alerts.Phone(self.store)       # alerts on the human's phone, when they switched them on (ftask/alerts.py)
         for err in self.plugins.errors:
             print(f"plugins: {err}", file=sys.stderr, flush=True)
         self.wildcard = host in ("0.0.0.0", "::", "")
@@ -528,6 +530,8 @@ class Handler(BaseHTTPRequestHandler):
             t = s.get(unquote(m.group(1)))
             t["events"] = s.task_events(t["id"])
             return self._json(200, t)
+        if path == "/api/phone":        # alerts on the phone: whether they are on, and what the phone scans (nothing of it on air)
+            return self._json(200, self.app.phone.page(self.stream), mask=False)
         if path == "/api/budget":
             # the weekly hours budget against measured time; {"active": false} without a budget file. Never sent while
             # streaming mode is on (how they spend their week is not for the stream): the page then shows no strip.
@@ -795,7 +799,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(429, "too many passphrase attempts from here; try again later (each lock is longer, up to an hour)", "locked")
         under = auth.generation()               # before the check: a passphrase changed meanwhile ends this session at once
         if not auth.verify(passphrase):
-            return self._error(401, "wrong passphrase", "login")
+            return self._error(401, "Wrong passphrase. Try again, or set a new one in your own terminal: ftask passphrase", "login")
         token = self.app.sessions.create(addr, under)
         self._set_session_cookie(self.app.sessions.cookie_for(token))
         self._json(200, {"signed_in": True, "session": token}, mask=False)
@@ -837,6 +841,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.stream:
                 return self._error(403, "hidden on stream: switch streaming mode off to change your board", "streaming")
             return self._json(200, yours.act(self.app.store, data.get("do"), data.get("id"), data.get("set"), actor=ACTOR), mask=False)
+        if path == "/api/phone":
+            data = self._body()
+            if self.stream:
+                return self._error(403, "hidden on stream: switch streaming mode off to change your alerts", "streaming")
+            return self._json(200, self.app.phone.act(data.get("do"), data), mask=False)
         m = re.fullmatch(r"/api/tasks/([^/]+)/(step|answer|approve|note|status|copy|message|read|to-ask|was-sent)", path)
         if not m:
             self._body()  # drain
@@ -1184,11 +1193,13 @@ def serve(db_path, host="127.0.0.1", port=4747, allow_hosts=(), max_upload=None)
     print(f"ftask listening on http://{host}:{srv.server_address[1]}  db={db_path}", flush=True)
     if twin is not None:
         threading.Thread(target=twin.serve_forever, daemon=True).start()
+    srv.app.phone.start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        srv.app.phone.stop()
         srv.server_close()
         if twin is not None:
             twin.shutdown()

@@ -103,8 +103,11 @@ class SignedOutLinkTests(ft.FormTokenUiTests):
         self.until(tab, "document.querySelectorAll('#list .row').length === 1")
         self.ev(tab, "document.querySelector('#list .row a').click(); 1")
         self.until(tab, "!!document.querySelector('.card')")
-        self.ev(tab, "document.documentElement.style.fontSize = '32px'; document.getElementById('menu-btn').click(); document.getElementById('sign-out').focus(); 1")
-        self.assertTrue(self.ev(tab, "document.getElementById('tools').getBoundingClientRect().top >= document.getElementById('menu-btn').getBoundingClientRect().bottom"))
+        under = "document.getElementById('tools').matches(':popover-open') && document.getElementById('tools').getBoundingClientRect().top >= document.getElementById('menu-btn').getBoundingClientRect().bottom"
+        self.ev(tab, "document.getElementById('menu-btn').click(); document.getElementById('sign-out').focus(); 1")
+        self.assertTrue(self.ev(tab, under + " && document.getElementById('menu-btn').getBoundingClientRect().top < 40"))
+        self.ev(tab, "document.documentElement.style.fontSize = '32px'; 1")         # the bar gets a second line while the menu is open
+        self.until(tab, under + " && document.getElementById('menu-btn').getBoundingClientRect().top > 40")
         for kind in ("keyDown", "keyUp"):
             tab.call("Input.dispatchKeyEvent", type=kind, key="Escape", code="Escape", windowsVirtualKeyCode=27)
         self.until(tab, "!document.getElementById('tools').matches(':popover-open')")

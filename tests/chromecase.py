@@ -62,10 +62,15 @@ class ChromeCase(TempDbCase):
         super().setUp()
         self.port = free_port()
         assert self.port not in (9222, 9223)
+        # Chrome's own downloads go to the temporary folder and stay there when it is stopped early: give it one inside the
+        # test's folder, which is deleted with it. TMPDIR is for Linux and macOS, TEMP and TMP for Windows.
+        chrome_tmp = self.tmp / "ct"
+        chrome_tmp.mkdir()
         self.proc = subprocess.Popen(
             [CHROME, "--headless=new", "--no-first-run", "--disable-gpu", "--no-sandbox", f"--user-data-dir={self.tmp / 'chrome'}",
              f"--remote-debugging-port={self.port}", "--remote-debugging-address=127.0.0.1", "about:blank"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **osdep.own_group())
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=dict(os.environ, **{k: str(chrome_tmp) for k in ("TMPDIR", "TEMP", "TMP")}), **osdep.own_group())
         self.addCleanup(self.stop_chrome)
         deadline = time.time() + 30
         while time.time() < deadline:

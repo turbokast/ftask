@@ -1087,6 +1087,45 @@ def _place_words(old_steps, notes, new_steps) -> dict:
     return to
 
 
+def _questions(steps) -> list:
+    """What the steps ask the human for (an answer, an approval, a file), each as one string. A change to any part of it is another
+    question: it is also what clears the answer they gave (_carry_answers)."""
+    return [q for q in map(_question, steps or []) if q]
+
+
+def _question(s) -> str:
+    """One step as the question it is, or "" when it asks for nothing. For a file: also which file (label, accept)."""
+    if not isinstance(s, dict) or not (s.get("choices") or s.get("approve") or s.get("upload")):
+        return ""
+    return json.dumps([s.get(k) for k in ("text", "value", "link", "choices", "multi", "approve", "upload", "to", "subject", "label", "accept")], ensure_ascii=False)
+
+
+def _asked_again(old_steps, old_answers, new_steps, new_answers) -> bool:
+    """Is a question open now, word for word, that was not open before the change: one they had answered, whose answer went with the
+    change (another number of steps resets every answer)? Counted, so that the same question twice, one of them answered, is no news."""
+    def waiting(steps, answers):
+        return [q for i, q in enumerate(map(_question, steps or []))
+                if q and (i not in answers or (is_approval(answers[i]) and answers[i].get("decision") == "stale"))]
+    left = waiting(old_steps, old_answers)
+    for q in waiting(new_steps, new_answers):
+        if q in left:
+            left.remove(q)
+        else:
+            return True
+    return False
+
+
+def _asks_more(old_steps, new_steps) -> bool:
+    """Do the new steps ask for anything the old ones did not, or for the same thing once more?"""
+    left = _questions(old_steps)
+    for q in _questions(new_steps):
+        if q in left:
+            left.remove(q)
+        else:
+            return True
+    return False
+
+
 def _carry_answers(old_steps, old_answers, old_done, new_steps, used=()):
     """What survives when an agent re-adds a task with different steps: (answers, ticked indexes, approvals cleared).
 
@@ -1357,12 +1396,13 @@ def _ordinal(n):
 
 
 def _alert(task, db_path) -> None:
-    """Urgent-only phone alert for a new human task (see alerts.py); off without its config. Never raises."""
+    """The phone alert of an alerts.json written by hand, for a new urgent human task (see alerts.py; switched on on the board, the board
+    tells the phone itself). Off without the file. Never raises."""
     try:
         from . import alerts
         from . import hooks
         r = alerts.send(task, db_path)
-        if r not in ("off", "skip"):
+        if r not in ("off", "skip", "board"):
             with open(hooks.log_path(db_path), "a", encoding="utf-8") as f:
                 f.write(f"{now()} alert {task.get('id')}: {r}\n")
     except Exception:  # noqa: BLE001
@@ -2258,11 +2298,15 @@ class Store:
                 changed.append(name)
         steps_reset = False
         cleared = []
+        # it asks for something it did not ask for before, or for another file: news to the human (alerts.py)
+        asks = ("upload" in sets and bool(sets["upload"])) or (bool(f.get("upload", ex["upload"])) and ("upload_label" in sets or "accept" in sets))
         answers, done = ex["answers"], ex["steps_done"]
         if "steps" in f and f["steps"] != ex["steps"]:
             sets["steps"] = json.dumps(f["steps"], ensure_ascii=False)
             changed.append("steps")
+            asks = asks or _asks_more(ex["steps"], f["steps"])
             answers, done, cleared = _carry_answers(ex["steps"], ex["answers"], ex["steps_done"], f["steps"], self._sent(c, ex["id"], ex["answers"]))
+            asks = asks or _asked_again(ex["steps"], ex["answers"], f["steps"], answers)
             if len(f["steps"]) != len(ex["steps"]):
                 sets["steps_done"] = json.dumps(done)
                 steps_reset = ex["steps_done"] != done or ex["answers"] != answers
@@ -2327,6 +2371,10 @@ class Store:
             detail = {"fields": changed, "steps_reset": steps_reset}
             if cleared:
                 detail["approvals_cleared"] = cleared   # the text of these approve steps changed after the human decided
+            if asks:
+                detail["asks"] = True
+            if "priority" in changed:
+                detail["priority_was"] = ex["priority"]     # for who is told only of what is urgent: did it become so now?
             _event(c, ex["id"], actor, "updated", detail, ts)
         if status_changed:
             kind = {"open": "reopened", "waiting": "waiting", "done": "done", "cancelled": "cancelled"}[new_status]

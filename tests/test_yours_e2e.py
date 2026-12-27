@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import re
+import time
 import unittest
 
 import helpers  # noqa: F401
@@ -148,6 +149,74 @@ class YoursPages(first.FirstUseTests):
         self.until(tab, "!document.getElementById('yours-bar').hidden")
         yours.act(self.store, "use", yours.page(self.store)["ask"]["id"])
         self.assertTrue(self.until(tab, "document.getElementById('toast').textContent.includes('you decided this in another tab')", timeout=20))
+
+    def test_the_card_says_what_would_change_from_the_board_as_it_is_now(self):
+        tab = self.start(change=None, frag="#view=todo", width=1300, height=850)
+        yours.propose(self.store, {"look": "dark"}, "Dark.", "shop/claude")
+        yours.act(self.store, "use", yours.page(self.store)["ask"]["id"])
+        card = yours.propose(self.store, {"open_on": "waiting"}, "Open on Waiting.", "shop/claude")["task"]
+        self.ev(tab, "location.hash='#view=todo&task=%s'; true" % card["id"])
+        what = "(document.querySelector('.yours-what')||{innerText:''}).innerText"
+        self.assertTrue(self.until(tab, what + ".includes('Waiting')", timeout=20))
+        self.assertNotIn("Always dark", self.ev(tab, what))
+        yours.act(self.store, "original", seen_set=yours.page(self.store)["set"])         # in another tab
+        self.assertTrue(self.until(tab, what + ".includes('Always dark')", timeout=20))
+
+    def test_the_list_is_brought_up_to_date_while_they_are_in_the_card(self):
+        tab = self.start(change=None, frag="#view=todo", width=1300, height=850)
+        yours.propose(self.store, {"look": "dark"}, "Dark.", "shop/claude")
+        yours.act(self.store, "use", yours.page(self.store)["ask"]["id"])
+        card = yours.propose(self.store, {"open_on": "waiting"}, "Open on Waiting.", "shop/claude")["task"]
+        self.ev(tab, "location.hash='#view=todo&task=%s'; true" % card["id"])
+        what = "(document.querySelector('.yours-what')||{innerText:''}).innerText"
+        self.assertTrue(self.until(tab, what + ".includes('Waiting')", timeout=20))
+        self.ev(tab, "document.querySelector('.card .chat textarea').focus(); true")
+        yours.act(self.store, "original", seen_set=yours.page(self.store)["set"])         # in another tab
+        self.assertTrue(self.until(tab, what + ".includes('Always dark')", timeout=20))
+        self.assertTrue(self.ev(tab, "document.activeElement.matches('.chat textarea')"))
+        time.sleep(1.6)                                         # a press right under a list that has just changed is not taken
+        self.click(tab, "Use it", "document.querySelector('.card')")
+        self.assertTrue(self.until(tab, "!!localStorage.getItem('ftask_look')", timeout=20))
+        self.assertEqual(yours.record(self.store)["now"], {"look": "dark", "open_on": "waiting"})
+
+    def test_a_proposal_that_the_board_already_follows_says_so(self):
+        tab = self.start(change=None, frag="#view=todo", width=1300, height=850)
+        for change in ({"look": "dark"}, {"look": "light"}):
+            yours.propose(self.store, change, "Asked.", "shop/claude")
+            yours.act(self.store, "use", yours.page(self.store)["ask"]["id"])
+        card = yours.propose(self.store, {"look": "dark"}, "Dark again.", "shop/claude")["task"]
+        self.ev(tab, "location.hash='#view=todo&task=%s'; true" % card["id"])
+        self.assertTrue(self.until(tab, "(document.querySelector('.yours-what')||{innerText:''}).innerText.includes('Always dark')", timeout=20))
+        yours.act(self.store, "undo", seen_set=yours.page(self.store)["set"])            # in another tab
+        self.assertTrue(self.until(tab, "document.querySelector('.yours-what').innerText.includes('like that already')", timeout=20))
+        self.click(tab, "Use it", "document.querySelector('.card')")
+        self.assertTrue(self.until(tab, "(document.querySelector('.card .not-closed')||{textContent:''}).textContent.includes('just now')", timeout=20))
+        self.assertEqual(self.store.get(card["id"])["status"], "open")
+        time.sleep(1.6)
+        self.click(tab, "Use it", "document.querySelector('.card')")
+        self.assertTrue(self.until(tab, "document.getElementById('toast').textContent.includes('like that already')", timeout=20))
+
+    def test_a_press_on_words_that_are_out_of_date_changes_nothing(self):
+        tab = self.start(change=None, frag="#view=todo", width=1300, height=850)
+        yours.propose(self.store, {"look": "dark"}, "Dark.", "shop/claude")
+        yours.act(self.store, "use", yours.page(self.store)["ask"]["id"])
+        card = yours.propose(self.store, {"open_on": "waiting"}, "Open on Waiting.", "shop/claude")["task"]
+        self.ev(tab, "location.hash='#view=todo&task=%s'; true" % card["id"])
+        what = "(document.querySelector('.yours-what')||{innerText:''}).innerText"
+        self.assertTrue(self.until(tab, what + ".includes('Waiting')", timeout=20))
+        self.ev(tab, "(()=>{const f=window.fetch;window.held=true;window.fetch=(u,o)=>held&&(!o||!o.method||o.method==='GET')?new Promise(r=>setTimeout(()=>r(f(u,o)),held?1500:0)):f(u,o)})(); true")
+        yours.act(self.store, "original", seen_set=yours.page(self.store)["set"])         # this tab has not read it yet
+        self.click(tab, "Use it", "document.querySelector('.card')")
+        self.assertTrue(self.until(tab, "(document.querySelector('.card .not-closed')||{textContent:''}).textContent.includes('Look again')", timeout=20))
+        self.assertEqual((yours.record(self.store)["now"], self.store.get(card["id"])["status"]), ({}, "open"))
+        self.assertTrue(self.ev(tab, "(()=>{const b=[...document.querySelectorAll('.card .actions button')].find(x=>x.textContent==='Use it'),r=b.getBoundingClientRect();"
+                                     "return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)===b})()"))          # nothing lies over it
+        self.assertTrue(self.until(tab, what + ".includes('Always dark')", timeout=20))
+        self.ev(tab, "window.held=false; true")
+        time.sleep(1.6)                                         # a press right under a list that has just changed is not taken
+        self.click(tab, "Use it", "document.querySelector('.card')")
+        self.assertTrue(self.until(tab, "!!localStorage.getItem('ftask_look')", timeout=20))
+        self.assertEqual(yours.record(self.store)["now"], {"look": "dark", "open_on": "waiting"})
 
     def test_an_approval_looks_the_same_whatever_is_set(self):
         self.board()

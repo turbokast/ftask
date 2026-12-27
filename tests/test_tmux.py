@@ -229,6 +229,42 @@ class TmuxTests(unittest.TestCase):
                 self.s.mark_seen("t/q", actor) if actor != "cron/nightly" else self.s.add_reply("t/q", "hi", actor=actor)
                 self.assertEqual(tmux._moot(self.s._conn(), self.s.get("t/q")["id"], seq, False), moot, actor)
 
+    def test_another_session_with_the_same_name_that_only_read_it_does_not_stop_it(self):
+        self.agent("box")
+        def by(session, fn, *a, **kw):
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}):
+                return fn(*a, **kw)
+        for owner, reader, moot in (("one", "two", ""), ("one", "", ""), ("", "two", ""), ("one", "one", "an agent is on it"), ("", "", "an agent is on it")):
+            by(owner, self.s.add_reply, "t/q", "a question", actor="t/agent")
+            seq = self.human()
+            by(reader, self.s.mark_seen, "t/q", "t/agent")
+            self.assertEqual(tmux._moot(self.s._conn(), self.s.get("t/q")["id"], seq, False), moot, (owner, reader))
+
+    def test_the_owner_that_reads_after_a_namesake_needs_no_line(self):
+        self.agent("box")
+        def seen(session):
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}):
+                self.s.mark_seen("t/q", "t/agent")
+        seq = self.human()
+        seen("two")
+        seen("")                                                # the agent in the pane has no session here
+        self.assertEqual(tmux._moot(self.s._conn(), self.s.get("t/q")["id"], seq, False), "an agent is on it")
+
+    def test_the_line_is_typed_although_a_namesake_read_the_message(self):
+        out = self.agent("box")
+        seq = self.human()
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "two"}):
+            self.s.mark_seen("t/q", "t/agent")
+        self.assertTrue(self.once(seq=seq).startswith("typed into pane"), out)
+
+    def test_who_sent_the_approved_text_does_not_become_the_one_to_wake(self):
+        self.agent("box")
+        with st._Tx(c := self.s._conn()):
+            st._event(c, self.s.get("t/q")["id"], "mail/sender", "used", {})
+        seq = self.human()
+        self.s.mark_seen("t/q", "mail/sender")
+        self.assertEqual(tmux._moot(self.s._conn(), self.s.get("t/q")["id"], seq, False), "")
+
     def test_an_agent_behind_another_program_or_a_pane_in_copy_mode_waits(self):
         self.agent("box")
         self.tm("copy-mode", "-t", "t-q")

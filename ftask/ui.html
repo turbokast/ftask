@@ -72,6 +72,7 @@ svg.i { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor;
 .brand .mark svg { width: 22px; height: 22px; stroke-width: 2.8; stroke-linecap: square; stroke-linejoin: miter; }
 .conn { font-size: var(--t-xs); font-weight: 600; color: var(--ask-text); background: var(--ask-soft); border: 1px solid var(--ask-line); padding: 2px 10px; border-radius: 999px; }
 .conn:empty { display: none; }
+.conn-btn { white-space: nowrap; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; min-height: 44px; min-width: 44px; padding: 0 6px; }
 
 nav.views { display: flex; }
 nav.views a { display: flex; align-items: center; gap: 10px; color: var(--ink-2); text-decoration: none; font-weight: 600; position: relative; }
@@ -438,6 +439,7 @@ video.fmedia { max-height: 24rem; background: #000; border-radius: var(--r2); }
 /* toast */
 .toast { border: 2px solid transparent; position: fixed; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: var(--z-toast); max-width: min(92vw, 560px);
   background: linear-gradient(var(--surface), var(--surface)) padding-box, var(--heat) border-box; color: var(--ink); padding: 12px 18px; border-radius: var(--r3); font-weight: 600; box-shadow: var(--shadow-2); }
+.toast .btn { margin-left: 12px; min-height: 44px; }
 @media (prefers-reduced-motion: no-preference) { .toast:not([hidden]) { animation: toast-in .35s var(--ease); } }
 @keyframes toast-in { from { opacity: 0; transform: translate(-50%, 12px); } }
 
@@ -522,7 +524,7 @@ ul.login-list li:first-child { border-top: 0; }
   nav.views a { flex: 1 1 0; flex-direction: column; justify-content: center; gap: 3px; font-size: .72rem; font-weight: 700; min-width: 0; padding: 6px 2px; }
   nav.views a .lbl { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   nav.views a svg.i, nav.views a.plugin-link::before { width: 24px; height: 24px; }
-  nav.views a .count { position: absolute; top: 4px; left: calc(50% + 6px); font-size: .66rem; padding: 0 5px; min-width: 18px; line-height: 16px; }
+  nav.views a .count { position: absolute; top: 4px; left: calc(50% + 6px); font-size: .66rem; padding: 0 5px; min-width: 18px; line-height: 1.5; }
   nav.views a[aria-current="page"] { color: var(--go-text); }
   nav.views a[aria-current="page"] svg.i { stroke-width: 2.3; }
   nav.views a[aria-current="page"] .count { background: var(--go); color: var(--go-ink); }
@@ -650,6 +652,7 @@ ul.login-list li:first-child { border-top: 0; }
   html[data-focus] .side > :not(.brand) { display: none !important; } html[data-focus] .side .brand > h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   html[data-focus] .conn:not(:empty) { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); z-index: var(--z-alert); }
 }
+@media (max-width: 15em) { .toolbar { flex-wrap: wrap; } .toolbar .search { flex: 1 1 100%; } nav.views a { font-size: .54rem; } }   /* a phone with text at 200% */
 @media (max-height: 500px) and (max-width: 759px) { nav.views a { flex-direction: row; gap: 8px; } nav.views a .count { position: static; } }
 
 /* motion: the open task arrives; nothing else moves on its own */
@@ -692,6 +695,24 @@ dialog.help .y-try { list-style: none; margin: 0; padding: 0; }
 #yours h3 { margin-top: var(--s5); }
 #yours .dlg-actions { flex-wrap: wrap; }
 html[data-stream] #yours-open, html[data-stream] #mine-sec { display: none; }
+
+/* alerts on the phone */
+.tool .now { margin-left: auto; padding-left: var(--s2); color: var(--ink-3); font-size: var(--t-sm); white-space: nowrap; }
+#phone h3 { font: 700 var(--t-md)/1.3 var(--sans); margin: var(--s5) 0 0; }
+#phone p { margin: var(--s3) 0 0; color: var(--ink-2); }
+#phone p.ph-said { color: var(--ink); font-weight: 500; margin-top: 0; }
+#phone p.ph-said:focus { outline: 0; }
+#phone ol { margin: 0; padding-left: 1.4rem; color: var(--ink-2); }
+#phone ol > li { margin-top: var(--s3); padding-left: 2px; }
+#phone .ph-qr { display: block; width: min(11.5rem, 64vw); margin-top: var(--s3); padding: 0; border-radius: var(--r2); overflow: hidden; background: #fff; }
+#phone .ph-qr svg { display: block; width: 100%; height: auto; }
+#phone .ph-name { display: flex; gap: var(--s3); align-items: center; flex-wrap: wrap; margin-top: var(--s2); }
+#phone .ph-name code { padding: 6px 10px; background: var(--code-bg); border: 1px solid var(--rule); border-radius: var(--r1); color: var(--ink); font-size: .95rem; user-select: all; overflow-wrap: anywhere; }
+#phone .ph-name .btn, #phone ol .btn { flex: none; min-height: 44px; }
+#phone label.ph-pick { display: flex; gap: var(--s3); align-items: flex-start; min-height: 44px; padding: 10px 0 0; color: var(--ink); cursor: pointer; }
+#phone label.ph-pick input { flex: none; width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--go); }
+#phone .dlg-actions { margin-top: var(--s4); }
+html[data-stream] #phone-open { display: none; }
 .chip-btn .li { width: 14px; height: 14px; flex: none; }
 @media (max-width: 759px) {
   .yours-bar { bottom: calc(var(--tabbar) + 10px + env(safe-area-inset-bottom)); width: 94vw; }
@@ -718,6 +739,7 @@ try { const c = localStorage.getItem('ftask_look'); if (c) { const s = new CSSSt
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l2.5 2.5M14 9l2 2"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></symbol>
   <symbol id="i-air" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7M5.6 18.4a9 9 0 0 1 0-12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M11 17.5h2"/></symbol>
   <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.5H5zM10 20.5h4"/></symbol>
   <symbol id="i-out" viewBox="0 0 24 24"><path d="M14 4.5H6.5v15H14M10.5 12H20M16.5 8.5 20 12l-3.5 3.5"/></symbol>
   <symbol id="i-kbd" viewBox="0 0 24 24"><rect x="3" y="6.5" width="18" height="11" rx="2"/><path d="M7 10.5h.01M10.5 10.5h.01M14 10.5h.01M17 10.5h.01M8 14h8"/></symbol>
@@ -756,6 +778,7 @@ try { const c = localStorage.getItem('ftask_look'); if (c) { const s = new CSSSt
         <button type="button" id="help-open" class="tool" aria-keyshortcuts="?"><svg class="i" aria-hidden="true"><use href="#i-kbd"/></svg><span>Shortcuts</span></button>
         <button type="button" id="yours-open" class="tool"><svg class="i" aria-hidden="true"><use href="#i-yours"/></svg><span>Make it yours</span></button>
         <button type="button" id="tell-toggle" class="tool stream-btn tell-btn" aria-pressed="false" hidden><svg class="i" aria-hidden="true"><use href="#i-bell"/></svg><span>Tell me when an agent needs me</span><span class="sw" aria-hidden="true"></span></button>
+        <button type="button" id="phone-open" class="tool" hidden><svg class="i" aria-hidden="true"><use href="#i-phone"/></svg><span>Alerts on my phone</span><span class="now" id="phone-now"></span></button>
         <button type="button" id="stream-toggle" class="tool stream-btn" aria-pressed="false" aria-keyshortcuts="Alt+Shift+S" title="Hide emails, keys, IDs, links, paths and notes while you are live. Shortcut: Alt+Shift+S"><svg class="i" aria-hidden="true"><use href="#i-air"/></svg><span id="stream-label">Streaming mode: off</span><span class="sw" aria-hidden="true"></span></button>
         <button type="button" id="sign-out" class="tool"><svg class="i" aria-hidden="true"><use href="#i-out"/></svg><span>Sign out</span></button>
         <div class="budget-in-menu" id="budget-menu"></div>
@@ -769,7 +792,7 @@ try { const c = localStorage.getItem('ftask_look'); if (c) { const s = new CSSSt
           <span class="search" role="search">
             <label class="sr" for="q">Search tasks</label>
             <svg class="i" aria-hidden="true"><use href="#i-search"/></svg>
-            <input type="search" id="q" placeholder="Search tasks" autocomplete="off" enterkeyhint="search" aria-keyshortcuts="/">
+            <input type="search" id="q" placeholder="Search" autocomplete="off" enterkeyhint="search" aria-keyshortcuts="/">
             <span class="kbd" aria-hidden="true">/</span>
           </span>
           <button type="button" class="btn" id="focus-start" aria-keyshortcuts="f" title="Open the first task, then go through them with Next (f)"><svg class="i" aria-hidden="true"><use href="#i-play"/></svg>Open first</button>
@@ -839,6 +862,12 @@ try { const c = localStorage.getItem('ftask_look'); if (c) { const s = new CSSSt
     <button class="btn" type="button" id="y-undo">Undo the last change</button>
     <button class="btn" type="button" id="y-original">Back to the original</button>
   </div>
+</dialog>
+<dialog class="help" id="phone" aria-labelledby="phone-h">
+  <h2 id="phone-h">Alerts on my phone</h2>
+  <div id="ph-body"></div>
+  <p class="err" id="ph-err" role="alert" hidden></p>
+  <div class="dlg-actions" id="ph-acts"></div>
 </dialog>
 <div class="yours-bar" id="yours-bar" role="region" aria-label="Preview" hidden><p><b>Preview.</b> Only you see this<span class="y-more">, and only here</span>.</p><button type="button" class="btn" id="yb-stop">Stop preview</button><button type="button" class="btn primary" id="yb-use">Use it</button></div>
 <dialog class="help" id="signin" aria-labelledby="signin-h">
@@ -990,6 +1019,7 @@ function h(tag, props, ...kids) {
     if (v == null || v === false) continue;
     if (k === 'class') el.className = v;
     else if (k === 'dataset') Object.assign(el.dataset, v);
+    else if (k === 'onclick') el.addEventListener('click', v);
     else el.setAttribute(k, v === true ? '' : String(v));
   }
   for (const kid of kids.flat(Infinity)) {
@@ -1067,23 +1097,41 @@ async function apiCall(doFetch, path, body, opts) {
   }
   let data = null;
   try { data = await r.json(); } catch (e) { /* non-JSON */ }
-  if (!r.ok) throw Object.assign(new Error((data && data.error) || ('HTTP ' + r.status)), { code: (data && data.code) || '' });
+  if (!r.ok) throw Object.assign(new Error((data && data.error) || ('HTTP ' + r.status)), { code: (data && data.code) || '', status: r.status });
   return data;
 }
 
 let dialogDone = null;                                    // the open sign-in dialog: closes by itself when they sign in in another tab
-window.addEventListener('storage', e => { if (e.key === SESSION_KEY && e.newValue && dialogDone) dialogDone(); });
+window.addEventListener('storage', e => {
+  if (e.key !== SESSION_KEY || !e.newValue) return;
+  if (dialogDone) dialogDone();
+  else if (declined) { declined = false; $conn.replaceChildren(); if (!state.loaded) $empty.replaceChildren(); start().catch(() => {}); }
+});
 
 let signingIn = null;
+// They closed the sign-in: the page asks no more by itself (the poll stops), says so, and has a button. Pressing anything that needs the
+// board asks again.
+let declined = false;
+function showSignedOut() {
+  const again = () => signIn().then(() => { $empty.replaceChildren(); return start(); }).catch(() => {});
+  $conn.replaceChildren();
+  if (state.loaded) { $conn.append(h('button', { type: 'button', class: 'conn-btn', onclick: again }, 'Sign in again')); return; }
+  $list.replaceChildren(); $list.removeAttribute('aria-busy'); $detailEmpty.hidden = true; $empty.hidden = false;
+  $empty.replaceChildren(h('b', null, 'You are signed out'), h('p', null, 'Sign in to see your tasks.'), h('button', { type: 'button', class: 'btn primary', onclick: again }, 'Sign in'));
+}
+function start() {                                        // the whole page, from nothing
+  return loadYours().catch(() => {}).then(() => { if (declined) throw new Error('not signed in'); return load(); }).then(openFirst).then(left => left || loadPhone().catch(() => {}));
+}
 function signIn() {                                       // one dialog at a time; resolves once the human is signed in
   if (signingIn) return signingIn;
   const dlg = document.getElementById('signin'), form = document.getElementById('signin-form');
   const pass = document.getElementById('signin-pass'), err = document.getElementById('signin-err');
   const msg = document.getElementById('signin-msg');
   signingIn = new Promise((resolve, reject) => {
-    const finish = fn => { signingIn = dialogDone = null; pass.value = ''; form.onsubmit = null; dlg.close(); fn(); };
-    document.getElementById('signin-cancel').onclick = () => finish(() => reject(new Error('not signed in')));
-    dlg.oncancel = e => { e.preventDefault(); finish(() => reject(new Error('not signed in'))); };
+    const finish = fn => { signingIn = dialogDone = null; if (declined) { declined = false; $conn.replaceChildren(); } pass.value = ''; form.onsubmit = null; dlg.close(); fn(); };
+    const no = () => finish(() => { declined = true; showSignedOut(); reject(new Error('not signed in')); });
+    document.getElementById('signin-cancel').onclick = no;
+    dlg.oncancel = e => { e.preventDefault(); no(); };
     dialogDone = () => finish(resolve);                     // they signed in in another tab
     form.onsubmit = async ev => {
       ev.preventDefault(); err.hidden = true;
@@ -1164,13 +1212,14 @@ function enterMode(on) {                                  // switch the page to 
   document.documentElement.toggleAttribute('data-stream', on);
   state.tasks = []; state.counts = {}; state.version = null; state.loaded = false; linked = '';
   yours = { ...NO_LOOK, css: yours.css }; preview = ''; wearLook(); if ($yours.open) $yours.close();      // their lists and proposals are never on air
+  phone = { can: false }; if ($phone.open) $phone.close(); phoneUi();      // nor the name their phone follows
   $list.replaceChildren(); $chips.replaceChildren(); $chipsTop.replaceChildren(); $detailBody.replaceChildren(); $empty.hidden = true;
   markTyped();
   $toast.hidden = true; $toast.textContent = ''; $live.textContent = ''; $conn.textContent = '';
   document.title = on ? '\u25CF LIVE \u2013 ftask' : 'ftask';
   updateToggleUi(); tellUi();
   announce(on ? 'Streaming mode on' : 'Streaming mode off');
-  loadYours().catch(() => {}).then(load).catch(e => { setConn(false); $empty.hidden = false; $empty.textContent = 'Could not load tasks: ' + e.message; });
+  loadYours().catch(() => {}).then(() => { if (!declined) return load().then(() => loadPhone().catch(() => {})); showSignedOut(); }).catch(e => { if (declined) return; setConn(false); $empty.hidden = false; $empty.textContent = 'Could not load tasks: ' + e.message; });
 }
 function syncMode() { const want = readPersisted(); if (want !== streamOn) enterMode(want); }
 function toggleStream() {
@@ -1181,6 +1230,7 @@ function toggleStream() {
 async function poll() {
   if (leftElsewhere()) return;
   syncMode();
+  if (declined) return;
   try {
     const v = await api('/api/version');
     setConn(true);
@@ -1188,7 +1238,7 @@ async function poll() {
     if ((v.yours || 0) !== yours.rev || (yours.ask && newer)) await loadYours();   // its card may be closed
     if (newer || (look && !look.done)) await readAgain();
     else if (budget && Date.now() - budgetAt > 300000) refreshBudget();   // the week turns over without any event
-  } catch (e) { setConn(false); return; }
+  } catch (e) { if (!declined) setConn(false); return; }
   tell();
 }
 let wasOffline = false;
@@ -1202,6 +1252,8 @@ function setConn(ok) {
 // windows is fine). Off until they switch it on, per browser. A hosted board sends its own to every device (it has a manifest): not here.
 // News is what has come to need them since they last looked at the board: a task, a question asked (again), a reply. `known` is what they
 // have seen or been told of; news that cannot be told yet stays news until the next poll. Nothing pops up on air.
+const $phone = document.getElementById('phone'), $phErr = document.getElementById('ph-err');
+let phone = { can: false };                               // alerts on the phone: what the board holds (loadPhone, further down)
 const TELL = 'ftask_tell', TOLD = 'ftask_told', HERE = 'ftask_here', TOLD_AT = 'ftask_told_at', TELL_GAP = 30000, TAB = String(Math.random());
 const canTell = 'Notification' in window && isSecureContext && !/Android/i.test(navigator.userAgent) && !document.querySelector('link[rel=manifest]');
 const stored = (k, none) => { try { return JSON.parse(localStorage.getItem(k)) ?? none; } catch (e) { return none; } };
@@ -1297,7 +1349,7 @@ function tellSignedOut() {                                // it ran out by itsel
 }
 function tellUi() {
   const $t = document.getElementById('tell-toggle'), on = telling();
-  document.getElementById('menu-btn').setAttribute('aria-label', 'More: shortcuts, ' + (canTell ? 'alerts, ' : '') + 'streaming mode, sign out');
+  document.getElementById('menu-btn').setAttribute('aria-label', 'More: shortcuts, ' + (canTell || (phone.can && !streamOn) ? 'alerts, ' : '') + 'streaming mode, sign out');
   $t.hidden = !canTell; $t.setAttribute('aria-pressed', String(on));
   document.querySelectorAll('.tell-offer').forEach(p => { p.hidden = !canTell || on || streamOn || Notification.permission === 'denied'; });
 }
@@ -1327,6 +1379,7 @@ window.addEventListener('pagehide', hush);
 
 // ---------- make it yours (yours.py): the look, the first page, their lists, and an agent's proposal ----------
 const LOOK_KEY = 'ftask_look', NO_LOOK = { rev: -1, set: 0, last: null, css: '', open_on: '', lists: [], words: [], undo: false, changed: false, ask: null };
+let rowsAt = -Infinity;                                   // when the rows of a proposal on the screen last changed
 let yours = NO_LOOK, preview = '';                        // preview: the id of the proposal this tab tries out
 function listIcon() {
   const ns = 'http://www.w3.org/2000/svg', s = document.createElementNS(ns, 'svg'), u = document.createElementNS(ns, 'use');
@@ -1348,11 +1401,15 @@ function wearLook() {
 async function loadYours(got) {
   const g = gen, y = got || await api('/api/yours');
   if (g !== gen || y.rev < yours.rev) return;             // the mode changed meanwhile, or an older answer arrived late
-  const was = yours.ask, before = was && was.id;
+  const was = yours.ask, asked = o => o.ask && o.ask.id + ' ' + o.set, before = asked(yours);      // set: its rows say what changes from the board as it is
   yours = y;
   if (preview && !(y.ask && y.ask.id === preview)) { preview = ''; if (!got) toast(y.last && was && y.last.task === was.task ? 'The preview has ended: you decided this in another tab.' : 'The preview has ended: your agent changed or withdrew it.'); }
   wearLook();
-  if ((y.ask && y.ask.id) !== before) for (const c of $detailBody.querySelectorAll('.card[data-yours]')) c.dataset.sig = '';   // draw that card again
+  if (asked(y) !== before) for (const c of $detailBody.querySelectorAll('.card[data-yours]')) {
+    c.dataset.sig = '';                                   // draw that card again; while they are in it only its rows are, here
+    const old = c.querySelector('.yours-what');
+    if (old && y.ask && y.ask.task === c.dataset.id) { old.replaceWith(yoursPanel()); rowsAt = performance.now(); }
+  }
   if ($yours.open) drawYours();
   render();
 }
@@ -1360,20 +1417,25 @@ function yoursRows(words) {
   return words.map(w => h('div', null, h('dt', null, w.what), h('dd', null, ...w.swatches.map(c => { const s = h('span', { class: 'y-sw', 'aria-hidden': 'true' }); s.style.background = c; return s; }), w.text)));
 }
 function yoursPanel() {                                   // on the proposal's card, in the board's words: never the agent's
-  return h('section', { class: 'yours-what', 'aria-label': 'What would change' }, h('h4', null, 'What would change'), h('dl', { class: 'y-rows' }, ...yoursRows(yours.ask.words)),
+  return h('section', { class: 'yours-what', 'data-set': yours.set, 'aria-label': 'What would change' }, h('h4', null, 'What would change'), h('dl', { class: 'y-rows' }, ...(yours.ask.words.length ? yoursRows(yours.ask.words) : [h('div', null, h('dd', null, 'Nothing: your board is like that already.'))])),
     h('p', null, 'Texts you approve and the sign-in keep the original look, whatever you choose. You can undo this at any time.'));
 }
-async function decideYours(what, btn, id) {               // id: the proposal that was in front of them when they pressed
+async function decideYours(what, btn, id, set) {          // the proposal, and the settings it was compared with, that were in front of them when they pressed
   if (!id || btn.disabled) return;
   const task = yours.ask && yours.ask.task;
   btn.disabled = true; theirMove.set(task, 'any');
   try {
-    const y = await api('/api/yours', { do: what, id });
+    const y = await api('/api/yours', { do: what, id, set });
     preview = '';
     await loadYours(y); await load();
-    toast(what === 'use' ? 'Your board has changed. Undo is under Make it yours.' : 'Left as it was. Your agent has been told.');
-  } catch (e) { theirMove.delete(task); toast('Not saved: ' + e.message); loadYours().catch(() => {}); }
+    toast(what === 'use' && y.set === set ? 'Nothing to change: your board is like that already.' : what === 'use' ? 'Your board has changed. Undo is under Make it yours.' : 'Left as it was. Your agent has been told.');
+  } catch (e) { theirMove.delete(task); if (!preview && liveCard(task)) sayOn(task, 'Not saved: ' + e.message); else toast('Not saved: ' + e.message); loadYours().catch(() => {}); }
   finally { btn.disabled = false; }
+}
+function sayOn(id, text) {                                // beside the buttons: a toast lies over them on a wide screen
+  notClosed.set(id, { text, at: Date.now() });
+  const p = liveCard(id).querySelector('.not-closed');
+  p.textContent = text; p.hidden = false;
 }
 function startPreview() {
   preview = yours.ask.id; wearLook();
@@ -1409,13 +1471,126 @@ async function backYours(what, btn) {
   finally { btn.disabled = false; }
 }
 document.getElementById('yours-open').addEventListener('click', () => { drawYours(); $yours.showModal(); });
+
+// ---------- alerts on the phone ----------
+// The board itself tells the phone, through the ntfy app (alerts.py). Here: the switch, the code the phone scans, a test, and what to tell.
+// Never on air: the name the phone follows is all that keeps others out of it.
+let phoneSaid = '', phoneBusy = false, phoneAsk = 0;      // phoneAsk: only the answer to the newest question about the alerts is shown
+async function loadPhone(pressed) {
+  const g = gen, n = ++phoneAsk;
+  let p;
+  try { p = await apiCall(fetcher('/api/phone'), '/api/phone', undefined, { quiet: !pressed }); }       // a sign-in box only when they press the row
+  catch (e) { phoneForget(e); throw e; }
+  if (g === gen && n === phoneAsk && !phoneBusy) { phone = p; phoneUi(); }      // while a change is under way its answer says what is so, not this
+}
+function phoneUi() {
+  const shown = phone.can && !phone.hidden && !streamOn;
+  document.getElementById('phone-open').hidden = !shown;
+  document.getElementById('phone-now').textContent = shown ? (phone.on ? 'On' : 'Off') : '';
+  tellUi();
+  if (!shown) { phoneEmpty(); if ($phone.open) $phone.close(); } else if ($phone.open) drawPhone();
+}
+function phoneEmpty() { document.getElementById('ph-body').replaceChildren(); document.getElementById('ph-acts').replaceChildren(); $phErr.hidden = true; $phErr.textContent = ''; phoneSaid = ''; }      // a closed box holds no name
+function phoneForget(e) {                                 // signed out: the page no longer holds the name, and an open box closes
+  if (e.status !== 401 && !declined) return;
+  if ($phone.open) $phone.close();
+  phone = { can: phone.can, on: phone.on }; phoneEmpty();
+}
+function phoneHold() { $phone.querySelectorAll('#ph-body button, #ph-body input, #ph-acts button:not(#ph-close)').forEach(x => { x.disabled = true; }); }
+async function phoneDo(btn, body, said) {                 // one press: ask the board, then show what it holds now
+  if (phoneBusy) return;                                  // one change at a time: two answers in the wrong order would show what is not so
+  const key = btn.dataset.k, g = gen, test = body.do === 'test';
+  const back = k => { const el = $phone.open && $phone.querySelector('[data-k="' + k + '"]'); if (el) el.focus({ preventScroll: true }); return !!el; };
+  phoneBusy = true; phoneHold(); $phErr.hidden = true; phoneSaid = '';
+  let r, err;
+  try { r = await api('/api/phone', body); } catch (e) { err = e; }
+  phoneBusy = false;
+  if (g !== gen) { loadPhone().catch(() => {}); return; } // the mode changed meanwhile: the answer holds the name and is dropped; what was asked while this ran was dropped too, so ask again, in the mode it is now
+  if (err) {
+    phoneForget(err);
+    if (test) phoneUi(); else await loadPhone().catch(() => phoneUi());     // what the board really holds; drawn again, the buttons can be pressed
+    if (g !== gen || !$phone.open) return;
+    back(key); $phErr.textContent = err.message; $phErr.hidden = false;
+    return;
+  }
+  if (!test) { phoneAsk++; phone = r; }                   // newer than the answer to any question asked before it
+  if (!$phone.open) { phoneUi(); return; }                // closed meanwhile: the menu says what is so, and nothing is shown or given the focus
+  phoneSaid = said || '';
+  phoneUi(); announce(phoneSaid || (phone.on ? 'Alerts on your phone are on' : 'Alerts on your phone are off'));
+  if (['on', 'new'].includes(body.do) || !back(key)) {    // a new code is read from the top; a choice just made is not scrolled away
+    const top = $phone.querySelector('.ph-said') || document.getElementById('ph-close');
+    $phone.scrollTop = 0; if (top) top.focus({ preventScroll: true });
+  }
+}
+function drawPhone() {
+  const p = phone, out = [], acts = [];
+  const btn = (k, label, body, said, cls, ask) => {
+    const b = h('button', { type: 'button', class: 'btn' + (cls ? ' ' + cls : ''), dataset: { k } }, label);
+    b.addEventListener('click', () => { if (!ask || window.confirm(ask)) phoneDo(b, body, said); });
+    return b;
+  };
+  const close = h('button', { type: 'button', class: 'btn' + (p.on || p.broken ? ' primary' : ''), id: 'ph-close' }, 'Close');
+  close.addEventListener('click', () => $phone.close());
+  if (p.broken) out.push(h('p', { class: 'ph-said', tabindex: '-1' }, 'Alerts are off: the file alerts.json in ftask\u2019s settings folder cannot be read. Put it right or remove it, then open this again.'));
+  else if (!p.on) {
+    out.push(
+      h('p', { class: 'ph-said', tabindex: '-1' }, phoneSaid || 'Your phone tells you when an agent needs you: a new task, a question or a reply.'),
+      h('p', null, 'It works when the board is not open in any browser, as long as this computer is on and online.'),
+      h('p', null, 'It uses ntfy, a free app for Android and iPhone. ftask sends its server one fixed sentence, \u201cThere is something for you on your board.\u201d It never sends a title, a name or any detail.'),
+      p.odd ? h('p', null, 'The file alerts.json holds a name or a server this board cannot use. Turning alerts on gives your phone a new name.') : null);
+    acts.push(btn('on', p.kept ? 'Turn on again' : 'Turn on', { do: 'on' }, '', 'primary'));
+  } else {
+    const name = h('code', null, p.topic), copy = h('button', { type: 'button', class: 'btn small', 'aria-label': 'Copy the name' }, 'Copy');
+    copy.addEventListener('click', async () => { copy.textContent = await copyText(p.topic, name) === false ? 'Select it and copy' : 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 2000); });
+    let code = null;
+    try { code = p.qr && document.importNode(new DOMParser().parseFromString(p.qr, 'image/svg+xml').documentElement, true); } catch (e) {}
+    if (code && code.nodeName !== 'svg') code = null;
+    const chosen = () => $phone.querySelector('input[name=ph-what]:checked');
+    const set = e => phoneDo(e.target, { do: 'set', what: (chosen() || {}).value || p.what, quiet: $phone.querySelector('#ph-quiet').checked }, 'Saved.');
+    const pick = (value, label) => { const i = h('input', { type: 'radio', name: 'ph-what', value, checked: !p.by_hand && p.what === value, dataset: { k: 'what-' + value } }); i.addEventListener('change', set); return h('label', { class: 'ph-pick' }, i, h('span', null, label)); };
+    const hours = (p.quiet || '22:00-07:00').split('-'), quiet = h('input', { type: 'checkbox', id: 'ph-quiet', checked: !!p.quiet, dataset: { k: 'quiet' } });
+    quiet.addEventListener('change', set);
+    out.push(
+      h('p', { class: 'ph-said', tabindex: '-1' }, phoneSaid || 'Alerts are on.'),
+      p.trouble ? h('p', { class: 'err' }, 'The last alert did not go out: ' + p.trouble + '. The board keeps trying.') : null,
+      h('h3', null, 'Connect your phone'),
+      h('ol', null,
+        h('li', null, 'Install the free app ', h('b', null, 'ntfy'), ' on your phone, from Google Play or the App Store.'),
+        h('li', null, code ? 'Android: scan this code with the camera and open it in ntfy.' : 'In ntfy, press + and type the name below.',
+          /Android/i.test(navigator.userAgent) ? [' On this phone, ', h('a', { href: p.link }, 'open it in ntfy'), ' instead.'] : null,
+          code ? h('span', { class: 'ph-qr' }, code) : null,
+          code || p.own_server ? h('p', null, code ? 'iPhone, or when the code does not open the app: in ntfy, press + and type this name.' : null,
+            p.own_server ? ' Switch on \u201cUse another server\u201d there and enter ' + p.address + '.' : null) : null,
+          h('div', { class: 'ph-name' }, name, copy)),
+        h('li', null, 'Check it: ', btn('test', 'Send a test alert', { do: 'test' }, 'A test is on its way. It should be on your phone within a few seconds.', 'small'))),
+      h('p', null, 'Keep the name to yourself, like a password: whoever has it sees when you get an alert and can send you false ones. It is never shown in streaming mode.'),
+      h('h3', null, 'What to tell me'),
+      p.by_hand ? h('p', null, 'These alerts were set up in the file alerts.json: only a new urgent task is told. Choose here, and the board tells you of questions and replies too.') : null,
+      pick('all', 'Everything that needs me: a new task, a question, a reply'),
+      pick('urgent', 'Only what is urgent'),
+      h('label', { class: 'ph-pick' }, quiet, h('span', null, 'Quiet from ' + hours[0] + ' to ' + hours[1] + ': alerts wait until then')));
+    acts.push(
+      btn('off', 'Turn off', { do: 'off' }, 'Alerts on your phone are off.'),
+      btn('new', 'Use a new code', { do: 'new' }, 'This is the new code. Your phone hears nothing until it has it.', '', 'Make a new code? Your phone gets no alerts until it scans the new one. Do this when somebody else may have seen the name.'));
+  }
+  document.getElementById('ph-body').replaceChildren(...out.flat(Infinity).filter(Boolean));
+  document.getElementById('ph-acts').replaceChildren(...(p.on ? [close, ...acts] : [...acts, close]));
+  if (phoneBusy) phoneHold();                             // opened again while a change is under way: nothing to press until it has answered
+}
+document.getElementById('phone-open').addEventListener('click', async () => {
+  phoneSaid = ''; $phErr.hidden = true;
+  try { await loadPhone(true); }                           // it may have been changed in another tab, or in the file; and only who is signed in sees the name
+  catch (e) { if (!declined) toast('Could not open the alerts: ' + e.message); return; }
+  if (phone.can && !phone.hidden && !streamOn) { drawPhone(); $phone.showModal(); }
+});
+$phone.addEventListener('close', () => { if (!$phone.open) phoneEmpty(); });      // told late, it may be open again by now
 document.getElementById('y-close').addEventListener('click', () => $yours.close());
 document.getElementById('y-undo').addEventListener('click', e => backYours('undo', e.currentTarget));
 document.getElementById('y-original').addEventListener('click', e => backYours('original', e.currentTarget));
 document.getElementById('yb-stop').addEventListener('click', stopPreview);
 document.getElementById('yb-use').addEventListener('click', e => {
   if (yours.ask && drafts.get(draftKey(yours.ask.task, 'chat'))) { stopPreview(); toast('Not saved yet: you typed a message on this task but did not send it. Press Send, or empty the box.'); return; }
-  decideYours('use', e.currentTarget, preview);
+  decideYours('use', e.currentTarget, preview, yours.set);
 });
 
 // ---------- routing ----------
@@ -2305,11 +2480,13 @@ function valueBlock(text, n, t, i) {
 // ---------- files ----------
 const $toast = document.getElementById('toast');
 let toastTimer = null;
-function toast(msg) {
+function toast(msg, undo) {                                 // undo: what the Undo button beside the words does
   clearTimeout(toastTimer);
+  const b = undo && h('button', { type: 'button', class: 'btn small', onclick: () => { $toast.hidden = true; undo(); } }, 'Undo');
   $toast.hidden = false; $toast.textContent = '';
-  setTimeout(() => { $toast.textContent = msg; }, 30);      // re-insert text so screen readers announce it
-  toastTimer = setTimeout(() => { $toast.hidden = true; }, 7000);
+  setTimeout(() => { $toast.textContent = msg; if (b) $toast.append(b); }, 30);      // re-insert text so screen readers announce it
+  const away = () => { if (b && b.contains(document.activeElement)) toastTimer = setTimeout(away, 2000); else $toast.hidden = true; };
+  toastTimer = setTimeout(away, 7000);
 }
 function fmtSize(n) {
   if (n < 1000) return n + ' B';
@@ -2628,7 +2805,7 @@ function moveChat(t, card) {
       const left = await unsentWords(card, id, true);
       if (left) { say('Not moved yet: ' + left[1] + '.'); if (left[0]) left[0].focus(); return; }
       const cur = state.tasks.find(x => x.id === id) || t, blank = closes ? unanswered(cur) : [];
-      if (blank.length && !window.confirm(noAnswer(blank) + ' no answer yet. Move the chat and mark the task done anyway?')) return;
+      if (blank.length && !window.confirm(noAnswer(blank) + noWhat(cur, blank) + ' yet. Move the chat and mark the task done anyway?')) return;
       const cta = (liveCard(id) || card).querySelector('.chat textarea'), typed = drafts.get(ckey);
       const text = (cta ? cta.value : typed ? typed.text : '').trim();
       if (looksSecret(text)) { say('Not moved. ' + CRED_REFUSAL); return; }
@@ -2654,9 +2831,11 @@ function moveChat(t, card) {
 // the questions and texts on a card they have not decided, and how to name them
 function unanswered(cur) {
   return cur.steps.map((s, i) => i).filter(i => ((cur.steps[i].choices || []).length && !pickedIdx(cur, i).length && !ownText(cur, i))
-    || (cur.steps[i].approve && !approveDecided(cur, i)));
+    || (cur.steps[i].approve && !approveDecided(cur, i)) || noFile(cur, i));
 }
+function noFile(cur, i) { return !!cur.steps[i].upload && !cur.steps_done.includes(i) && !(cur.files || []).some(f => f.step_index === i && f.direction === 'founder'); }
 function noAnswer(blank) { return blank.length === 1 ? 'Step ' + (blank[0] + 1) + ' has' : 'Steps ' + blank.map(i => i + 1).join(', ') + ' have'; }
+function noWhat(cur, blank) { const n = blank.filter(i => noFile(cur, i)).length; return !n ? ' no answer' : n === blank.length ? ' no file' : ' no answer or file'; }
 function undoAsked(t) { const m = (t.thread || []).slice(-1)[0]; return t.kind === 'notice' && !!m && m.kind === 'message' && m.text === UNDO && !(m.status || {}).answered; }   // answered: a reply, or the agent confirmed it (handled)
 const isBoards = t => (t.key || '').startsWith('ftask/make-it-yours/');      // a change to this board: decided with its own buttons
 const onOffer = t => !streamOn && yours.ask && yours.ask.task === t.id && !CLOSED.includes(t.status);
@@ -2701,6 +2880,7 @@ function actionsOf(t, card) {
     // would move away between press and release and the click would be lost. So the box lets go at the click, not at the press.
     b.addEventListener('mousedown', e => { if (e.button === 0) e.preventDefault(); });
     b.addEventListener('click', async () => {
+      if (status !== 'open' && nextCame.from && nextCame.from !== id && performance.now() - nextCame.at < SECOND_PRESS) return;
       const box = document.activeElement, keys = byKeys(b);
       if (box && box !== b && card.contains(box)) box.blur();
       const stay = status !== 'open' && await unsent(b, label);
@@ -2711,8 +2891,8 @@ function actionsOf(t, card) {
         const cur = state.tasks.find(x => x.id === id) || t;
         const blank = unanswered(cur);
         if (blank.length && !window.confirm(noAnswer(blank) +
-          ' no answer yet. Mark done anyway? The agent will see ' + (blank.length === 1 ? 'it' : 'them') + ' unanswered.')) {
-          notClosed.set(id, { text: 'Not done yet: ' + noAnswer(blank).replace(/^S/, 's') + ' no answer. Answer above, then press Mark done.', at: Date.now() });
+          noWhat(cur, blank) + ' yet. Mark done anyway? The agent will see that.')) {
+          notClosed.set(id, { text: 'Not done yet: ' + noAnswer(blank).replace(/^S/, 's') + noWhat(cur, blank) + (blank.some(i => noFile(cur, i)) ? '. Add it above, or tick the step, then press Mark done.' : '. Answer above, then press Mark done.'), at: Date.now() });
           const p = (liveCard(id) || card).querySelector('.not-closed');   // a browser that shows no such box says no by itself
           p.textContent = notClosed.get(id).text; p.hidden = false;
           return;
@@ -2724,7 +2904,11 @@ function actionsOf(t, card) {
   };
   if (offer) {
     const pid = yours.ask.id, b = (label, cls, fn) => { const x = h('button', { type: 'button', class: 'btn ' + cls }, label); x.addEventListener('mousedown', e => { if (e.button === 0) e.preventDefault(); }); x.addEventListener('click', () => fn(x)); return x; };
-    const say = (label, what) => b(label, '', async x => { if (!await unsent(x, label)) decideYours(what, x, pid); });
+    const say = (label, what) => b(label, '', async x => {
+      if (what === 'use' && performance.now() - rowsAt < SETTLE) { sayOn(id, 'What would change was brought up to date just now. Look again, then press.'); return; }
+      const rows = card.querySelector('.yours-what'), set = rows ? +rows.dataset.set : yours.set;      // what they saw as they pressed
+      if (!await unsent(x, label)) decideYours(what, x, pid, set);
+    });
     actions.append(b('Preview', 'primary', startPreview), say('Use it', 'use'), say('Leave as is', 'leave'));
   }
   else if (boards && !CLOSED.includes(t.status)) { if (!streamOn) actions.append(act('Cancel task', 'quiet', 'cancelled')); }
@@ -3558,7 +3742,7 @@ async function dropSent(id, text, sig, since, to, g, tries = 0) {
   const o = parsed(sig), v = (state.tasks.find(x => x.id === id) || {}).updated_at, k = JSON.stringify([id, text, sig, since, to, g && g.key, v]);
   if (streamOn || !text || !o.text || !since || sentAsked.has(k)) return;
   sentAsked.add(k);
-  if (g && !tries) { g.asking = true; setTimeout(showGone, 1500, g); }      // not on the screen for a moment and then gone again
+  if (g && !tries) { g.asking = true; setTimeout(showGone, 8000, g); }      // not on the screen and then gone again: a busy board can take seconds to answer (a refusal shows it at once)
   let sent;
   try { sent = (await askServer('/api/tasks/' + id + '/was-sent', { text, seen: o, since })).sent; }
   catch (e) {                                              // the board was busy or away: once more in a while, or the notice would stay
@@ -3852,6 +4036,7 @@ async function answer(id, i, s, choice, group, own, ownState, shown) {
     if (g !== gen) return;
     shown.done();
     const mine = state.tasks.find(x => x.id === id);      // Done asks about unanswered questions from this, before the list comes back
+    if (mine && CLOSED.includes(mine.status)) toast('Saved, but this task is closed, so the agent may not see it. Press Reopen, then Mark done again.');
     if (mine && r.task) { mine.answers = r.task.answers; mine.steps_done = r.task.steps_done; mine.updated_at = r.task.updated_at; }
     const note = group.closest('li') && group.closest('li').querySelector('.ap-moved'); if (note) note.remove();
     if (held) own.dataset.saved = ownText(r.task, i);
@@ -4010,9 +4195,18 @@ async function toggleStep(id, i, cb, s) {
 function dropSaid(card, id) {                             // edits they were told are dropped, and then closed the task without. (Going on from a kept card says less, and drops nothing.)
   card.querySelectorAll('.ap-text').forEach(x => { if (x._drop === x.value) keepDraft(draftKey(id, 'ap:' + x.id.split('-').pop()), ''); });
 }
+// The next task comes with its Mark done where the finger still is. A second press so soon was meant for the task before: it does nothing.
+const SECOND_PRESS = 700;                                  // ms
+let nextCame = { from: '', at: 0 };
+async function reopen(id) {                                // Undo beside "Done."
+  try { await api('/api/tasks/' + id + '/status', { status: 'open' }); await load(); location.hash = hashFor('todo', '', id); announce('Reopened'); }
+  catch (e) { toast('Not reopened: ' + (noLine(e) ? 'no connection.' : e.message)); }
+}
+const noLine = e => e instanceof TypeError;                 // fetch says so when nothing answered
 async function setStatus(card, id, status, label, btn) {
   const neighbour = card.nextElementSibling || card.previousElementSibling;
   const hadFocus = card.contains(document.activeElement), keys = byKeys(btn);
+  const was = (state.tasks.find(x => x.id === id) || {}).status;
   btn.disabled = true; theirMove.set(id, status);
   try {
     const r = await api('/api/tasks/' + id + '/status', { status });
@@ -4020,8 +4214,9 @@ async function setStatus(card, id, status, label, btn) {
     if (status !== 'open') dropSaid(liveCard(id) || card, id);
     const sentence = { done: 'Done', cancelled: 'Cancelled', open: 'Reopened' }[status] || label;
     const inFocus = !!route().task;
-    toast((r.notified ? sentence + '. The agent has been told.' : sentence + '.') + (inFocus && status !== 'open' ? ' Here is the next one.' : ''));
+    toast((r.notified ? sentence + '. The agent has been told.' : sentence + '.') + (inFocus && status !== 'open' ? ' Here is the next one.' : ''), status !== 'open' && was === 'open' ? () => reopen(id) : null);
     await load();
+    if (inFocus && status !== 'open') nextCame = { from: id, at: performance.now() };
     if (keys && inFocus && liveCard(id)) handBack(liveCard(id).querySelector('h3'));      // the same task is still open: the button they pressed is off
     if (inFocus) return;                                  // render() already moved to the next task and focused it
     if (hadFocus || document.activeElement === document.body) {
@@ -4031,9 +4226,9 @@ async function setStatus(card, id, status, label, btn) {
   } catch (e) {
     btn.disabled = false; theirMove.delete(id);
     if (keys) handBack(btn);
-    announce('Could not update: ' + e.message);
-    $conn.textContent = 'Could not update: ' + e.message;
-    setTimeout(() => { if (!wasOffline) $conn.textContent = ''; }, 6000);
+    const not = { done: 'Not marked done: ', cancelled: 'Not cancelled: ', open: 'Not reopened: ' }[status] || 'Not saved: ';
+    const words = not + (noLine(e) ? 'no connection to the board. Press again when it is back.' : e.message + (/[.!?]$/.test(e.message) ? '' : '.'));
+    if (liveCard(id)) sayOn(id, words); else toast(words);
   }
 }
 
@@ -4093,9 +4288,9 @@ document.getElementById('tools').addEventListener('click', e => {   // the phone
   const t = document.getElementById('tools');
   if (e.target.closest('button') && t.matches && (() => { try { return t.matches(':popover-open'); } catch (x) { return false; } })()) t.hidePopover();
 });
-document.getElementById('tools').addEventListener('beforetoggle', e => {    // under its button, however high the bars above it are
-  if (e.newState === 'open' && innerWidth < 1180) e.target.style.top = Math.round(document.getElementById('menu-btn').getBoundingClientRect().bottom + 6) + 'px';
-});
+const placeTools = () => { if (innerWidth < 1180) document.getElementById('tools').style.top = Math.round(document.getElementById('menu-btn').getBoundingClientRect().bottom + 6) + 'px'; };
+document.getElementById('tools').addEventListener('beforetoggle', e => { if (e.newState === 'open') placeTools(); });    // under its button, however high the bars above it are
+if (window.ResizeObserver) new ResizeObserver(() => { try { if (document.getElementById('tools').matches(':popover-open')) placeTools(); } catch (e) {} }).observe(document.getElementById('side'));   // also when the bar grows while it is open
 window.addEventListener('resize', () => { const t = document.getElementById('tools'); t.style.top = ''; try { t.hidePopover(); } catch (e) {} });
 document.getElementById('pg-back').addEventListener('click', closeFocus);
 document.getElementById('pg-prev').addEventListener('click', () => stepFocus(-1));
@@ -4184,13 +4379,13 @@ async function openWanted() {
   return true;
 }
 const bare = !location.hash && !location.search;           // the board's plain address: it opens where they chose (Your defaults on the Ask page)
-function openFirst() {                                    // the page they chose: Make it yours, else Your defaults on the Ask page
-  if (!bare || location.hash || streamOn) return;
+function openFirst() {                                    // the page they chose: Make it yours, else Your defaults on the Ask page; true when this page is left for it
+  if (!bare || location.hash || streamOn) return false;
   const on = yours.open_on || AGENT.open_on, m = lists().find(x => x.name === on);
-  if (on === 'ask') location.replace('/x/ask');
+  if (on === 'ask') { location.replace('/x/ask'); return true; }
   else if (m || (VIEWS[on] && on !== 'todo')) { history.replaceState(null, '', m ? hashFor(m.show, '', '', m.name) : hashFor(on)); render(); }
 }
-openWanted().then(gone => gone || loadYours().catch(() => {}).then(load).then(openFirst)).catch(e => { setConn(false); $empty.hidden = false; $empty.textContent = 'Could not load tasks: ' + e.message; });
+openWanted().then(gone => gone || start()).catch(e => { if (declined) return; setConn(false); $empty.hidden = false; $empty.textContent = 'Could not load tasks: ' + e.message; });
 })();
 </script>
 </body>

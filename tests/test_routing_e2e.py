@@ -61,7 +61,7 @@ class RoutingPages(_First):
         tab = self.page("/x/ask")
         self.ev(tab, "document.querySelector('textarea').value = 'words'; document.querySelector('[name=who]').value = 'agent:Codex'; document.querySelector('.more').open = true; "
                      "document.querySelector('[name=model]').value = 'two words'; document.querySelector('button.pri').click(); true")
-        self.until(tab, "!document.querySelector('#form-err').hidden")
+        self.until(tab, "!(document.querySelector('#form-err') || {hidden: true}).hidden")
         self.assertEqual(self.ev(tab, "[document.querySelector('textarea').value, document.querySelector('[name=who]').value, document.querySelector('[name=model]').value, document.querySelector('.more').open]"),
                          ["words", "agent:Codex", "two words", True])
 

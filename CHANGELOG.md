@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.7.0 - 2026-12-27
+
+* **Alerts on your phone, turned on on the board.** *Alerts on my phone* (under *More* in a narrow window): install the free ntfy app, scan the code the
+  board shows (on an iPhone, type the name it shows), send a test. Your phone then tells you when a task, a question or a reply comes in, also
+  when no browser is open, as long as the computer the board runs on is on and online. It says only that there is something on your board, never
+  what. Choose everything or only what is urgent, and quiet hours. Before, this needed a file written by hand and told only of new urgent tasks; such a file works as it did. See
+  [the reference](docs/REFERENCE.md#alerts-on-your-phone).
+* **A second press of *Mark done* no longer closes the next task.** The next task comes with its button in the same place, so a double tap closed that one too, unseen. A press
+  within 0.7 seconds of the change does nothing now, and "Done." has an *Undo* button for 7 seconds.
+* *Mark done* asks first when a step wants a file that is not there. Tick the step if no file is needed.
+* With no connection, *Mark done* says beside the button that the task is not marked done, and what to do. Before, only "Offline, retrying" showed. Send on the Ask page keeps your
+  words on the page instead of leaving it for the browser's error page.
+* When you close the sign-in, it stays closed and the page has a *Sign in* button. Before, it came back by itself and the page said it was offline.
+* When you answer, or change an answer, on a finished or cancelled task, the page says that the agent may not see it, and to press *Reopen*, then *Mark done* again.
+* A wrong passphrase says how to set a new one. At double text size, the tab names, the number on To do and the search box are no longer cut off.
+* **A proposed change to your board says what it would change now.** When you changed or reset your board in another tab, an open proposal still listed the
+  difference from before, and *Use it* could change more than it said. The list is now brought up to date, and a press on an outdated one changes nothing and says so.
+* An agent in tmux is still woken when another agent that goes by the same name has only read your message. Before, that reading stopped the wake-up.
+
 ## 0.6.1 - 2026-12-27
 
 * **What you are typing stays when the task changes under you.** When an agent closed, parked or changed the task you had open, the next task took

@@ -339,6 +339,7 @@ change anything: put every change in `board_post`, behind a form with the token.
 
 JSON API (used by the UI): `GET /api/version`, `GET /api/session`, `GET /api/csrf`, `GET /api/form-token` (session header only), `GET /api/tasks`, `GET /api/tasks/ID`,
 `GET /api/tasks/ID/go/N` (opens step N's link), `GET /api/events`, `GET /api/config`, `GET /api/budget`,
+`GET /api/yours` and `POST /api/yours` (how the board looks and opens, and an agent's proposal), `GET /api/phone` and `POST /api/phone` (alerts on the phone),
 `GET /api/files/N/download`, `GET /api/files/N/view`, `POST /api/login`, `POST /api/logout`,
 `POST /api/tasks/ID/{step,answer,approve,note,status,copy,message,read}`, `POST /api/tasks/ID/to-ask` (moves the chat to an ask),
 `POST /api/tasks/ID/was-sent` (were these words of theirs approved and then used? Changes nothing), `GET /api/tasks/ID/activity` (who is on it),
@@ -389,17 +390,58 @@ example: [Your own page](EXTEND.md#your-own-page).
 marks a task done or cancelled (everything else they did rides along); `all` (the default) wakes them on every action.
 A chat message always wakes them at once.
 
-Phone alerts, `alerts.json` in the config folder (or `FTASK_ALERTS`; off without it): when an agent adds an urgent task, ftask
-asks an [ntfy](https://ntfy.sh) server to send your phone one fixed sentence, "An urgent task needs you on the board." It never
-sends the title, project or any detail. Choose a long random topic (at least 12 characters) and subscribe to it in the ntfy app:
+Phone alerts, `alerts.json` in the config folder (or `FTASK_ALERTS`): the board writes it when you turn on *Alerts on my phone*, and you can
+write it yourself. See [Alerts on your phone](#alerts-on-your-phone).
+
+### Alerts on your phone
+
+*Alerts on my phone* on the board (under *More* in a narrow window) is off until you turn it on. Your phone then tells you when a task arrives for
+you, an agent asks a question or asks again, or an agent replies. No browser has to be open: the board itself (`ftask serve`) sends the alert, so the
+computer it runs on has to be on and online.
+
+* It goes through [ntfy](https://ntfy.sh), a free app for Android and iPhone, and its public server ntfy.sh. Install the app, then scan the code the
+  board shows (Android), or press + in the app and type the name the board shows (iPhone). *Send a test alert* checks it.
+* What is sent is one fixed sentence: "There is something for you on your board.", or "Something urgent is waiting for you on your board." when
+  you chose only what is urgent. A test alert says that it is one. Never a title, a project or any detail. The server learns when your board had
+  news, and nothing about it.
+* The name your phone follows is made by the board, long and random. Whoever has it sees when you get an alert and can send you false ones, so keep
+  it to yourself; *Use a new code* makes another. It is never shown in streaming mode. It is kept in `alerts.json`. The file the board writes is
+  for your account alone; on Windows it has the rights of its folder, which is in your own profile unless `FTASK_ALERTS` names another place. A
+  file you wrote yourself keeps the rights you gave it until the board writes it: see that nobody else can read it.
+* *Everything that needs me*, or *Only what is urgent*: tasks of priority 10 or more urgent, and replies on them.
+* A task you have opened or answered before the alert went is not told, and neither is a reply you have read. At most one alert in two minutes;
+  what comes meanwhile is told in one more.
+* Quiet from 22:00 to 07:00 unless you untick it: what still waits for you at seven is told then. The hours are in the board's time zone.
+* When an alert cannot be sent (the computer is offline, the server is busy), the board tries again, every ten minutes at the slowest, and
+  *Alerts on my phone* says so. Should the computer hang for good on finding the server, four times over, it tries no more until those end or
+  the board is started again.
+* The agents' own tasks do not alert, unless one asks you something (a question, a text to approve, a file). "Done for you" cards do not
+  either, but an agent's reply on one does. What you do yourself never does, on the board or on its Ask page.
+* Two boards running on the same database tell you once. If one stops in the middle of telling you, the other does it a minute later. An alert
+  the server took more than ten seconds over is cut off and sent again later, so it can reach you twice; none is left out.
+* Only the board on your real database offers it. A board started with `--db` or `FTASK_DB` does when `FTASK_ALERTS` names its file.
+* A hosted board has its own alerts instead, with no other app: *Alerts on this device* on its account page.
+
+`alerts.json` by hand. You can write or change the file yourself; the board reads it again within seconds:
 
 ```json
-{"ntfy_topic": "a-long-random-name-of-yours", "server": "https://ntfy.sh", "max_priority": 10, "quiet": "22:00-07:00",
- "board_url": "https://yourmachine.your-tailnet.ts.net/", "min_gap_s": 120}
+{"ntfy_topic": "a-long-random-name-of-yours", "what": "all", "on": true, "server": "https://ntfy.sh", "max_priority": 10,
+ "quiet": "22:00-07:00", "board_url": "https://yourmachine.your-tailnet.ts.net/", "min_gap_s": 120}
 ```
 
-Only `ntfy_topic` is required; the other values shown are the defaults, except `board_url` (empty), the page a tap opens. The
-address it opens contains the task's id.
+Only `ntfy_topic` is required (12 to 64 characters). `what` is `all` or `urgent`. The other values shown are the defaults, except `board_url` (empty): the
+address a tap on the alert opens. It goes to the server with every alert of news (not with a test alert), as you wrote it, so leave it out when the
+address itself is private; without it a tap opens ntfy. `server` is for an ntfy server of your own, its address without a path
+(`https://ntfy.example.org`); the board then tells the phone that address. `quiet` takes other hours, or `""` for none. The board
+also writes `turn` and `since` when alerts are turned on there (which turning-on this is, and the newest event on the board then, from which it
+counts): leave them as they are, and turn alerts off and on with the switch on the board. If you change `on` in such a file by hand, what
+came while it was off is told when it is on again. A file of your own needs neither, and counts from when the board first reads it.
+
+A file without `what`, as ftask had it before the board could turn alerts on, works as it did: one alert when an agent adds an urgent task, "An urgent
+task needs you on the board.", sent by the program that adds the task, also while the board is not running. In the quiet hours the ntfy server holds
+it until they end, and a tap opens that task at `board_url` (the address and the task's short id go to the server for that). Turning such alerts off
+and on again on the board leaves the file the old way. A choice under *What to tell me* writes `what`, and the board takes over. A name ntfy would
+not take (more than 64 characters, or others than letters, digits, `-` and `_`) shows as off on the board: turning alerts on there makes a new name.
 
 ### Alerts on your computer
 
@@ -415,7 +457,7 @@ a task arrives for you, an agent asks a question or asks again, or an agent repl
 * A tab you cannot see does not lengthen your sign-in. When the sign-in has run out and there is news, one alert says so.
 * With alerts on, a reply on the open task stays new until you work in the board's window.
 * What you do yourself does not alert, also when you do it on another device.
-* The agents' own tasks and "Done for you" cards do not alert. Browsers on phones cannot show these alerts: use `alerts.json` above.
+* The agents' own tasks and "Done for you" cards do not alert. Browsers on phones cannot show these alerts: use *Alerts on my phone*, above.
 * It needs `http://localhost:4747` or an `https` address (`tailscale serve` gives one).
 * A hosted board has its own alerts instead, which also reach your phone: *Alerts on this device* on its account page.
 

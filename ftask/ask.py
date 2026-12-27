@@ -561,6 +561,7 @@ JS = r"""
       if (!ta.value.trim()) msg = 'Type or dictate what you want first.';
       else if (files.length > +form.dataset.maxFiles) msg = 'At most ' + form.dataset.maxFiles + ' files at a time.';
       else if (size > +form.dataset.maxBytes) msg = 'The files are too big together (the limit is ' + Math.round(form.dataset.maxBytes / 1048576) + ' MB).';
+      else if (navigator.onLine === false) msg = 'Not sent: there is no connection. Your words stay here; press Send when it is back.';
       if (msg || btn.disabled) { e.preventDefault(); if (msg) { err.textContent = msg; err.hidden = false; err.scrollIntoView({ block: 'center' }); } return; }
       store.set(key, ta.value);
       btn.disabled = true; btn.textContent = 'Sending…';

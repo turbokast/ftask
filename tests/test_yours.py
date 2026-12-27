@@ -131,6 +131,24 @@ class Board(TempDbCase):
         with self.assertRaises(st.ValidationError):
             yours.act(self.s, "undo", seen_set=p["set"])
 
+    def test_a_proposal_that_changes_nothing_any_more_leaves_undo_alone(self):
+        for look in ("dark", "light"):
+            yours.act(self.s, "use", self.propose({"look": look}) and yours.page(self.s)["ask"]["id"])
+        self.propose({"look": "dark"})
+        p = yours.act(self.s, "undo", seen_set=yours.page(self.s)["set"])
+        self.assertEqual(p["ask"]["words"], [])
+        q = yours.act(self.s, "use", p["ask"]["id"], p["set"])
+        self.assertEqual((q["set"], q["ask"]), (p["set"], None))
+        self.assertEqual(yours.act(self.s, "undo", seen_set=q["set"])["words"], [])          # back to the original in one step
+
+    def test_another_order_is_told_beside_other_changes(self):
+        a, b = {"name": "Alpha", "show": "todo", "max_minutes": 5}, {"name": "Beta", "show": "todo", "max_minutes": 9}
+        said = [w["what"] for w in yours.words({"look": "dark", "lists": [b, a]}, {"lists": [a, b]})]
+        self.assertEqual(said, ["Light or dark", "Your lists"])
+        c = {**a, "name": "Gamma"}
+        self.assertEqual([w["what"] for w in yours.words({"lists": [a, c, b]}, {"lists": [a, b]})], ["New list"])
+        self.assertEqual([w["what"] for w in yours.words({"lists": [b]}, {"lists": [a, b]})], ["Removed"])
+
     def test_leave(self):
         t = self.propose()["task"]
         p = yours.act(self.s, "leave", yours.page(self.s)["ask"]["id"])

@@ -163,16 +163,18 @@ def _moot(conn, task_id, seq, close_only) -> str:
     ev = conn.execute("SELECT detail FROM events WHERE seq=?", (seq,)).fetchone()
     if ev is None or json.loads(ev["detail"] or "{}").get("moved_to"):
         return "the chat moved to an ask"
-    last = next((r["actor"] for r in conn.execute("SELECT actor FROM events WHERE task_id=? AND seq<? AND actor!=? AND kind NOT IN ('seen','delivered') "
-                                                  "ORDER BY seq DESC", (task_id, seq, hooks.FOUNDER)) if not str(r["actor"] or "").startswith(hooks.unattended())), None)
-    for e in conn.execute("SELECT kind, actor, detail FROM events WHERE task_id=? AND seq>? ORDER BY seq", (task_id, seq)):
+    # whose pane it is: the last that worked on it (as in hooks.record_owners), by its session, since two agents can go by one name
+    last = next((r for r in conn.execute("SELECT actor, session FROM events WHERE task_id=? AND seq<? AND actor NOT IN (?,'backfill') "
+                                         "AND kind NOT IN ('seen','delivered','used','released') ORDER BY seq DESC", (task_id, seq, hooks.FOUNDER))
+                 if not str(r["actor"] or "").startswith(hooks.unattended())), None)
+    for e in conn.execute("SELECT kind, actor, session, detail FROM events WHERE task_id=? AND seq>? ORDER BY seq", (task_id, seq)):
         d = json.loads(e["detail"] or "{}")
         if e["actor"] == hooks.FOUNDER:
             if _counts(e["kind"], close_only):
                 return "a later event carries it"
         elif e["kind"] == "delivered" and d.get("how") in st.FINAL_HOWS and (d.get("upto") or 0) >= seq:
             return "it was delivered another way"
-        elif e["kind"] == "seen" and (last != e["actor"] or d.get("also")):
+        elif e["kind"] == "seen" and (last is None or not st._same_agent(e["session"] or "", e["actor"], last["session"] or "", last["actor"])):
             continue                                            # somebody else had a look
         elif e["kind"] not in NOT_A_SIGN and not str(e["actor"] or "").startswith(hooks.unattended()):
             return "an agent is on it"

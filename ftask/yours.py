@@ -307,7 +307,8 @@ def words(s, old=None) -> list:
     gone = [n for n in was if n not in [x["name"] for x in s.get("lists") or []]]
     if gone:
         row("Removed", ", ".join(map(_q, gone)))
-    if not out and not every and s.get("lists") != o.get("lists"):
+    names = [x["name"] for x in s.get("lists") or []]
+    if not every and [n for n in names if n in was] != [n for n in was if n in names]:
         row("Your lists", "In another order: " + ", ".join(_q(x["name"]) for x in s["lists"]))
     return out
 
@@ -412,7 +413,8 @@ def propose(store, changes, why, actor, original=False) -> dict:
 
 
 def act(store, do, pid="", seen_set=None, actor="founder") -> dict:
-    """The human's own press, from a signed-in tab only: use | leave (the proposal `pid`) | undo | original (of the settings `seen_set`)."""
+    """The human's own press, from a signed-in tab only: use | leave (the proposal `pid`) | undo | original.
+    `seen_set`: the settings that were on the screen. What a proposal would change is told against those."""
     if actor != "founder":
         _bad("only the human changes the board, on the board")
     done = {}
@@ -422,7 +424,9 @@ def act(store, do, pid="", seen_set=None, actor="founder") -> dict:
             a = r["ask"]
             if not a or a["id"] != pid or not _waits(store.get(a["task"])):
                 raise st.StepChanged("Your agent changed or withdrew this proposal. Look at it again, then decide.")
-            if do == "use":
+            if do == "use" and seen_set is not None and seen_set != r["set"]:      # None: a page opened before an update
+                raise st.StepChanged("Your board changed in another tab meanwhile. Look again, then decide.")
+            if do == "use" and a["settings"] != r["now"]:      # else Undo would have a step that changes nothing
                 r["past"], r["now"] = [*r["past"], r["now"]][-MAX_PAST:], a["settings"]
             r["ask"], r["last"] = None, {"task": a["task"], "used": do == "use"}
             done["task"] = a["task"]

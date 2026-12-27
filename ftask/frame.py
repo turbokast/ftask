@@ -63,9 +63,10 @@ body.pf { margin: 0; background: var(--paper); color: var(--ink); font: 400 var(
   .pf-nav a span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   .pf-nav a svg.i { width: 24px; height: 24px; }
   .pf-nav a[aria-current="page"] { color: var(--go-text); }
-  .pf-n { position: absolute; top: 4px; left: calc(50% + 6px); font-size: .66rem; padding: 0 5px; min-width: 18px; line-height: 16px; }
+  .pf-n { position: absolute; top: 4px; left: calc(50% + 6px); font-size: .66rem; padding: 0 5px; min-width: 18px; line-height: 1.5; }
   .pf-in { padding: var(--s4) var(--s4) calc(var(--tabbar) + env(safe-area-inset-bottom) + var(--s6)); }
 }
+@media (max-width: 15em) { .pf-nav a { font-size: .54rem; } }   /* a phone with text at 200% */
 /* tablet: one top bar */
 @media (min-width: 760px) and (max-width: 1179px) {
   .pf-side { position: sticky; top: 0; z-index: 30; display: flex; align-items: center; gap: var(--s5); padding: var(--s2) var(--s4); background: var(--paper); border-bottom: 1px solid var(--rule); flex-wrap: wrap; }

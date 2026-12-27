@@ -24,6 +24,10 @@ class PackageDataTests(unittest.TestCase):
         self.assertEqual({server["version"], server["packages"][0]["version"]}, {ftask.__version__})
         self.assertIn(f"<!-- mcp-name: {server['name']} -->", (ROOT / "README.md").read_text(encoding="utf-8"))
 
+    def test_the_source_package_leaves_the_tests_out(self):
+        # setuptools adds tests/test*.py by itself, without helpers.py and the other files they need: they could not run
+        self.assertIn("prune tests", (ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines())
+
 
 if __name__ == "__main__":
     unittest.main()

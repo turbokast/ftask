@@ -312,7 +312,7 @@ class TypedWordsStayTests(ApproveUiCase):
         self.close("waiting", waiting_on="Sam")
         with mock.patch.object(self.store, "set_status", side_effect=st.DatabaseBusy("database is busy")):
             self.press("Move to To do")
-            self.until(self.tab, "/Could not update/.test(document.getElementById('conn').textContent)")
+            self.until(self.tab, "/Not reopened: /.test((document.querySelector('.actions .not-closed') || {}).textContent)")
         time.sleep(1)
         self.assertEqual(self.js("[%s, %s.value, !!document.querySelector('.left-note'), /view=todo/.test(location.hash)]" % (TITLE, CHAT)),
                          ["Approve the reply", "wait", True, True])
@@ -1498,6 +1498,16 @@ class TypedWordsStayTests(ApproveUiCase):
                     self.until(self.tab, self.GONE + ".join() === 'Mine.'")
                 self.js("window.__answer(); true")
                 self.until(self.tab, "!document.querySelector('.card .step-gone')")
+
+    def test_a_slow_board_never_calls_sent_words_not_approved(self):
+        self.approves()
+        self.js("(() => { const f = window.fetch; window.fetch = (u, o) => /was-sent$/.test(String(u)) ? new Promise(ok => setTimeout(ok, 3000)).then(() => f(u, o)) : f(u, o); return true; })()")
+        self.js("window.__seen = []; setInterval(() => window.__seen.push(...%s), 20); true" % self.GONE)
+        self.store.mark_used("t/mail", 1, actor="agent")
+        self.put("Approve the reply", "t/mail", steps=["Read the brief", self.step(value="Next mail")])
+        self.until(self.tab, "!!document.querySelector('.card .step-gone')")
+        self.until(self.tab, "!document.querySelector('.card .step-gone')")
+        self.assertEqual(self.js("window.__seen"), [])
 
     # What the review of these found (ezdyzd): whose words they are, also when two people get the same ones.
     def boxes(self):

@@ -54,7 +54,7 @@ the line that connects you. Do not look for a way round a prompt.
 
 ## 1. Install the command
 
-**Check:** `ftask --version` prints `ftask 0.7.0` or a later version. Then go to step 2. If it prints an older version, do not install it
+**Check:** `ftask --version` prints `ftask 0.8.0` or a later version. Then go to step 2. If it prints an older version, do not install it
 again: follow *A newer version*, near the end of this page, then go to step 2.
 
 Use the first of these that fits:

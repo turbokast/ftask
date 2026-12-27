@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="ftask alerts">
+<title>ftask alerts</title>
+<link rel="manifest" href="app.webmanifest">
+<link rel="apple-touch-icon" href="/phone/icon-192.png">
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/phone/page.css">
+</head>
+<body>
+<main>
+  <p class="brand"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M15 34 27 46 50 19"/></svg>ftask</p>
+  <h1>Alerts on this <span class="dev">phone</span></h1>
+
+  <section class="s" id="s-load"><p class="lede">One moment.</p></section>
+
+  <section class="s" id="s-ready" hidden>
+    <p class="lede">Your <span class="dev">phone</span> tells you when an agent needs you on your ftask board: a new task, a question or a reply.</p>
+    <button class="btn" type="button" id="go">Turn on alerts</button>
+    <p class="small">Your <span class="dev">phone</span> asks whether this page may send notifications, sometimes twice. Choose <b>Allow</b> each time.</p>
+  </section>
+
+  <section class="s" id="s-home" hidden>
+    <p class="lede">On an iPhone or iPad, alerts need this page on your Home Screen. It takes a moment.</p>
+    <ol>
+      <li>Tap <b>Share</b> <svg class="share" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m0 0L8 7m4-4 4 4M6 11H5v10h14V11h-1"/></svg> in the browser's bar. Not there? Tap the three dots (<b>•••</b>) first, then <b>Share</b>.</li>
+      <li>Scroll down to <b>Add to Home Screen</b>. If it offers <b>Open as Web App</b>, leave that on. Then tap <b>Add</b>.</li>
+      <li>Open <b>ftask alerts</b> from your Home Screen and press <b>Turn on alerts</b>.</li>
+    </ol>
+    <p class="small">Still no <b>Add to Home Screen</b>? Open this page in Safari.</p>
+  </section>
+
+  <section class="s" id="s-on" hidden>
+    <p class="lede" id="on-said" tabindex="-1">An alert has arrived on this <span class="dev">phone</span>.</p>
+    <p id="on-more">When one arrives, open your board on your computer to see what is waiting.</p>
+    <p class="row"><button class="btn quiet" type="button" id="again">Send to my board again</button><button class="btn quiet" type="button" id="off"><span>Turn off on this <span class="dev">phone</span></span></button></p>
+    <p class="small" id="again-why"><b>Send to my board again</b> is for when your board still shows the code and not this <span class="dev">phone</span>.</p>
+  </section>
+
+  <section class="s" id="s-no" hidden><p class="lede" id="no" tabindex="-1"></p></section>
+
+  <p class="err" id="err" role="alert" hidden></p>
+</main>
+<footer>
+  <p class="small">An alert says only that there is something on your board, never what. <a href="/phone/">How this works</a></p>
+</footer>
+<script src="/phone/page.js"></script>
+</body>
+</html>

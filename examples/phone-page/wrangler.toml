@@ -1,0 +1,9 @@
+# The page for the phone and its mailbox, as a Cloudflare Pages project. See README.md.
+name = "my-ftask-phone-page"
+compatibility_date = "2026-10-01"
+pages_build_output_dir = "public"
+
+[[d1_databases]]
+binding = "PAIR"
+database_name = "ftask-phone"
+database_id = "PUT-THE-ID-OF-YOUR-DATABASE-HERE"

@@ -399,30 +399,80 @@ write it yourself. See [Alerts on your phone](#alerts-on-your-phone).
 you, an agent asks a question or asks again, or an agent replies. No browser has to be open: the board itself (`ftask serve`) sends the alert, so the
 computer it runs on has to be on and online.
 
-* It goes through [ntfy](https://ntfy.sh), a free app for Android and iPhone, and its public server ntfy.sh. Install the app, then scan the code the
-  board shows (Android), or press + in the app and type the name the board shows (iPhone). *Send a test alert* checks it.
-* What is sent is one fixed sentence: "There is something for you on your board.", or "Something urgent is waiting for you on your board." when
-  you chose only what is urgent. A test alert says that it is one. Never a title, a project or any detail. The server learns when your board had
-  news, and nothing about it.
-* The name your phone follows is made by the board, long and random. Whoever has it sees when you get an alert and can send you false ones, so keep
-  it to yourself; *Use a new code* makes another. It is never shown in streaming mode. It is kept in `alerts.json`. The file the board writes is
-  for your account alone; on Windows it has the rights of its folder, which is in your own profile unless `FTASK_ALERTS` names another place. A
-  file you wrote yourself keeps the rights you gave it until the board writes it: see that nobody else can read it.
+* There is nothing to install on the phone. Press *Turn on* and scan the code the board shows with the phone's camera. On the page that opens, press
+  *Turn on alerts* and choose *Allow* (some phones ask twice). The board says when the phone is connected, a first alert arrives on it, and the page
+  then says so. From then on the phone's own browser shows the alerts, also when it is closed. If the board says a phone is connected
+  and no alert arrives on it, press *Forget* and connect it again.
+* On Android: Chrome (tried, on Android 15). Firefox, Edge and Samsung Internet should work too. On an iPhone or iPad: iOS 16.4 or later (not tried on a
+  real one yet), and the page first goes on the Home Screen (*Share*, then
+  *Add to Home Screen*); you turn the alerts on in the page opened from there. Apple allows alerts from a web page only that way, and the page says how.
+  A tablet or another computer connects the same way.
+* Up to four phones. Each is listed in the box with *Forget*; *Connect another phone* shows a new code. A phone on which you turned the alerts off (on that
+  page, or in its browser's settings), or whose browser was reset or gave the page a new alert address, is taken off the list when the next alert finds
+  it gone, and the box says so (in its first ten minutes a phone stays listed, because an alert service may not know a new address at once). Connect it again with a new code; on an iPhone that is a new page on the Home Screen, and the old one can go.
+* How an alert sounds and whether it pops up is for the phone to say: its settings for notifications from the browser, or from the site.
+* What is sent is nothing but a signed, empty message to the alert service of the phone's browser (Google's, Apple's, Mozilla's or Microsoft's). The phone
+  itself then shows one fixed sentence: "There is something for you on your board." Never a title, a project or any detail, and a test alert looks the
+  same. Only two others exist: the first alert says that alerts work there, and should the phone's browser change its alert address, the phone says once
+  that it has to be connected again. The service learns when your board had news, and nothing about it. A tap on the alert opens the page you turned them on with, not your board.
+* The page for the phone is on ftask.dev, the site of ftask. It is needed because a phone's browser allows alerts only from a page with a secure
+  address, which a board on your own computer does not have. You trust that site with two things. It connects the phone: the phone's browser gives the
+  page an address at its alert service, the page holds it until your board has fetched it, and your board fetches it with a secret only it has and has
+  it deleted there; unfetched, it is deleted within about half an hour. And it shows the alert: the fixed sentence is put on the screen by the page's
+  own small program in the phone's browser, which comes from that site.
+* The site never gets anything of your board: no task, no name, no text. It sees the network addresses of the phone and of your computer, as any site
+  you open does. After the phone is connected, your board sends straight to the alert service, and that takes a message for your phone only when it is
+  signed with your board's key, which never leaves your computer. The page's code is in [`examples/phone-page`](../examples/phone-page), and you
+  can serve it yourself (`phone_page`, below).
+* The code is good for half an hour. Keep it to yourself: a phone that opens it is connected to your alerts (it then shows in the list, where you can
+  forget it). It is never shown in streaming mode. *Cancel* takes it back,
+  and so does turning the alerts off, on this board or on another one that uses the same files.
+* The key and the phones' alert addresses are kept in `alerts.json`. The file the board writes is for your account alone; on Windows it has the rights
+  of its folder, which is in your own profile unless `FTASK_ALERTS` names another place.
 * *Everything that needs me*, or *Only what is urgent*: tasks of priority 10 or more urgent, and replies on them.
 * A task you have opened or answered before the alert went is not told, and neither is a reply you have read. At most one alert in two minutes;
   what comes meanwhile is told in one more.
 * Quiet from 22:00 to 07:00 unless you untick it: what still waits for you at seven is told then. The hours are in the board's time zone.
-* When an alert cannot be sent (the computer is offline, the server is busy), the board tries again, every ten minutes at the slowest, and
-  *Alerts on my phone* says so. Should the computer hang for good on finding the server, four times over, it tries no more until those end or
-  the board is started again.
+* When an alert cannot be sent (the computer is offline, the service is busy), the board tries again, every ten minutes at the slowest, and
+  *Alerts on my phone* says so. With several phones, only those that did not get it are tried again. Should the computer hang for good on finding the
+  service, four times over, it tries no more until those end or the board is started again.
 * The agents' own tasks do not alert, unless one asks you something (a question, a text to approve, a file). "Done for you" cards do not
   either, but an agent's reply on one does. What you do yourself never does, on the board or on its Ask page.
 * Two boards running on the same database tell you once. If one stops in the middle of telling you, the other does it a minute later. An alert
-  the server took more than ten seconds over is cut off and sent again later, so it can reach you twice; none is left out.
+  the service took more than ten seconds over is cut off and sent again later, so it can reach you twice; none is left out.
 * Only the board on your real database offers it. A board started with `--db` or `FTASK_DB` does when `FTASK_ALERTS` names its file.
-* A hosted board has its own alerts instead, with no other app: *Alerts on this device* on its account page.
+* A hosted board has its own alerts instead: *Alerts on this device* on its account page.
 
-`alerts.json` by hand. You can write or change the file yourself; the board reads it again within seconds:
+`alerts.json` as the board writes it for this:
+
+```json
+{"via": "push", "what": "all", "on": true, "quiet": "22:00-07:00", "max_priority": 10, "min_gap_s": 120,
+ "push": {"key": "...", "phones": [{"id": "1a2b3c4d", "endpoint": "https://fcm.googleapis.com/...", "kind": "android", "at": 1766800000}]}}
+```
+
+`what` is `all` or `urgent`; `quiet` takes other hours, or `""` for none; `max_priority` and `min_gap_s` are shown with their defaults and can be left out. Leave `push` to the
+board: `key` signs the alerts, so keep the file to yourself, and a phone is connected only with the code. The board also writes `turn` and `since` (which
+turning-on this is, and the newest event on the board then, from which it counts): leave them as they are. `"phone_page": "https://alerts.example.org"`
+names another place for the phone's page, for whoever serves it themselves ([`examples/phone-page`](../examples/phone-page) has the files and the
+steps); it must be an address with https and without a path.
+
+#### Through the ntfy app
+
+Before the board could do the above, alerts went through [ntfy](https://ntfy.sh), a free app for Android and iPhone, and its public server ntfy.sh.
+That still works, and suits whoever has an ntfy server of their own. *Use the ntfy app instead* turns it on; a board that has it offers *Connect my phone
+without ntfy*, and goes on telling the app until a phone is connected.
+
+* Install the app, then scan the code the board shows (Android), or press + in the app and type the name the board shows (iPhone). *Send a test alert*
+  checks it.
+* What is sent is one fixed sentence: "There is something for you on your board.", or "Something urgent is waiting for you on your board." when
+  you chose only what is urgent. A test alert says that it is one. Never a title, a project or any detail. The server learns when your board had
+  news, and nothing about it.
+* The name your phone follows is made by the board, long and random. Whoever has it sees when you get an alert and can send you false ones, so keep
+  it to yourself; *Use a new code* makes another. It is never shown in streaming mode. It is kept in `alerts.json`. A file you wrote yourself keeps
+  the rights you gave it until the board writes it: see that nobody else can read it.
+* What to tell, the quiet hours and the tries after a failure are as above.
+
+`alerts.json` by hand, for ntfy. You can write or change the file yourself; the board reads it again within seconds:
 
 ```json
 {"ntfy_topic": "a-long-random-name-of-yours", "what": "all", "on": true, "server": "https://ntfy.sh", "max_priority": 10,

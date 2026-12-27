@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.0 - 2026-12-27
+
+* **Alerts on your phone need no app now.** Turn on *Alerts on my phone*, scan the code with the phone's camera, press *Turn on alerts* on the page that opens and
+  allow them. That is all: the phone's own browser shows the alerts from then on, also when it is closed. Tried with Chrome on Android; Firefox, Edge and Samsung Internet should work too.
+  On an iPhone or iPad (iOS 16.4 or later) the page first goes on the Home Screen, as Apple asks, and says how; not tried on a real one yet. Up to four phones; each is listed with *Forget*. What
+  you are told has not changed: that there is something on your board, never what, with your choice of everything or only what is urgent, and quiet hours.
+* The page for the phone is on ftask.dev, because a phone's browser allows alerts only from a page with a secure address. You trust that site with connecting the
+  phone and with showing the alert; it never gets anything of your board. The alerts themselves go from your computer straight to the alert service of the phone's
+  browser, signed with a key that stays in `alerts.json` on your computer, and they are empty: the phone shows a fixed sentence by itself. The page's code is in
+  `examples/phone-page`, for reading and for serving it yourself. See [the reference](docs/REFERENCE.md#alerts-on-your-phone).
+* Alerts through the ntfy app go on as they were. *Use the ntfy app instead* turns them on that way, and a board that has them offers *Connect my phone without ntfy*.
+
 ## 0.7.0 - 2026-12-27
 
 * **Alerts on your phone, turned on on the board.** *Alerts on my phone* (under *More* in a narrow window): install the free ntfy app, scan the code the

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<title>Alerts on your phone, with no app - ftask</title>
+<meta name="description" content="How an ftask board on your own computer alerts your phone without an app, and what this site sees of it.">
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/phone/page.css">
+</head>
+<body class="doc">
+<main>
+  <p class="brand"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M15 34 27 46 50 19"/></svg><a href="/">ftask</a></p>
+  <h1>Alerts on your phone, with no app</h1>
+  <p>An ftask board on your own computer can tell your phone when an agent needs you. Nothing is installed on the phone: its browser shows the alert.</p>
+
+  <h2>Turn it on</h2>
+  <ol>
+    <li>On your board, open <b>Alerts on my phone</b> and press <b>Turn on</b>. It shows a code.</li>
+    <li>Scan the code with your phone's camera and open the page.</li>
+    <li>Press <b>Turn on alerts</b> and choose <b>Allow</b>. On an iPhone or iPad, the page first asks you to add it to your Home Screen.</li>
+  </ol>
+  <p>A first alert arrives within a few seconds, the page says so, and the board lists your phone. Alerts arrive whenever the computer the board runs on is on and online.</p>
+  <p>Tried with Chrome on Android. It should also work in Firefox, Edge and Samsung Internet, and on an iPhone or iPad with iOS 16.4 or later; those are not tried yet.</p>
+
+  <h2>What an alert says</h2>
+  <p>One fixed sentence: "There is something for you on your board." Never a title, a name or any detail. The message your board sends is empty; your phone adds the sentence itself. A tap on the alert opens this site's page, not your board: open the board as you always do.</p>
+
+  <h2>What this site does, and what you trust it with</h2>
+  <p>A phone's browser allows alerts only from a page with a secure address, and a board on your own computer has none. So the page is here, and it does two things. It connects the phone: the browser gets an address at its maker's alert service (Google, Apple, Mozilla or Microsoft), the page leaves that address here, your board fetches it within seconds, and it is then deleted. Unfetched, it is deleted within about half an hour. And it shows the alert: the fixed sentence is put on the screen by this page's own small program in your phone's browser.</p>
+  <p>You trust this site with those two things. It never gets anything of your board: no task, no name, no text. It sees the network addresses of your phone and of your computer, as any site you open does. After the phone is connected, your board sends its alerts straight to the alert service, not through this site, and the alert service takes a message for your phone only when it is signed with your board's key, which never leaves your computer.</p>
+  <p>The code of this page is public, in <a href="https://github.com/turbokast/ftask/tree/main/examples/phone-page">the ftask repository</a>. Whoever would rather trust nobody else can serve it themselves and name its address in the board's settings file.</p>
+  <p>If your board says a phone is connected and no first alert arrives on it, press <b>Forget</b> on the board and connect it again.</p>
+
+  <h2>Turn it off</h2>
+  <p>On the board: <b>Alerts on my phone</b>, then <b>Turn off</b>, or <b>Forget</b> beside one phone. On the phone: open the page again and press <b>Turn off on this phone</b>, or block notifications for ftask.dev in the browser's settings.</p>
+</main>
+<footer><p class="small"><a href="https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#alerts-on-your-phone">The reference</a> has the details, and the ntfy app as another way. <a href="/">ftask.dev</a></p></footer>
+</body>
+</html>

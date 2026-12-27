@@ -704,7 +704,7 @@ html[data-stream] #yours-open, html[data-stream] #mine-sec { display: none; }
 #phone p.ph-said:focus { outline: 0; }
 #phone ol { margin: 0; padding-left: 1.4rem; color: var(--ink-2); }
 #phone ol > li { margin-top: var(--s3); padding-left: 2px; }
-#phone .ph-qr { display: block; width: min(11.5rem, 64vw); margin-top: var(--s3); padding: 0; border-radius: var(--r2); overflow: hidden; background: #fff; }
+#phone .ph-qr { display: block; width: min(15rem, 70vw); margin-top: var(--s3); padding: 0; border-radius: var(--r2); overflow: hidden; background: #fff; }
 #phone .ph-qr svg { display: block; width: 100%; height: auto; }
 #phone .ph-name { display: flex; gap: var(--s3); align-items: center; flex-wrap: wrap; margin-top: var(--s2); }
 #phone .ph-name code { padding: 6px 10px; background: var(--code-bg); border: 1px solid var(--rule); border-radius: var(--r1); color: var(--ink); font-size: .95rem; user-select: all; overflow-wrap: anywhere; }
@@ -712,6 +712,12 @@ html[data-stream] #yours-open, html[data-stream] #mine-sec { display: none; }
 #phone label.ph-pick { display: flex; gap: var(--s3); align-items: flex-start; min-height: 44px; padding: 10px 0 0; color: var(--ink); cursor: pointer; }
 #phone label.ph-pick input { flex: none; width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--go); }
 #phone .dlg-actions { margin-top: var(--s4); }
+#phone ul.ph-phones { list-style: none; margin: var(--s2) 0 0; padding: 0; }
+#phone ul.ph-phones li { display: flex; gap: var(--s3); align-items: center; justify-content: space-between; min-height: 48px; padding: 6px 0; border-bottom: 1px solid var(--rule); color: var(--ink); }
+#phone ul.ph-phones .btn, #phone p.ph-row .btn { flex: none; min-height: 44px; }
+#phone p.ph-row { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: center; }
+#phone p.ph-wait { color: var(--ink); font-weight: 500; }
+#phone details.ph-link { margin-top: var(--s3); } #phone details.ph-link summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
 html[data-stream] #phone-open { display: none; }
 .chip-btn .li { width: 14px; height: 14px; flex: none; }
 @media (max-width: 759px) {
@@ -1473,9 +1479,11 @@ async function backYours(what, btn) {
 document.getElementById('yours-open').addEventListener('click', () => { drawYours(); $yours.showModal(); });
 
 // ---------- alerts on the phone ----------
-// The board itself tells the phone, through the ntfy app (alerts.py). Here: the switch, the code the phone scans, a test, and what to tell.
-// Never on air: the name the phone follows is all that keeps others out of it.
+// The board itself tells the phone (alerts.py): with nothing installed there, through what its browser has built in, or through the
+// ntfy app. Here: the switch, the code the phone scans, the phones that are connected, a test, and what to tell.
+// Never on air: the code that is out, or the name the phone follows in ntfy, is all that keeps others out of it.
 let phoneSaid = '', phoneBusy = false, phoneAsk = 0;      // phoneAsk: only the answer to the newest question about the alerts is shown
+let phonePoll = 0;                                        // the next look for a phone while a code is out (phoneWatch)
 async function loadPhone(pressed) {
   const g = gen, n = ++phoneAsk;
   let p;
@@ -1490,7 +1498,7 @@ function phoneUi() {
   tellUi();
   if (!shown) { phoneEmpty(); if ($phone.open) $phone.close(); } else if ($phone.open) drawPhone();
 }
-function phoneEmpty() { document.getElementById('ph-body').replaceChildren(); document.getElementById('ph-acts').replaceChildren(); $phErr.hidden = true; $phErr.textContent = ''; phoneSaid = ''; }      // a closed box holds no name
+function phoneEmpty() { clearTimeout(phonePoll); document.getElementById('ph-body').replaceChildren(); document.getElementById('ph-acts').replaceChildren(); $phErr.hidden = true; $phErr.textContent = ''; phoneSaid = ''; }      // a closed box holds no name
 function phoneForget(e) {                                 // signed out: the page no longer holds the name, and an open box closes
   if (e.status !== 401 && !declined) return;
   if ($phone.open) $phone.close();
@@ -1508,19 +1516,44 @@ async function phoneDo(btn, body, said) {                 // one press: ask the 
   if (g !== gen) { loadPhone().catch(() => {}); return; } // the mode changed meanwhile: the answer holds the name and is dropped; what was asked while this ran was dropped too, so ask again, in the mode it is now
   if (err) {
     phoneForget(err);
-    if (test) phoneUi(); else await loadPhone().catch(() => phoneUi());     // what the board really holds; drawn again, the buttons can be pressed
+    await loadPhone().catch(() => phoneUi());             // what the board really holds (a test may have found a phone gone); drawn again, the buttons can be pressed
     if (g !== gen || !$phone.open) return;
     back(key); $phErr.textContent = err.message; $phErr.hidden = false;
     return;
   }
   if (!test) { phoneAsk++; phone = r; }                   // newer than the answer to any question asked before it
+  else if (r && r.of && r.sent < r.of) {                  // with several phones: not every one had the test, and one found gone has left the list
+    said = 'A test is on its way to ' + r.sent + ' of ' + r.of + ' phones.' + (r.why ? ' One could not be reached: ' + r.why + '.' : '');
+    await loadPhone().catch(() => {});
+    if (g !== gen) return;
+  }
   if (!$phone.open) { phoneUi(); return; }                // closed meanwhile: the menu says what is so, and nothing is shown or given the focus
   phoneSaid = said || '';
   phoneUi(); announce(phoneSaid || (phone.on ? 'Alerts on your phone are on' : 'Alerts on your phone are off'));
-  if (['on', 'new'].includes(body.do) || !back(key)) {    // a new code is read from the top; a choice just made is not scrolled away
+  if (['on', 'new', 'pair', 'unpair', 'forget'].includes(body.do) || !back(key)) {    // a new code is read from the top; a choice just made is not scrolled away
     const top = $phone.querySelector('.ph-said') || document.getElementById('ph-close');
     $phone.scrollTop = 0; if (top) top.focus({ preventScroll: true });
   }
+}
+const PHONE_KIND = { android: 'Android phone', iphone: 'iPhone', ipad: 'iPad', computer: 'Computer' };
+function phoneWatch() {                                   // while a code is out and the box is open: has the phone come?
+  clearTimeout(phonePoll);
+  if ($phone.open && phone.pairing) phonePoll = setTimeout(phoneLook, 2000);
+}
+async function phoneLook() {
+  if (!$phone.open || !phone.pairing) return;
+  if (phoneBusy) return phoneWatch();
+  const g = gen, n = ++phoneAsk, was = phone, flat = x => JSON.stringify({ ...x, pairing: x.pairing && { ...x.pairing, left: 0 } });
+  let p;
+  try { p = await apiCall(fetcher('/api/phone'), '/api/phone', undefined, { quiet: true }); }
+  catch (e) { phoneForget(e); return phoneWatch(); }
+  if (g !== gen || n !== phoneAsk || phoneBusy || !$phone.open) return phoneWatch();
+  if (flat(p) === flat(was)) return phoneWatch();         // nothing new: the box stays as it is, with the focus where it was
+  const over = was.pairing && !p.pairing, at = $phone.contains(document.activeElement) && document.activeElement.dataset.k;
+  if (over) phoneSaid = (p.phones || []).length > (was.phones || []).length ? 'Your phone is connected. A first alert is on its way to it. If none arrives, press Forget and connect it again.' : 'That code is no longer good. Make a new one to connect a phone.';
+  phone = p; phoneUi();
+  if (!over && at && $phone.open) { const el = $phone.querySelector('[data-k="' + at + '"]'); if (el) el.focus({ preventScroll: true }); }     // drawn again: the keyboard stays where it was
+  if (over && $phone.open) { announce(phoneSaid); const top = $phone.querySelector('.ph-said'); $phone.scrollTop = 0; if (top) top.focus({ preventScroll: true }); }
 }
 function drawPhone() {
   const p = phone, out = [], acts = [];
@@ -1529,31 +1562,85 @@ function drawPhone() {
     b.addEventListener('click', () => { if (!ask || window.confirm(ask)) phoneDo(b, body, said); });
     return b;
   };
-  const close = h('button', { type: 'button', class: 'btn' + (p.on || p.broken ? ' primary' : ''), id: 'ph-close' }, 'Close');
+  const close = h('button', { type: 'button', class: 'btn' + (p.on || p.broken || p.pairing ? ' primary' : ''), id: 'ph-close' }, 'Close');
   close.addEventListener('click', () => $phone.close());
+  const svg = text => { let el = null; try { el = text && document.importNode(new DOMParser().parseFromString(text, 'image/svg+xml').documentElement, true); } catch (e) {} return el && el.nodeName === 'svg' ? el : null; };
+  const pushed = p.on && p.via === 'push';
+  let pair = null;
+  if (p.pairing && !p.broken) {                           // a code is out: the phone opens a page with it and allows alerts there
+    const c = p.pairing, code = svg(c.qr), link = h('code', null, c.link), copy = h('button', { type: 'button', class: 'btn small', 'aria-label': 'Copy the address' }, 'Copy');
+    copy.addEventListener('click', async () => { copy.textContent = await copyText(c.link, link) === false ? 'Select it and copy' : 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 2000); });
+    pair = [
+      h('h3', null, pushed ? 'Connect another phone' : 'Connect your phone'),
+      h('ol', null,
+        h('li', null, code ? 'Scan this code with your phone\u2019s camera and open the page it shows.' : 'Open this address on your phone.',
+          code ? h('span', { class: 'ph-qr' }, code) : null,
+          /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) && /^https:\/\//.test(c.link) ? h('p', null, 'Reading this on the phone itself? ', h('a', { href: c.link, target: '_blank', rel: 'noopener noreferrer' }, 'Open the page here'), '.') : null,
+          h('details', { class: 'ph-link' }, h('summary', null, code ? 'No camera? Use the address' : 'The address'), h('div', { class: 'ph-name' }, link, copy))),
+        h('li', null, 'On the phone, press ', h('b', null, 'Turn on alerts'), ' and choose ', h('b', null, 'Allow'), '. An iPhone or iPad first asks you to put the page on the Home Screen.'),
+        h('li', null, 'Come back here. This box says when your phone is connected, and a first alert arrives on it.')),
+      c.error ? h('p', { class: 'err' }, c.error) : h('p', { class: 'ph-wait' }, c.seen ? 'Your phone has answered. Sending it a first alert\u2026' : 'Waiting for your phone\u2026'),
+      h('p', null, 'Nothing is installed on the phone. The page is on ' + c.host + ': it passes your phone\u2019s alert address to this board once and forgets it. The alerts go from this computer to the alert service of your phone\u2019s browser, not through that page.'),
+      h('p', null, 'The code is good for half an hour. Keep it to yourself: whoever opens it gets your alerts. It is never shown in streaming mode.'),
+      p.on && !pushed ? h('p', null, 'Until your phone is connected, alerts keep going to the ntfy app.') : null];
+  }
+  const chosen = () => $phone.querySelector('input[name=ph-what]:checked');
+  const set = e => phoneDo(e.target, { do: 'set', what: (chosen() || {}).value || p.what, quiet: $phone.querySelector('#ph-quiet').checked }, 'Saved.');
+  const pick = (value, label) => { const i = h('input', { type: 'radio', name: 'ph-what', value, checked: !p.by_hand && p.what === value, dataset: { k: 'what-' + value } }); i.addEventListener('change', set); return h('label', { class: 'ph-pick' }, i, h('span', null, label)); };
+  const what = () => {
+    const hours = (p.quiet || '22:00-07:00').split('-'), quiet = h('input', { type: 'checkbox', id: 'ph-quiet', checked: !!p.quiet, dataset: { k: 'quiet' } });
+    quiet.addEventListener('change', set);
+    return [pick('all', 'Everything that needs me: a new task, a question, a reply'), pick('urgent', 'Only what is urgent'),
+      h('label', { class: 'ph-pick' }, quiet, h('span', null, 'Quiet from ' + hours[0] + ' to ' + hours[1] + ': alerts wait until then')),
+      h('p', null, 'You get at most one alert in two minutes. What comes meanwhile is told in one more.')];
+  };
+  const since = x => { try { return x.at ? ', since ' + new Date(x.at * 1000).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : ''; } catch (e) { return ''; } };
+  const list = () => h('ul', { class: 'ph-phones' }, p.phones.map(x => h('li', null, h('span', null, (PHONE_KIND[x.kind] || 'Phone') + since(x)),
+        btn('forget-' + x.id, 'Forget', { do: 'forget', id: x.id }, 'That phone gets no more alerts from this board.', 'small', 'Forget this phone? (' + (PHONE_KIND[x.kind] || 'Phone') + since(x) + ') It gets no more alerts from this board.'))));
+  const full = () => !pushed && p.phones && !pair ? [h('p', null, 'Four phones are still kept from the way without the app. Forget one to connect another.'), list()] : null;
   if (p.broken) out.push(h('p', { class: 'ph-said', tabindex: '-1' }, 'Alerts are off: the file alerts.json in ftask\u2019s settings folder cannot be read. Put it right or remove it, then open this again.'));
   else if (!p.on) {
     out.push(
-      h('p', { class: 'ph-said', tabindex: '-1' }, phoneSaid || 'Your phone tells you when an agent needs you: a new task, a question or a reply.'),
-      h('p', null, 'It works when the board is not open in any browser, as long as this computer is on and online.'),
-      h('p', null, 'It uses ntfy, a free app for Android and iPhone. ftask sends its server one fixed sentence, \u201cThere is something for you on your board.\u201d It never sends a title, a name or any detail.'),
-      p.odd ? h('p', null, 'The file alerts.json holds a name or a server this board cannot use. Turning alerts on gives your phone a new name.') : null);
-    acts.push(btn('on', p.kept ? 'Turn on again' : 'Turn on', { do: 'on' }, '', 'primary'));
-  } else {
-    const name = h('code', null, p.topic), copy = h('button', { type: 'button', class: 'btn small', 'aria-label': 'Copy the name' }, 'Copy');
-    copy.addEventListener('click', async () => { copy.textContent = await copyText(p.topic, name) === false ? 'Select it and copy' : 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 2000); });
-    let code = null;
-    try { code = p.qr && document.importNode(new DOMParser().parseFromString(p.qr, 'image/svg+xml').documentElement, true); } catch (e) {}
-    if (code && code.nodeName !== 'svg') code = null;
-    const chosen = () => $phone.querySelector('input[name=ph-what]:checked');
-    const set = e => phoneDo(e.target, { do: 'set', what: (chosen() || {}).value || p.what, quiet: $phone.querySelector('#ph-quiet').checked }, 'Saved.');
-    const pick = (value, label) => { const i = h('input', { type: 'radio', name: 'ph-what', value, checked: !p.by_hand && p.what === value, dataset: { k: 'what-' + value } }); i.addEventListener('change', set); return h('label', { class: 'ph-pick' }, i, h('span', null, label)); };
-    const hours = (p.quiet || '22:00-07:00').split('-'), quiet = h('input', { type: 'checkbox', id: 'ph-quiet', checked: !!p.quiet, dataset: { k: 'quiet' } });
-    quiet.addEventListener('change', set);
+      h('p', { class: 'ph-said', tabindex: '-1' }, phoneSaid || (p.lost ? 'Your phone no longer takes alerts from this board: they were turned off there, or its browser was reset. Connect it again.'
+        : 'Your phone tells you when an agent needs you: a new task, a question or a reply.')),
+      pair ? null : [
+        h('p', null, 'Alerts work when the board is not open in any browser, as long as this computer is on and online.'),
+        h('p', null, 'There is nothing to install: your phone\u2019s own browser shows the alerts. An alert says only \u201cThere is something for you on your board.\u201d Never a title, a name or any detail. A tap on it does not open your board: open that as you always do.'),
+        p.odd ? h('p', null, 'The file alerts.json holds a name or a server for the ntfy app that this board cannot use. Alerts without the app do not need it.') : null],
+      full(),
+      pair);
+    if (pair) acts.push(btn('unpair', 'Cancel', { do: 'unpair' }, 'No code is out now.'));
+    else {
+      if (p.kept) acts.push(btn('on', 'Turn on again', { do: 'on' }, '', 'primary'));
+      acts.push(btn('pair', !p.kept ? 'Turn on' : p.via === 'push' ? 'Connect another phone' : 'Connect a phone without the app', { do: 'pair' }, 'Scan the code with your phone.', p.kept ? '' : 'primary'));
+      if (!p.kept || p.via === 'push') acts.push(btn('ntfy', 'Use the ntfy app instead', { do: 'on', via: 'ntfy' }, '', 'quiet'));
+    }
+  } else if (pushed) {
     out.push(
       h('p', { class: 'ph-said', tabindex: '-1' }, phoneSaid || 'Alerts are on.'),
       p.trouble ? h('p', { class: 'err' }, 'The last alert did not go out: ' + p.trouble + '. The board keeps trying.') : null,
-      h('h3', null, 'Connect your phone'),
+      p.dropped ? h('p', { class: 'err' }, p.dropped > 1 ? p.dropped + ' phones were taken off the list: they no longer take alerts from this board. Connect them again if you want alerts there.'
+        : 'A phone was taken off the list: it no longer takes alerts from this board (they were turned off there, or its browser was reset). Connect it again if you want alerts there.') : null,
+      pair,
+      h('h3', null, p.phones.length > 1 ? 'Connected phones' : 'Connected phone'),
+      list(),
+      h('p', { class: 'ph-row' }, btn('test', 'Send a test alert', { do: 'test' }, 'A test is on its way. Within a few seconds your phone shows \u201cThere is something for you on your board.\u201d', 'small'),
+        pair || p.phones.length >= 4 ? null : btn('pair', 'Connect another phone', { do: 'pair' }, 'Scan the code with the other phone.', 'small')),
+      !pair && p.phones.length >= 4 ? h('p', null, 'Four phones are connected. Forget one to connect another.') : null,
+      h('h3', null, 'What to tell me'),
+      what());
+    acts.push(btn('off', 'Turn off', { do: 'off' }, 'Alerts on your phone are off.'));
+    if (pair) acts.push(btn('unpair', 'Take the code back', { do: 'unpair' }, 'No code is out now.'));
+  } else {
+    const name = h('code', null, p.topic), copy = h('button', { type: 'button', class: 'btn small', 'aria-label': 'Copy the name' }, 'Copy');
+    copy.addEventListener('click', async () => { copy.textContent = await copyText(p.topic, name) === false ? 'Select it and copy' : 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 2000); });
+    const code = svg(p.qr);
+    out.push(
+      h('p', { class: 'ph-said', tabindex: '-1' }, phoneSaid || 'Alerts are on, through the ntfy app.'),
+      p.trouble ? h('p', { class: 'err' }, 'The last alert did not go out: ' + p.trouble + '. The board keeps trying.') : null,
+      pair || h('p', { class: 'ph-row' }, h('span', null, 'Alerts no longer need an app on the phone.'), btn('pair', 'Connect my phone without ntfy', { do: 'pair' }, 'Scan the code with your phone.', 'small')),
+      full(),
+      h('h3', null, 'Connect your phone through ntfy'),
       h('ol', null,
         h('li', null, 'Install the free app ', h('b', null, 'ntfy'), ' on your phone, from Google Play or the App Store.'),
         h('li', null, code ? 'Android: scan this code with the camera and open it in ntfy.' : 'In ntfy, press + and type the name below.',
@@ -1564,24 +1651,25 @@ function drawPhone() {
           h('div', { class: 'ph-name' }, name, copy)),
         h('li', null, 'Check it: ', btn('test', 'Send a test alert', { do: 'test' }, 'A test is on its way. It should be on your phone within a few seconds.', 'small'))),
       h('p', null, 'Keep the name to yourself, like a password: whoever has it sees when you get an alert and can send you false ones. It is never shown in streaming mode.'),
+      h('p', null, 'ftask sends the ntfy server only a fixed sentence, such as \u201cThere is something for you on your board.\u201d It never sends a title, a name or any detail.'),
       h('h3', null, 'What to tell me'),
       p.by_hand ? h('p', null, 'These alerts were set up in the file alerts.json: only a new urgent task is told. Choose here, and the board tells you of questions and replies too.') : null,
-      pick('all', 'Everything that needs me: a new task, a question, a reply'),
-      pick('urgent', 'Only what is urgent'),
-      h('label', { class: 'ph-pick' }, quiet, h('span', null, 'Quiet from ' + hours[0] + ' to ' + hours[1] + ': alerts wait until then')));
+      what());
     acts.push(
       btn('off', 'Turn off', { do: 'off' }, 'Alerts on your phone are off.'),
       btn('new', 'Use a new code', { do: 'new' }, 'This is the new code. Your phone hears nothing until it has it.', '', 'Make a new code? Your phone gets no alerts until it scans the new one. Do this when somebody else may have seen the name.'));
+    if (pair) acts.push(btn('unpair', 'Take the code back', { do: 'unpair' }, 'No code is out now.'));
   }
   document.getElementById('ph-body').replaceChildren(...out.flat(Infinity).filter(Boolean));
-  document.getElementById('ph-acts').replaceChildren(...(p.on ? [close, ...acts] : [...acts, close]));
+  document.getElementById('ph-acts').replaceChildren(...(p.on || p.pairing ? [close, ...acts] : [...acts, close]));
   if (phoneBusy) phoneHold();                             // opened again while a change is under way: nothing to press until it has answered
+  phoneWatch();
 }
 document.getElementById('phone-open').addEventListener('click', async () => {
   phoneSaid = ''; $phErr.hidden = true;
   try { await loadPhone(true); }                           // it may have been changed in another tab, or in the file; and only who is signed in sees the name
   catch (e) { if (!declined) toast('Could not open the alerts: ' + e.message); return; }
-  if (phone.can && !phone.hidden && !streamOn) { drawPhone(); $phone.showModal(); }
+  if (phone.can && !phone.hidden && !streamOn) { drawPhone(); $phone.showModal(); phoneWatch(); }     // phoneWatch: drawn while still closed, it began no looking for the phone
 });
 $phone.addEventListener('close', () => { if (!$phone.open) phoneEmpty(); });      // told late, it may be open again by now
 document.getElementById('y-close').addEventListener('click', () => $yours.close());

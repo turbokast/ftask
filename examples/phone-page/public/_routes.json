@@ -1,0 +1,1 @@
+{ "version": 1, "include": ["/api/phone/*", "/phone/*"], "exclude": ["/phone/sw.js", "/phone/page.js", "/phone/page.css", "/phone/icon-192.png", "/phone/icon-512.png"] }

@@ -257,8 +257,9 @@ and say what you want.
 * **Agent side**: `ftask wait` (above). Exit code 124 on `--timeout`; it prints a `cursor:` so the next wait misses nothing.
 * **You, at the computer**: switch on *Tell me when an agent needs me* on the board (under *More* in a narrow window). Your browser then shows an alert when a task, a question or a
   reply comes in while you work in another window. Keep the board open in a tab. [How it works](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#alerts-on-your-computer).
-* **You, away from the computer**: turn on *Alerts on my phone* in the same place. Install the free [ntfy](https://ntfy.sh) app, scan the code the board shows (on an iPhone, type the name it shows), and send
-  a test. Your phone then tells you that there is something on your board, never what, also when no browser is open.
+* **You, away from the computer**: turn on *Alerts on my phone* in the same place. Scan the code the board shows with your phone's camera, press *Turn on alerts* on the page that
+  opens, and allow them. There is no app to install: the phone's own browser shows the alerts (an iPhone first puts the page on its Home Screen). Your phone then tells you
+  that there is something on your board, never what, also when no browser is open.
   [How it works](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#alerts-on-your-phone).
 * **Human side, your own way**: drop executables in `on-done`, `on-note`, `on-upload` or `on-any` in the hooks directory (below) to get a
   desktop notification, a message to a webhook, anything. A ready example for Linux `notify-send` and macOS is in
@@ -345,8 +346,8 @@ create one is an ask you type on the Ask page. `--notify-cmd` and hooks run shel
 ftask is a *task list for a human*, not an approval gate. If you only want "allow / deny this tool call" on your phone, Claude
 Code's own notification hooks, ntfy-based approvers or a phone app will do that with less setup. ftask is for the jobs that take
 several steps outside the terminal, with values to paste, texts to approve, questions to answer and files going each way,
-where the agent needs to know when you finished. It can alert your phone through
-[ntfy](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#alerts-on-your-phone): turn on *Alerts on my phone* on the board. A hosted version that needs no set-up is
+where the agent needs to know when you finished. It can alert your phone, with
+[no app to install there](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#alerts-on-your-phone): turn on *Alerts on my phone* on the board. A hosted version that needs no set-up is
 built and being tested (see https://ftask.dev).
 
 ## Licence

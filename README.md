@@ -354,8 +354,8 @@ ftask is a *task list for a human*, not an approval gate. If you only want "allo
 Code's own notification hooks, ntfy-based approvers or a phone app will do that with less setup. ftask is for the jobs that take
 several steps outside the terminal, with values to paste, texts to approve, questions to answer and files going each way,
 where the agent needs to know when you finished. It can alert your phone, with
-[no app to install there](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#alerts-on-your-phone): turn on *Alerts on my phone* on the board. A hosted version that needs no set-up is
-built and being tested (see https://ftask.dev).
+[no app to install there](https://github.com/turbokast/ftask/blob/main/docs/REFERENCE.md#alerts-on-your-phone): turn on *Alerts on my phone* on the board. ftask Cloud is the same board,
+run for you, £8 a person a month: https://ftask.dev/cloud/
 
 ## Licence
 

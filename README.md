@@ -140,6 +140,13 @@ Its two options, a board's address and key, stay empty: they are for a hosted bo
 { "permissions": { "allow": ["Bash(ftask *)", "PowerShell(ftask *)"] } }
 ```
 
+There is a smaller edition in Claude's plugin directory, named "ftask: tasks for the human". It has the instructions only: it does not hold
+back a question asked in chat, and it does not wake a session. To use it instead of the plugin above:
+
+```
+claude plugin install ftask-tasks-for-the-human@anthropic-plugin-directory
+```
+
 Rather no plugin? Use the snippet below instead. The agent should then start `ftask wait` with the Bash (on Windows also PowerShell)
 tool's `run_in_background` option; Claude Code notifies the session when the command exits, which is when you click Done. Or take the
 board as tools: `claude mcp add --scope user ftask -- ftask mcp`, with `mcp__ftask` in the allowed list above.

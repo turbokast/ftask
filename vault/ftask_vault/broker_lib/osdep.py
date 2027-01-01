@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import errno
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -324,6 +325,19 @@ def replace(src, dst, wait=2.0) -> None:
             if not WINDOWS or time.monotonic() >= end:
                 raise
             time.sleep(0.02)
+
+
+def set_aside(path, aside) -> None:
+    """A second hold on the bytes at `path`, called `aside`; `path` itself is there at every moment. A second name where the disk can give
+    a file two, else a copy. Always a copy on Windows, where a second name cannot be removed while a program has the file open."""
+    if not WINDOWS:
+        try:
+            return os.link(path, aside)
+        except OSError:                                    # exFAT and some network disks
+            pass
+    shutil.copyfile(path, aside)
+    if not WINDOWS:
+        shutil.copymode(path, aside)
 
 
 def only_ours(folder: Path) -> bool:

@@ -10,6 +10,16 @@ import sys
 from . import logins as lg
 
 ACTOR = "ftask-vault"
+PAGE = "/x/vault"
+
+
+def _on_logins(text: str) -> dict:
+    """A step with the way to the Logins page; an ftask that does not know links to its own pages (up to 0.5.2) gets the words only."""
+    try:
+        from ftask import store as st
+        return {"text": text, "link": st.normalize_link(PAGE)}
+    except Exception:  # noqa: BLE001 - see the module's text
+        return {"text": text}
 
 
 def _put(key: str, title: str, why: str, step, priority: int = 10, minutes: int = 5) -> bool:
@@ -40,7 +50,7 @@ def exec_alarm(name: str, count: int, minutes: int) -> bool:
     return _put(f"vault/alarm/exec/{name}", f"Check unusual use of the secret {name}",
                 f"ftask-vault exec ran with {name} {count} times in {minutes} minutes. A loop that guesses a value one character at a time "
                 "looks exactly like this. If you did not expect it, replace the secret and look at what your agents are running.",
-                f"Open Logins on the board, read the recent uses of {name}, and replace it if they are not yours")
+                _on_logins(f"Open Logins on the board, read the recent uses of {name}, and replace it if they are not yours"))
 
 
 def deny_alarm(who: str, count: int, minutes: int) -> bool:
@@ -65,7 +75,7 @@ def locked(page: str) -> bool:
 def code_needed(name: str, seconds: int) -> bool:
     return _put(f"vault/code/{name}", f"Code needed: {name}",
                 f"An agent is signing in to {name} and the site asks for a one-time code. It waits {seconds} seconds.",
-                "Open Logins on the board, type the code the site sent you, and press Send", priority=1, minutes=1)
+                _on_logins("Open Logins on the board, type the code the site sent you, and press Send"), priority=1, minutes=1)
 
 
 def code_done(name: str) -> None:

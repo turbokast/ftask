@@ -3,6 +3,7 @@
 # `update` goes from INSTALLED through two broken updates to NEW; `cut` stops the script dead half-way, as a power cut does;
 # `fresh` is a first install that fails, one that works, attacks, and the uninstall.
 # They run side by side, in one or two minutes after the first image build. Exit 0 only when every line says ok.
+# The second mount form is for rootless docker, which refuses the first.
 # Never add --privileged or --device: the container must not see this machine's real chip.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; REPO="$(cd "$HERE/../.." && pwd)"
@@ -19,7 +20,7 @@ fi
 PART="$1"; C="ftask-vault-rehearsal-$PART-$$"; T="$(mktemp -d)"
 trap 'docker rm -f "$C" >/dev/null 2>&1 || true; rm -rf -- "${T:?}"' EXIT
 docker run -d --name "$C" --cap-add SYS_ADMIN --cap-add SYS_PTRACE --security-opt seccomp=unconfined --security-opt apparmor=unconfined --cgroupns private \
-  --tmpfs /run --tmpfs /run/lock --network none --sysctl net.ipv4.ip_unprivileged_port_start=1024 ftask-vault-rehearsal sh -c 'mount -o remount,rw /sys/fs/cgroup; exec /sbin/init' >/dev/null
+  --tmpfs /run --tmpfs /run/lock --network none --sysctl net.ipv4.ip_unprivileged_port_start=1024 ftask-vault-rehearsal sh -c 'mount -o remount,rw /sys/fs/cgroup 2>/dev/null || mount -o remount,bind,rw,nosuid,nodev,noexec,relatime /sys/fs/cgroup; exec /sbin/init' >/dev/null
 for _ in $(seq 60); do [ "$(docker exec "$C" systemctl is-active swtpm 2>/dev/null)" = active ] && break; sleep 0.5; done
 [ -z "$(docker exec "$C" sh -c 'ls /dev | grep -i tpm' || true)" ] || { echo "the container can see a real chip: stopping" >&2; exit 1; }
 in_c() { docker exec "$C" "$@"; }
@@ -76,6 +77,16 @@ if [ "$PART" = cut ]; then
   ok "root did not follow the link" "$(same "$(in_c stat -c %U:%a /etc/ftask-vault)" root:755)"
   echo "## cut off when the old code was gone and the new not there, then an update that does not start"; cut_off; in_c rm -rf /opt/ftask-vault/bin /opt/ftask-vault/lib; setup bad-serve
   ok "the old broker is back as it was" "$(all "$(has log 'is back. Unlock')" "$(same "$(lasting "$S1")" "$(lasting "$(state)")")")"
+  for at in gone code; do
+    echo "## killed at: $at; then killed again while the next run puts it back; then an update that fails"
+    case $at in gone) P='systemctl stop ftask-vault.socket .* || true$';; code) P='mv -- "\$NEW\/bin" "\$NEW\/lib" "\$OPT\/"$';; esac
+    in_c bash -c 'cd /home/user; rm -rf cut cut2; cp -a new cut; cp -a new cut2; S=ftask_vault/broker-setup.sh; sed -i "/$1/a kill -9 \$\$" cut/$S; [ "$(grep -c "^kill -9" cut/$S)" = 1 ]' - "$P" || ok "the place to cut is there" 0
+    # half a copy of lib is there when it dies; the restore runs in a subshell, so both are killed
+    in_c bash -c 'S=/home/user/cut2/ftask_vault/broker-setup.sh; sed -i "s/^back() { /&case \"\$2\" in *\/lib) mkdir -p \"\$2.restore\/ftask_vault\"; echo CUT2; kill -9 \$\$ \$BASHPID;; esac; /" $S; [ "$(grep -c CUT2 $S)" = 1 ]' || ok "the second place to cut is there" 0
+    setup cut; ok "killed there" "$(all "$(in_c sh -c '[ -f /var/lib/ftask-vault.before/complete ] && echo 1 || echo 0')" "$( [ "$(has log 'the new broker answers')" = 0 ] && echo 1)")"
+    setup cut2; ok "and killed again" "$(has log '^CUT2')"; in_c sh -c 'rm -rf /tmp/tmp.*'
+    setup bad-test; ok "the old broker is back as it was" "$(all "$(has log 'putting back what was there')" "$(same "$(lasting "$S1")" "$(lasting "$(state)")")")"; probe short; usable "after that"
+  done
   echo "## a list edited after a cut-off update, and a saved copy that is damaged"; cut_off; in_c sh -c 'echo "{\"version\": 1, \"secrets\": {}, \"_comment\": \"mine\"}" > /etc/ftask-vault/policy.json'; setup bad-test
   ok "the edited list is kept" "$(all "$(has log 'putting back what was there')" "$(in_c grep -c mine /etc/ftask-vault/policy.json)")"
   in_c sh -c 'mkdir -m 700 /var/lib/ftask-vault.before; echo "1 1" > /var/lib/ftask-vault.before/complete'; S2="$(lasting "$(state)")"; setup new
@@ -107,6 +118,12 @@ else
   ok "nothing is left after a command, nor after a restart" "$(all "$(has probe '^left_after_a_command=0$')" "$(has probe '^left_after_a_restart=0$')")"
   ok "20,000 closed folders are gone after a command" "$(all "$(has probe '^many=20000$')" "$(has probe '^many_left=0$')")"
   ok "a deleted policy allows nothing, and the restored one works" "$(all "$(has probe '^policy_deleted=.*no command is allowed')" "$(has probe '^policy_back=.*(resolve host|curl: \(6\))')")"
+  ok "what cannot be cleaned up stops new commands, until it can" "$(all "$(has probe '^not_clean=.*could not be removed yet')" "$(has probe '^clean_again=.*(resolve host|curl: \(6\))')")"
+  ok "a process is stopped even where /proc hides it from the broker" "$(all "$(has probe '^hidden_from_the_broker=0$')" "$(has probe '^sleeper=1$')" "$(has probe '^sleeper_left=0$')" "$(has probe '^hidden_use=.*(resolve host|curl: \(6\))')")"
+  ok "also one that is hidden from its own account" "$(all "$(has probe '^undumpable=1$')" "$(has probe '^undumpable_seen_by_its_account=0$')" "$(has probe '^undumpable_left=0$')")"
+  ok "shared memory that stays stops new commands, until it is gone" "$(all "$(has probe '^shm_stays=.*could not be removed yet')" "$(has probe '^shm_gone=.*(resolve host|curl: \(6\))')")"
+  ok "shared memory that its account may not read is removed too" "$(all "$(has probe '^unreadable=3$')" "$(has probe '^unreadable_left=0$')" "$(has probe '^unreadable_use=.*(resolve host|curl: \(6\))')")"
+  ok "the kernel's keyrings are closed to the service and its commands" "$(has probe '^keyring_add=EPERM$')"
   ok "exec says so when the broker is dead, and the broker comes back" "$(all "$(has probe '^dead_broker=rc[1-9]')" "$( [ "$(has probe '^dead_broker=rc124')" = 0 ] && echo 1)" "$(has probe '^alive_again=200$')")"
   echo "## uninstall, install again, purge"; in_c bash /home/user/new/ftask_vault/broker-setup.sh --uninstall >"$T/log" 2>&1 || true
   ok "the owner's own store is used again" "$(same "$(own_store exec own/key -- printenv OWN_KEY)" "[secret own/key]")"

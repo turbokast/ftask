@@ -69,9 +69,10 @@ if [ "$DRY" = 0 ]; then umask 077; exec 9>>/run/ftask-vault-setup.lock; umask 02
 if [ "$UNINSTALL" = 1 ]; then
   say "uninstall"
   run systemctl disable --now ftask-vault.socket ftask-vault-page.socket ftask-vault.service || true
-  for u in $UNIT_FILES; do run rm -f -- "$UNITS/$u"; done
+  for u in $UNIT_FILES; do run rm -f -- "$UNITS/$u" "$UNITS/$u.restore"; done
   run systemctl daemon-reload
-  run rm -rf -- /run/ftask-vault "${OPT:?}/bin" "${OPT:?}/lib" "${OPT:?}.new" "${BEFORE:?}"
+  run rm -f -- "$CFG.restore"
+  run rm -rf -- /run/ftask-vault "${OPT:?}/bin" "${OPT:?}/lib" "${OPT:?}/bin.restore" "${OPT:?}/lib.restore" "${OPT:?}.new" "${BEFORE:?}"
   if [ "$PURGE" = 1 ]; then
     run rm -rf -- "${OPT:?}" "${ETC:?}" "${VAR:?}" "${EXEC_VAR:?}"; run userdel "$SVC" || true; run userdel "$EXE" || true
   else
@@ -89,8 +90,8 @@ check_owner() {
 }
 as_owner() { setpriv --reuid="$OWNER_UID" --regid="$OWNER_GID" --init-groups --no-new-privs env HOME="$OWNER_HOME" "$@" 9>&-; }
 
-for t in tpm2_create tpm2_unseal tpm2_load tpm2_createprimary tpm2_getcap setpriv useradd getent sha256sum systemctl; do
-  command -v "$t" >/dev/null 2>&1 || die "$t is not installed (apt install tpm2-tools util-linux)"
+for t in tpm2_create tpm2_unseal tpm2_load tpm2_createprimary tpm2_getcap setpriv useradd getent sha256sum diff systemctl; do
+  command -v "$t" >/dev/null 2>&1 || die "$t is not installed (apt install tpm2-tools util-linux diffutils)"
 done
 "$PY" -I -c 'import sys, hashlib; assert sys.version_info >= (3, 10) and hasattr(hashlib, "scrypt")' || die "$PY is missing, older than 3.10 or lacks scrypt"
 [ -n "${TPM2TOOLS_TCTI:-}" ] || [ -e /dev/tpmrm0 ] || die "no /dev/tpmrm0: this machine has no usable security chip"
@@ -101,8 +102,8 @@ SRC="$(mktemp -d)"; chmod 0700 "$SRC"
 ADMIN_RUN=/run/ftask-vault-setup   # in memory: the chip's authorisation is handed over in a file here, for a moment
 NEW="$OPT.new"; SELFTEST=/run/systemd/system/ftask-vault-selftest.service
 ARMED=0; HAD_BROKER=0; HAD_POLICY=0; MADE_BEFORE=0; RESTORED=1; RECOVERING=0; NO_RULES='{"version": 1, "secrets": {}}'
-back() { cp -a -- "$1" "$2.restore" && mv -fT -- "$2.restore" "$2" || { RESTORED=0; rm -rf -- "${2:?}.restore"; }; }   # a whole copy first, then the swap
-drop_before() { rm -f -- "${BEFORE:?}/complete"; sync; rm -rf -- "${BEFORE:?}"; }   # the mark first: a copy that is half deleted must never be put back
+back() { rm -rf -- "${2:?}.restore"; cp -a -- "$1" "$2.restore" && mv -fT -- "$2.restore" "$2" && diff -rq -- "$1" "$2" >/dev/null || { RESTORED=0; rm -rf -- "${2:?}.restore"; }; }   # a whole copy first (never into half a one of an earlier try), then the swap, then a look whether it is the same
+drop_before() { sync; rm -f -- "${BEFORE:?}/complete"; sync; rm -rf -- "${BEFORE:?}"; }   # what replaced it is on the disk first; then the mark goes: a copy that is half deleted must never be put back
 saved_is_whole() { local f; [ "$HAD_BROKER" = 0 ] || for f in bin/ftask-vault-broker lib/ftask_vault/broker.py lib/ftask/paths.py config.json $UNIT_FILES; do [ -s "$BEFORE/$f" ] || return 1; done; }
 restore() { # any end of the script between the self-test and an answering new broker comes through here
   trap '' INT TERM HUP; trap - ERR; set +e

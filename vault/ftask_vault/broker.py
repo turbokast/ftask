@@ -513,7 +513,7 @@ class Broker:
                 self.reap_exec_account()
             if self.unclean:
                 self.exec_slots.release()
-                raise BrokerError("an earlier command left files that could not be removed yet, so no command runs now; try again in a moment", "busy")
+                raise BrokerError("an earlier command left something that could not be removed yet, so no command runs now; try again in a moment", "busy")
             self.active += 1
         try:
             return self._run(peer, bindings, plan, timeout, conn)
@@ -524,34 +524,74 @@ class Broker:
                     self.reap_exec_account()
             self.exec_slots.release()
 
+    def exec_pids(self) -> list | None:
+        """The exec account's processes as that account sees them: a /proc mounted with hidepid shows them to nobody else. None when the look did
+        not run to its end; it must have seen itself."""
+        p = None
+        try:
+            p = subprocess.Popen(self.wrap(["/usr/bin/find", "/proc", "-maxdepth", "1", "-name", "[0-9]*", "-user", str(self.exec_ids[0]), "-printf", "%f\\n"]),
+                                 cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"})
+            pids = [int(x) for x in p.communicate(timeout=20)[0].split()]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if p is not None:
+                p.kill()
+                p.communicate()
+            return None
+        return [x for x in pids if x != p.pid] if p.pid in pids and p.returncode in (0, 1) else None
+
+    def as_exec(self, *argv) -> tuple:
+        """Run a clean-up program as the exec account: (exit code, what it printed); (None, b"") when it did not run or did not finish in time."""
+        try:
+            r = subprocess.run(self.wrap(list(argv)), cwd="/", timeout=20, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               env={"PATH": "/usr/bin:/bin"})
+            return r.returncode, r.stdout
+        except (OSError, subprocess.SubprocessError):
+            return None, b""
+
+    def stop_exec_account(self) -> bool:
+        """Kill, as the exec account, everything that account may signal: this reaches also a process that /proc shows to nobody (hidepid, and it made
+        itself undumpable). Did it work? NEVER as this process's own account or as root: there it would stop everything that user runs."""
+        if self.exec_ids[0] in (0, os.getuid()):
+            return False
+        return self.as_exec("/bin/sh", "-c", "kill -s KILL -- -1 && echo ok") == (0, b"ok\n")
+
     def reap_exec_account(self) -> None:
         """When no command is running: kill whatever the exec account still has (a process that left its session keeps the value in its environment)
         and delete the files it left in its home and the shared temporary folders, so nothing carries over from one command to the next."""
         if not self.exec_ids:
             return
-        for pid in pids_of_uid(self.exec_ids[0]):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-
-        def as_exec(*argv):
-            """What it printed; None when it did not run or did not finish in time."""
-            try:
-                return subprocess.run(self.wrap(list(argv)), cwd="/", timeout=20, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                      env={"PATH": "/usr/bin:/bin"}).stdout
-            except (OSError, subprocess.SubprocessError):
-                return None
+        as_exec, stopped, unclean = self.as_exec, self.stop_exec_account(), True
+        for _ in range(100):  # again until none is left: one that forks could have made another meanwhile
+            pids = pids_of_uid(self.exec_ids[0]) or self.exec_pids()
+            if not pids:
+                unclean = pids is None or not stopped
+                break
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            time.sleep(0.02)
 
         mine = ("-user", str(self.exec_ids[0]))
         as_exec("/usr/bin/chmod", "u+rwx", str(self.cfg.home))
-        unclean = False
-        for folder in (str(self.cfg.home), *SHARED_TMP):  # as that account, so it can only delete what is its own
+        for folder in map(os.path.realpath, (str(self.cfg.home), *SHARED_TMP)):  # as that account, so it can only delete what is its own; find does not follow a link
+            if not os.path.lexists(folder):
+                continue
             as_exec("/usr/bin/find", folder, "-xdev", "-mindepth", "1", "-maxdepth", "1", *mine, "-type", "d", "-exec", "/usr/bin/chmod", "-R", "u+rwx", "{}", "+")  # what it closed to itself
             as_exec("/usr/bin/find", folder, "-xdev", "-mindepth", "1", *mine, "-delete")
-            if as_exec("/usr/bin/find", folder, "-xdev", "-mindepth", "1", *mine, "-print", "-quit") != b"":
+            # "ok" for the folder itself shows that the look ran at all; it ends with 1 when it met a closed folder of somebody else
+            code, seen = as_exec("/usr/bin/find", folder, "-xdev", "-samefile", folder, "-printf", "ok", "-o", *mine, "-print", "-quit")
+            if code not in (0, 1) or seen != b"ok":
                 unclean = True
         as_exec("/usr/bin/ipcrm", "--all")  # shared memory, queues and semaphores
+        left = ipc_of_uid(self.exec_ids[0])
+        if left:  # --all passes over what the account may not read; by its number it goes
+            as_exec("/usr/bin/ipcrm", *(x for pair in left for x in pair))
+            left = ipc_of_uid(self.exec_ids[0])
+        unclean = unclean or left != []
+        if unclean and not self.unclean:
+            self.audit("not-clean")
         self.unclean = unclean  # then no command starts until another try has worked
 
     def _run(self, peer, bindings, plan, timeout, conn):
@@ -708,6 +748,21 @@ def pids_of_uid(uid: int) -> list:
                     out.append(int(name))
             except OSError:
                 pass
+    return out
+
+
+def ipc_of_uid(uid: int) -> list | None:
+    """This account's shared memory, message queues and semaphores (System V) here, as ipcrm's options: [("-m", "3"), ...]. None when that cannot be read."""
+    folder, out = Path("/proc/sysvipc"), []
+    if not folder.is_dir():
+        return out  # a kernel without them
+    try:
+        for kind, flag, number in (("shm", "-m", "shmid"), ("msg", "-q", "msqid"), ("sem", "-s", "semid")):
+            head, *rows = [line.split() for line in (folder / kind).read_text().splitlines()]
+            uid_, cuid, n = head.index("uid"), head.index("cuid"), head.index(number)
+            out += [(flag, row[n]) for row in rows if str(uid) in (row[uid_], row[cuid])]
+    except (OSError, ValueError, IndexError):
+        return None
     return out
 
 

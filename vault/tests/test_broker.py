@@ -290,6 +290,14 @@ class PolicyGoneTest(BrokerCase):
         self.refused("exec", "denied", bindings=[[NAME, VAR]], argv=["printenv", VAR])
 
 
+def answers(code=0, out=b"ok", kill=(0, b"ok\n")):
+    """Stands in for subprocess.run in the clean-up: what the kill said, and one answer for all the rest."""
+    def run(argv, **k):
+        rc, said = kill if "kill -s KILL" in argv[-1] else (code, out)
+        return mock.Mock(stdout=said, returncode=rc)
+    return run
+
+
 class ExecAccountTest(BrokerCase):
     def test_commands_start_through_setpriv_as_the_exec_account_with_no_groups_and_no_capabilities(self):
         self.broker.exec_ids = (65534, 65533)
@@ -341,15 +349,83 @@ class ExecAccountTest(BrokerCase):
             bk._exec_selftest(self.broker)
         self.assertIn("did not run as uid", str(cm.exception))
 
+    def quiet(self, ipc=(), pids=()):
+        """No process and no shared memory left, as far as the broker's own looks say."""
+        for p in (mock.patch.object(self.broker, "exec_pids", return_value=None if pids is None else list(pids)), mock.patch.object(bk, "ipc_of_uid", return_value=None if ipc is None else list(ipc))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_shared_memory_or_a_hidden_process_that_is_left_is_not_clean(self):
+        self.broker.exec_ids = (os.getuid() + 1, os.getgid())
+        for ipc, pids, want in (((), (), False), ([("-m", "3")], (), True), (None, (), True), ((), (111,), True), ((), None, True)):
+            self.quiet(ipc, pids)
+            with mock.patch.object(bk, "pids_of_uid", return_value=[]), mock.patch.object(bk.os, "kill") as kill, mock.patch.object(bk.time, "sleep"), \
+                    mock.patch.object(bk.subprocess, "run", side_effect=answers()):
+                self.broker.reap_exec_account()
+            self.assertEqual((self.broker.unclean, kill.called), (want, bool(pids)), (ipc, pids))
+
+    def test_everything_of_the_account_is_stopped_before_the_look_and_never_this_users_own(self):
+        kill = ["/bin/sh", "-c", "kill -s KILL -- -1 && echo ok"]
+        self.quiet()
+        for uid, sent, want in ((os.getuid() + 1, True, False), (os.getuid(), False, True), (0, False, True)):
+            self.broker.exec_ids = (uid, os.getgid())
+            with mock.patch.object(bk, "pids_of_uid", return_value=[]), mock.patch.object(bk.subprocess, "run", side_effect=answers()) as run:
+                self.broker.reap_exec_account()
+            calls = [c.args[0] for c in run.call_args_list]
+            self.assertEqual(([c for c in calls if c[-3:] == kill], self.broker.unclean), ([self.broker.wrap(kill)] if sent else [], want), uid)
+        self.broker.exec_ids = (os.getuid() + 1, os.getgid())
+        for kill in ((0, b""), (1, b""), (1, b"ok\n"), (-9, b"")):   # it did not run, or was refused
+            self.broker.unclean = False
+            with mock.patch.object(bk, "pids_of_uid", return_value=[]), mock.patch.object(bk.subprocess, "run", side_effect=answers(kill=kill)):
+                self.broker.reap_exec_account()
+            self.assertTrue(self.broker.unclean, kill)
+
+    def test_shared_memory_that_ipcrm_passes_over_is_removed_by_its_number(self):
+        self.broker.exec_ids = (os.getuid() + 1, os.getgid())
+        self.quiet()
+        with mock.patch.object(bk, "ipc_of_uid", side_effect=[[("-m", "3"), ("-s", "4")], []]), mock.patch.object(bk, "pids_of_uid", return_value=[]), \
+                mock.patch.object(bk.subprocess, "run", side_effect=answers()) as run:
+            self.broker.reap_exec_account()
+        self.assertEqual((run.call_args.args[0][-5:], self.broker.unclean), (["/usr/bin/ipcrm", "-m", "3", "-s", "4"], False))
+
+    def test_the_accounts_own_look_sees_itself_and_the_others(self):
+        self.broker.exec_ids = (os.getuid(), os.getgid())
+        with mock.patch.object(self.broker, "wrap", side_effect=lambda a: a):
+            self.assertIn(os.getpid(), self.broker.exec_pids())
+        for broken in (["/bin/false"], ["/bin/true"], ["/no/such"], ["/bin/echo", "1"], ["/bin/echo", "junk"], ["/bin/sh", "-c", "echo $$; kill -9 $$"]):
+            with mock.patch.object(self.broker, "wrap", side_effect=lambda a: broken):
+                self.assertIsNone(self.broker.exec_pids(), broken)
+        with mock.patch.object(self.broker, "wrap", side_effect=lambda a: ["/bin/sh", "-c", "echo $$"]):
+            self.assertEqual(self.broker.exec_pids(), [])
+
+    def test_shared_memory_is_seen_by_owner_and_by_maker(self):
+        t = self.tmp / "sysvipc"
+        t.mkdir()
+        for k in ("shm", "msg", "sem"):
+            (t / k).write_text(f"  key  {k if k != 'msg' else 'msq'}id perms uid gid cuid cgid\n")
+        with mock.patch.object(bk, "Path", side_effect=lambda p: t if p == "/proc/sysvipc" else Path(p)):
+            self.assertEqual(bk.ipc_of_uid(4242), [])
+            for k, flag, row in (("shm", "-m", "0 31 600 4242 1 7 1"), ("msg", "-q", "0 31 600 4242 1 7 1"), ("sem", "-s", "0 31 600 7 1 4242 1")):
+                before = (t / k).read_text()
+                (t / k).write_text(before + row + "\n")
+                self.assertEqual((bk.ipc_of_uid(4242), bk.ipc_of_uid(600)), ([(flag, "31")], []))
+                (t / k).write_text(before)
+            (t / "msg").unlink()
+            self.assertIsNone(bk.ipc_of_uid(4242))   # cannot be read
+        with mock.patch.object(bk, "Path", side_effect=lambda p: self.tmp / "none"):
+            self.assertEqual(bk.ipc_of_uid(4242), [])   # a kernel without it
+
     def test_the_account_is_swept_when_the_last_command_ends(self):
         self.broker.exec_ids = (os.getuid() + 1, os.getgid())
+        self.quiet()
         killed = []
-        with mock.patch.object(bk, "pids_of_uid", return_value=[111, 222]) as pids, mock.patch.object(bk.os, "kill", side_effect=lambda p, s: killed.append(p)), \
-                mock.patch.object(bk.subprocess, "run") as run:
+        with mock.patch.object(bk, "pids_of_uid", side_effect=[[111, 222], [222], []]) as pids, mock.patch.object(bk.os, "kill", side_effect=lambda p, s: killed.append(p)), \
+                mock.patch.object(bk.os.path, "lexists", return_value=True), mock.patch.object(bk.subprocess, "run") as run:
             self.broker.reap_exec_account()
-        self.assertEqual((pids.call_args.args, killed), ((os.getuid() + 1,), [111, 222]))
+        self.assertEqual((pids.call_args.args, killed), ((os.getuid() + 1,), [111, 222, 222]))   # again until none is left
         calls = [c.args[0] for c in run.call_args_list]
         self.assertEqual(calls.pop()[-2:], ["/usr/bin/ipcrm", "--all"])
+        self.assertEqual(calls.pop(0)[-1], "kill -s KILL -- -1 && echo ok")
         self.assertEqual(calls.pop(0)[-3:], ["/usr/bin/chmod", "u+rwx", str(self.broker.cfg.home)])
         opened, looked, calls = calls[::3], calls[2::3], calls[1::3]   # a folder the command closed to itself is opened before its folder is emptied
         self.assertTrue(all("/usr/bin/chmod" in c for c in opened) and all("-quit" in c for c in looked))
@@ -373,13 +449,46 @@ class ExecAccountTest(BrokerCase):
 
     def test_an_account_that_cannot_be_emptied_in_time_is_not_clean(self):
         self.broker.exec_ids = (os.getuid() + 1, os.getgid())
-        for out, want in ((b"", False), (b"/tmp/left", True)):
-            with mock.patch.object(bk, "pids_of_uid", return_value=[]), mock.patch.object(bk.subprocess, "run", return_value=mock.Mock(stdout=out)):
+        self.quiet()
+        for code, out, want in ((0, b"ok", False), (1, b"ok", False), (0, b"ok/tmp/left", True), (0, b"", True), (1, b"", True), (-9, b"ok", True), (127, b"", True)):
+            with mock.patch.object(bk, "pids_of_uid", return_value=[]), mock.patch.object(bk.subprocess, "run", side_effect=answers(code, out)):
                 self.broker.reap_exec_account()
-            self.assertEqual(self.broker.unclean, want)
+            self.assertEqual(self.broker.unclean, want, (code, out))
         with mock.patch.object(bk, "pids_of_uid", return_value=[]), mock.patch.object(bk.subprocess, "run", side_effect=bk.subprocess.TimeoutExpired("find", 20)):
             self.broker.reap_exec_account()
         self.assertTrue(self.broker.unclean)
+        with mock.patch.object(bk, "pids_of_uid", return_value=[111]), mock.patch.object(bk.os, "kill"), mock.patch.object(bk.time, "sleep"), \
+                mock.patch.object(bk.subprocess, "run", side_effect=answers()):
+            self.broker.reap_exec_account()   # a process that will not go
+        self.assertTrue(self.broker.unclean)
+
+    def test_the_look_for_leftovers_sees_them(self):
+        """The real commands, as this user, on scratch folders. One of them is a link, as /var/tmp can be."""
+        self.quiet()
+        self.broker.exec_ids = (os.getuid(), os.getgid())
+        bad, home = self.tmp / "exec-tmp", self.tmp / "exec-home"
+        (bad / "shut").mkdir(parents=True)
+        (bad / "shut" / "left").write_text("x")
+        (bad / "shut").chmod(0)
+        home.mkdir()
+        self.broker.cfg.home = home
+        (self.tmp / "link").symlink_to(bad)
+
+        def wrap(argv):   # never this user's own shared memory
+            return ["/bin/true"] if "ipcrm" in argv[0] else argv
+        with mock.patch.object(self.broker, "stop_exec_account", return_value=True), \
+                mock.patch.object(bk, "SHARED_TMP", (str(self.tmp / "link"), str(self.tmp / "none"))), mock.patch.object(bk, "pids_of_uid", return_value=[]):
+            with mock.patch.object(self.broker, "wrap", side_effect=lambda a: ["/bin/true"] if "-delete" in a else wrap(a)):
+                self.broker.reap_exec_account()
+            self.assertTrue(self.broker.unclean)
+            for broken in ("/bin/false", "/no/such/program"):
+                self.broker.unclean = False
+                with mock.patch.object(self.broker, "wrap", side_effect=lambda a: [broken]):
+                    self.broker.reap_exec_account()
+                self.assertTrue(self.broker.unclean, broken)
+            with mock.patch.object(self.broker, "wrap", side_effect=wrap):
+                self.broker.reap_exec_account()
+        self.assertEqual((self.broker.unclean, list(bad.iterdir())), (False, []))
 
     def test_pids_of_uid_lists_this_process_for_its_own_uid(self):
         self.assertIn(os.getpid(), bk.pids_of_uid(os.getuid()))

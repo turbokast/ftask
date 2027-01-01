@@ -60,7 +60,7 @@ class SetupFilesTest(unittest.TestCase):
     def test_the_self_test_does_not_share_the_running_brokers_folder_in_memory(self):
         self.assertIn("s/^RuntimeDirectory=.*/RuntimeDirectory=ftask-vault-selftest-run/", SCRIPT)
 
-    def restored(self, had_broker=1, had_policy=1, broken_copy=False, policy="yours"):
+    def restored(self, had_broker=1, had_policy=1, broken_copy=False, policy="yours", cp="", **more):
         """Runs the script's own restore and cleanup on scratch folders, as after a switch to a broker that does not answer."""
         t = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, t)
@@ -70,12 +70,13 @@ class SetupFilesTest(unittest.TestCase):
             files.update({"before/config.json": "old", "before/bin/b": "old", "before/lib/l": "old", "before/u.service": "old"})
         if had_policy:
             files["before/policy.json"] = "old"
+        files.update({k.replace("__", "/"): v for k, v in more.items()})
         for f, text in files.items():
             (t / f).parent.mkdir(parents=True, exist_ok=True)
             (t / f).write_text(text)
         funcs = SCRIPT[SCRIPT.index("ARMED=0; HAD_BROKER=0;"):SCRIPT.index("trap cleanup EXIT")]
         head = f"T={t}; OPT=$T/opt; ETC=$T/etc; CFG=$ETC/config.json; UNITS=$T/units; NEW=$T/n; SRC=$T/src; ADMIN_RUN=$T/r; SELFTEST=$T/s; BEFORE=$T/before; DRY=0; OLD_PORT=700; UNIT_FILES=u.service\n"
-        stubs = "systemctl() { :; }\n" + ("cp() { return 1; }\n" if broken_copy else "")
+        stubs = "systemctl() { :; }\n" + ("cp() { return 1; }\n" if broken_copy else cp)
         r = subprocess.run(["bash", "-c", head + stubs + funcs.replace("/run/ftask-vault", str(t / "run")) + f"ARMED=1; HAD_BROKER={had_broker}; HAD_POLICY={had_policy}; MADE_BEFORE=1; cleanup"],
                            capture_output=True, text=True)
         return {str(p.relative_to(t)): p.read_text() for p in t.rglob("*") if p.is_file()}, r.stderr
@@ -90,11 +91,25 @@ class SetupFilesTest(unittest.TestCase):
         self.assertEqual(self.restored(had_policy=0)[0]["etc/policy.json"], "yours")
         self.assertNotIn("etc/policy.json", self.restored(had_policy=0, policy='{"version": 1, "secrets": {}}\n')[0])
 
+    def test_a_recovery_that_was_itself_cut_off_is_done_over(self):
+        """A half copy it left behind must not end up around the next one."""
+        half = {"opt/lib.restore/half": "x", "opt/bin.restore/half": "x", "units/u.service.restore": "x", "etc/config.json.restore": "x"}
+        self.assertEqual(self.restored(**half)[0], self.restored()[0])
+
+    def test_a_copy_that_came_out_different_is_not_called_restored(self):
+        files, err = self.restored(cp='cp() { command cp "$@"; case "$*" in *lib.restore) echo x > "$OPT/lib.restore/extra";; esac; }\n')
+        self.assertIn("are kept in", err)
+        self.assertEqual(files["before/lib/l"], "old")
+
     def test_the_mark_goes_before_the_saved_copy(self):
         """A copy that is half deleted when the power goes must not look whole to the next run."""
-        self.assertLess(SCRIPT.index('rm -f -- "${BEFORE:?}/complete"; sync'), SCRIPT.index('rm -rf -- "${BEFORE:?}"; }'))
+        self.assertLess(SCRIPT.index('drop_before() { sync; rm -f -- "${BEFORE:?}/complete"; sync'), SCRIPT.index('rm -rf -- "${BEFORE:?}"; }'))
         code = SCRIPT[SCRIPT.index("restore() {"):]
         self.assertNotIn('rm -rf -- "${BEFORE', code)
+
+    def test_the_kernels_keyrings_are_closed_to_the_service(self):
+        """They outlive an account's last process: a command could leave something there for the next one."""
+        self.assertIn("\nSystemCallFilter=~@keyring\n", (PKG / "systemd" / "ftask-vault.service").read_text())
 
     def test_a_restore_that_cannot_copy_keeps_the_saved_files(self):
         files, err = self.restored(broken_copy=True)

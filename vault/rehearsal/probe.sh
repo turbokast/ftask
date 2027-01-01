@@ -41,8 +41,30 @@ litter; echo "litter=$(left)"; use >/dev/null; use >/dev/null; echo "left_after_
 as_exec sh -c "cd $H/home; for i in \$(seq 20000); do echo many\$i; done | xargs mkdir -m 000"; echo "many=$(inside sh -c "ls $H/home | wc -l")"; S=$(date +%s%N); use >/dev/null; use >/dev/null; echo "many_ms=$(( ($(date +%s%N) - S) / 1000000 ))"; echo "many_left=$(inside sh -c "ls $H/home | wc -l")"
 litter; systemctl restart ftask-vault.service; post unlock >/dev/null; echo "left_after_a_restart=$(left)"
 P=/etc/ftask-vault/policy.json; cp -p $P /root/p; rm $P; echo "policy_deleted=$(use)"; cp -p /root/p $P; echo "policy_back=$(use)"
+# a folder the clean-up cannot remove (root owns what is in it): no command may start until it is gone, and then they do again
+K=$H/home; as_exec mkdir -p $K/stuck; inside sh -c "mkdir $K/stuck/root; touch $K/stuck/root/x"; use >/dev/null; echo "not_clean=$(use)"; inside rm -rf $K/stuck/root; echo "clean_again=$(use)"
+# shared memory that stays although the clean-up ran (here ipcrm does nothing): the account does not count as clean
+as_exec ipcmk -M 64 >/dev/null; inside mount --bind /bin/true /usr/bin/ipcrm; use >/dev/null; echo "shm_stays=$(use)"; inside umount /usr/bin/ipcrm; echo "shm_gone=$(use)"
+# shared memory, a semaphore and a queue that the account itself may not read: the clean-up removes them all the same
+as_exec sh -c 'ipcmk -M 64 -p 0; ipcmk -S 1 -p 0; ipcmk -Q -p 0' >/dev/null; echo "unreadable=$(inside ipcs | grep -c ftask-vaul)"; use >/dev/null; echo "unreadable_use=$(use)"; echo "unreadable_left=$(inside ipcs | grep -c ftask-vaul)"
+# a /proc that hides processes (hidepid): one that a command left is stopped all the same; and the service cannot use the kernel's keyrings
+D=/run/systemd/system/ftask-vault.service.d; mkdir -p $D
+cat >/usr/local/bin/keyring.py <<'P'
+import ctypes, errno, platform
+c = ctypes.CDLL(None, use_errno=True)
+r = c.syscall({"x86_64": 248, "aarch64": 217}[platform.machine()], b"user", b"left", b"x", 1, -4)   # add_key, the account's own keyring
+print("keyring_add=" + (errno.errorcode[ctypes.get_errno()] if r < 0 else "stored"), flush=True)
+P
+printf '[Service]\nProtectProc=invisible\nExecStartPre=/usr/bin/python3 /usr/local/bin/keyring.py\n' >$D/probe.conf
+systemctl daemon-reload; systemctl restart ftask-vault.service; post unlock >/dev/null; journalctl -u ftask-vault.service --no-pager -o cat | grep '^keyring_add=' | tail -1
+as_exec setsid sleep 600 >/dev/null 2>&1 & sleep 1
+echo "hidden_from_the_broker=$(inside setpriv --reuid=ftask-vault --regid=ftask-vault --clear-groups sh -c 'find /proc -maxdepth 1 -user ftask-vault-exec 2>/dev/null | wc -l')"; echo "sleeper=$(pgrep -cu ftask-vault-exec -x sleep)"
+as_exec setsid python3 -c 'import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(600)' >/dev/null 2>&1 & sleep 1   # undumpable: hidden even from its own account
+echo "undumpable=$(pgrep -cu ftask-vault-exec -x python3)"; echo "undumpable_seen_by_its_account=$(as_exec sh -c 'cat /proc/[0-9]*/comm 2>/dev/null' | grep -c python3)"
+use >/dev/null; echo "hidden_use=$(use)"; echo "sleeper_left=$(pgrep -cu ftask-vault-exec -x sleep)"; echo "undumpable_left=$(pgrep -cu ftask-vault-exec -x python3)"
+rm -r $D; systemctl daemon-reload; systemctl restart ftask-vault.service; post unlock >/dev/null
 # a broker that cannot start: exec must say so, not wait (systemd keeps the socket open)
 L=/opt/ftask-vault/lib/ftask_vault/broker.py; cp -p $L /root/b; echo 'raise SystemExit(1)' > $L; systemctl stop ftask-vault.service 2>/dev/null
 S=$(date +%s); own timeout 40 env PYTHONPATH=/opt/ftask-vault/lib python3 -B -c 'import sys; from ftask_vault.brokerclient import _main; sys.exit(_main(sys.argv[1:]))' exec acme/api-key -- /usr/bin/curl https://api.example.com/v1/reports/1 >/tmp/dead 2>&1; RC=$?
 echo "dead_broker=rc$RC $(tail -1 /tmp/dead | cut -c1-80)"; echo "dead_broker_seconds=$(( $(date +%s) - S ))"
-cp -p /root/b $L; systemctl reset-failed; systemctl restart ftask-vault.socket ftask-vault-page.socket; echo "alive_again=$(post unlock)"
+cp -p /root/b $L; systemctl stop ftask-vault.service 2>/dev/null; systemctl reset-failed; systemctl restart ftask-vault.socket ftask-vault-page.socket; echo "alive_again=$(post unlock)"

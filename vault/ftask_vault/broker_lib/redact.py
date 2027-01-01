@@ -429,7 +429,7 @@ _PASS_KEYS = {"id", "task_id", "seq", "at", "created_at", "updated_at", "done_at
 KNOWN_KINDS = {"decide", "approve", "sign-in", "pay", "call", "console", "read", "post", "do", "notice",       # of a task (store.KINDS)
                "created", "updated", "note", "step", "answer", "upload", "attached", "detached", "open", "done", "cancelled", "reopened",
                "waiting", "message", "reply", "delivered", "routed", "seen", "handled", "wanted", "taken", "used", "copied",
-               "claimed", "released", "asked-of", "deferred", "promoted", "moved", "carried", "starting", "start-failed"}
+               "claimed", "released", "asked-of", "deferred", "promoted", "moved", "carried", "kept", "starting", "start-failed"}
 
 
 def _passes(k, v) -> bool:
@@ -487,8 +487,12 @@ def _redact_steps(steps, names):
 
 
 def _redact_approval(a: dict) -> dict:
-    """The human's decision on an approve step, stream-safe: the decision and its time stay, the text and its hash do not."""
-    return {k: ("" if k == "sha256" and v else MASK if k == "text" and v else v) for k, v in a.items()}
+    """The human's decision on an approve step, stream-safe: the decision and its time stay, their texts and the hash do not."""
+    return {k: ("" if k == "sha256" and v else MASK if k in ("text", "words") and v else _redact_approval(v) if isinstance(v, dict) else v)
+            for k, v in a.items()}
+
+
+BOARD_KEY = "ftask/make-it-yours/"       # store.BOARD_KEY: the page must know the board's own card on air too
 
 
 def redact_task(t: dict) -> dict:
@@ -497,7 +501,7 @@ def redact_task(t: dict) -> dict:
     out = {}
     for k, v in t.items():
         if k == "key":
-            out[k] = MASK if v else v  # keys are agent-made slugs that often carry a person or company name
+            out[k] = BOARD_KEY if (v or "").startswith(BOARD_KEY) else MASK if v else v  # agent-made slugs that often carry a person or company name
         elif k in ("project", "title", "created_by"):
             out[k] = redact_text(v)  # titles and projects stay readable: patterns only, never names
         elif k == "steps":
@@ -541,12 +545,12 @@ def _is_file(d):
     return isinstance(d, dict) and "mime" in d and "name" in d and ("stored_path" in d or "path" in d or "size" in d)
 
 
-_REV_KEY = secrets.token_bytes(32)
+_REV_KEY = secrets.token_bytes(32)                       # until the board sets its own (server.App, Store.rev_key)
 SEEN_FIELDS = ("text", "value", "link", "to", "subject", "not_before", "choices")
 
 
 def step_rev(step) -> str:
-    """A mark for a step's exact content that says nothing about it (keyed per server run). A page on air holds only masked
+    """A mark for a step's exact content that says nothing about it (keyed per board). A page on air holds only masked
     text, so it sends this back to say which version it showed."""
     return hmac.new(_REV_KEY, json.dumps([step.get(k) for k in SEEN_FIELDS]).encode(), "sha256").hexdigest()[:32]
 
@@ -556,6 +560,16 @@ def _with_revs(masked, task):
         if isinstance(m, dict) and isinstance(step, dict):
             m["rev"] = step_rev(step)
     return masked
+
+
+def _by_project(counts: dict) -> dict:
+    """{project: {status: n}} with the project names made safe; two that then read the same are added up."""
+    out = {}
+    for proj, c in counts.items():
+        bucket = out.setdefault(redact_text(proj), {})
+        for s, n in c.items():
+            bucket[s] = bucket.get(s, 0) + n
+    return out
 
 
 def mask_payload(o, *, names: bool = False):
@@ -569,13 +583,10 @@ def mask_payload(o, *, names: bool = False):
         if _is_file(o):
             return redact_file(o, names=names)
         if "tasks" in o and "counts" in o and isinstance(o["counts"], dict):
-            out = {k: mask_payload(v, names=names) for k, v in o.items() if k != "counts"}
-            counts = {}
-            for proj, c in o["counts"].items():
-                bucket = counts.setdefault(redact_text(proj), {})
-                for s, n in c.items():
-                    bucket[s] = bucket.get(s, 0) + n
-            out["counts"] = counts
+            out = {k: mask_payload(v, names=names) for k, v in o.items() if k not in ("counts", "older")}
+            out["counts"] = _by_project(o["counts"])
+            if isinstance(o.get("older"), dict):
+                out["older"] = {k: _by_project(v) for k, v in o["older"].items()}
             return out
         if "task_id" in o and "kind" in o and "detail" in o:
             if o["kind"] in ("taken", "starting", "start-failed"):         # on air: that an agent is on it, never which, on what, or what went wrong

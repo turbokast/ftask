@@ -42,6 +42,9 @@ RestrictRealtime=yes
 RestrictNamespaces=yes
 LockPersonality=yes
 SystemCallArchitectures=native
+# the kernel keeps an account's keyring after its last process: a command could leave something there for the next one
+SystemCallFilter=~@keyring
+SystemCallErrorNumber=EPERM
 # AF_NETLINK: the secure page asks the kernel which user opened a connection
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 DevicePolicy=closed

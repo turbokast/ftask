@@ -44,6 +44,7 @@ CODE_MIN, CODE_MAX = 4, 10
 ENV_DIR = "FTASK_VAULT_CODES"  # tests only: another folder for the sockets
 LINE_MAX = 1024
 PEER_WAIT = 2.0         # seconds one connection may take
+ANSWER_WAIT = 10.0      # seconds the board waits when it hands over a code: the agent may be busy with other connections first
 LOOPBACK = osdep.WINDOWS  # a loopback port and a key file instead of a Unix socket (the tests turn it on elsewhere too)
 
 
@@ -52,6 +53,10 @@ class CodeError(Exception):
 
 
 class Expired(CodeError):
+    pass
+
+
+class Late(CodeError):
     pass
 
 
@@ -138,10 +143,15 @@ def _line(conn, limit: float) -> dict:
     end, buf = time.monotonic() + limit, b""
     while b"\n" not in buf:
         left = end - time.monotonic()
-        if left <= 0 or len(buf) > LINE_MAX:
+        if len(buf) > LINE_MAX:
             raise CodeError("bad request")
+        if left <= 0:
+            raise Late("bad request")
         conn.settimeout(left)
-        chunk = conn.recv(256)
+        try:
+            chunk = conn.recv(256)
+        except TimeoutError:
+            raise Late("bad request") from None
         if not chunk:
             break
         buf += chunk
@@ -264,7 +274,8 @@ def _serve(conn, name: str, rid: str, end: float, key: bytes = b"") -> str | Non
         _send(conn, {"name": name, "id": rid, "expires_in": max(0, int(end - time.monotonic()))})
         return None
     if req.get("op") != "code" or not isinstance(req.get("id"), str) or not hmac.compare_digest(req["id"].encode(), rid.encode()):
-        _send(conn, {"error": "that code request has expired or was already answered"})
+        _send(conn, {"error": "that code request has expired or was already answered. If the agent asks again, type the newest code; "
+                                 "if it does not, tell it to sign in again"})
         return None
     try:
         code = normalize_code(req.get("code"))
@@ -282,10 +293,10 @@ def _serve(conn, name: str, rid: str, end: float, key: bytes = b"") -> str | Non
 # the board's side
 # --------------------------------------------------------------------------
 
-def _request(path: Path, req: dict) -> dict | None:
-    """One exchange with the process behind `path`; None when nobody (of this user) answers there."""
+def _request(path: Path, req: dict, wait: float = PEER_WAIT) -> dict | None:
+    """One exchange with the process behind `path`; None when nobody (of this user) answers there. Late when a code was sent and no answer came in time."""
     if LOOPBACK:
-        return _request_loopback(path, req)
+        return _request_loopback(path, req, wait)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(PEER_WAIT)
     try:
@@ -294,14 +305,19 @@ def _request(path: Path, req: dict) -> dict | None:
         if uid != os.getuid():
             return None
         _send(s, req)
-        return dict(_line(s, PEER_WAIT), pid=pid, who=who(pid))
+        return dict(_line(s, wait), pid=pid, who=who(pid))
+    except Late:
+        if req["op"] == "code":
+            raise
+        return None
     except (OSError, CodeError):
         return None
     finally:
         s.close()
 
 
-def _request_loopback(path: Path, req: dict) -> dict | None:
+def _request_loopback(path: Path, req: dict, wait: float = PEER_WAIT) -> dict | None:
+    sent = False
     try:
         with os.fdopen(osdep.open_read(path), "rb") as f:
             if osdep.WINDOWS and osdep.others_with_access(path, f.fileno()):
@@ -313,13 +329,20 @@ def _request_loopback(path: Path, req: dict) -> dict | None:
         with socket.create_connection(("127.0.0.1", port), timeout=PEER_WAIT) as s:
             mine = secrets.token_hex(16)
             _send(s, {"hello": mine})
-            r = _line(s, PEER_WAIT)
+            r = _line(s, wait)
             theirs = r.get("nonce")
             # the port may belong to another program by now: nothing more is said, and no code sent, before it has proved itself
             if not isinstance(theirs, str) or not _same(r.get("proof"), _proof(key, "asker", mine, theirs)):
                 return None
             _send(s, dict(req, proof=_proof(key, "board", mine, theirs)))
-            return dict(_line(s, PEER_WAIT), pid=pid, who=by)
+            sent = True
+            return dict(_line(s, wait), pid=pid, who=by)
+    except Late:
+        if req["op"] == "code":
+            if sent:
+                raise
+            raise CodeError("the agent is busy and did not take the code. Try again in a moment") from None
+        return None
     except (OSError, CodeError, ValueError, KeyError, TypeError):
         return None
 
@@ -346,8 +369,11 @@ def answer(name, rid, code) -> None:
     c = normalize_code(code)
     if not isinstance(name, str) or not NAME_RE.fullmatch(name) or not isinstance(rid, str):
         raise CodeError("unknown request")
-    r = _request(folder() / (name + _suffix()), {"op": "code", "id": rid, "code": c})
+    try:
+        r = _request(folder() / (name + _suffix()), {"op": "code", "id": rid, "code": c}, ANSWER_WAIT)
+    except Late:
+        raise Late("No answer came, so it is not certain that the agent has the code. See whether it goes on; if not, tell it to sign in again") from None
     if r is None:
-        raise CodeError("that code request has expired or was already answered")
+        raise CodeError("the agent is no longer waiting for this code. Tell it to sign in again: the site then sends a new one")
     if r.get("ok") is not True:
         raise CodeError(str(r.get("error") or "the code was not taken")[:200])

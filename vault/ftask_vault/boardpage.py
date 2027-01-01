@@ -23,6 +23,7 @@ main.v .box h2{margin-top:0} main.v .box ul{padding-left:0}
 .v .code{border:2px solid var(--accent)} .v ul{list-style:none;padding:0;margin:0} .v li{padding:10px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
 .v li:first-child{border-top:0} .v small{color:var(--muted)} .v .bad{color:var(--bad);font-weight:600} .v .ok{color:var(--ok);font-weight:600}
 .v input[type=text]{font:inherit;font-size:22px;letter-spacing:.15em;width:9em;padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
+.v .code form{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 .v button{font:inherit;min-height:44px;padding:8px 18px;border-radius:10px;border:0;background:var(--accent);color:var(--on-accent,#fff);cursor:pointer}
 .v code{overflow-wrap:anywhere}"""
 
@@ -35,11 +36,11 @@ def _codes() -> str:
     out = []
     for r in codereq.pending():
         out.append(f'<section class="box code"><h2>Code needed: {esc(r["name"])}</h2>'
-                   f'<p>An agent is signing in and the site sent you a one-time code. {esc(r["expires_in"])} seconds left. <small>Asked by {esc(r["who"])}.</small></p>'
+                   f'<p>An agent is signing in and the site sent you a one-time code. It waits about {esc(r["expires_in"])} seconds from when this page opened. <small>Asked by {esc(r["who"])}.</small></p>'
                    f'<form method="post" action="/x/{MOUNT}/code">{TOKEN}<input type="hidden" name="name" value="{esc(r["name"])}">'
                    f'<input type="hidden" name="id" value="{esc(r["id"])}">'
-                   f'<label for="c-{esc(r["name"])}">Code</label> <input id="c-{esc(r["name"])}" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" required> '
-                   '<button type="submit">Send</button></form></section>')
+                   f'<label for="c-{esc(r["name"])}">Code</label><input id="c-{esc(r["name"])}" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" required{" autofocus" if not out else ""}>'
+                   '<button type="submit" class="pri">Send</button></form></section>')
     return "".join(out)
 
 
@@ -111,7 +112,8 @@ def board_post(sub: str, form: dict) -> tuple:
     try:
         codereq.answer(one["name"], one["id"], one["code"])
     except codereq.CodeError as e:  # its text never has the code in it
-        return _page(f'<p class="bad" role="alert">Not sent: {esc(e)}</p>', 409)
+        sure = "" if isinstance(e, codereq.Late) else "Not sent: "   # Late: it may well have arrived
+        return _page(f'<p class="bad" role="alert">{sure}{esc(e)}</p>', 409)
     return 303, f"/x/{MOUNT}/?sent=1"
 
 

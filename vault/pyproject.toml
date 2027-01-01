@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ftask-vault"
-version = "0.1.0a2"
+version = "0.1.0a3"
 description = "Test release: site logins and secrets for ftask. Agents use them without reading them. Linux and Windows."
 readme = "README.md"
 requires-python = ">=3.10"

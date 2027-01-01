@@ -112,7 +112,10 @@ script world, so the page's own scripts cannot fake the checks.
   to root. Scripts are always refused, and so is a fixed list of shells, interpreters and general tools such as `cat`. That list cannot name
   every risky program.
 * Commands run as a second account that has no rights, cannot read the store and starts with an empty home folder. When none is running, whatever they left is stopped, and their files
-  in the home and the temporary folders and their shared memory are deleted. The same happens when the broker starts.
+  in the home and the temporary folders and their shared memory are deleted. The same happens when the broker starts. If something
+  is found that cannot be removed, or the look itself fails, no command starts. Commands that run at the same time (at most four, unless you change
+  that) are not kept apart, and the clean-up waits until the last of them has ended. Where `/proc` is mounted with `hidepid=2`, a program that also
+  hides itself from its own account is stopped too. The kernel's keyrings are closed to them.
 * An allowed program can still misuse a value: do not allow one that can print its environment in another form or send it to an address
   the agent chooses. **The list is the protection. Keep it short.**
 * A Python script can be allowed as a "pinned" copy: root owns the copy, and its fingerprint is checked before every run.

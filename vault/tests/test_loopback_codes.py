@@ -64,7 +64,7 @@ class LoopbackCase(unittest.TestCase):
         t, box = self.asking()
         p = codereq.pending()[0]
         self.assertEqual((p["name"], p["who"]), ("shop", f"pid {os.getpid()}: ftask-vault code"))
-        with self.assertRaises(codereq.CodeError):
+        with self.assertRaisesRegex(codereq.CodeError, "expired or was already answered.*type the newest code"):
             codereq.answer("shop", "another-id", CODE)
         with self.assertRaises(codereq.CodeError):
             codereq.answer("shop", p["id"], "12")
@@ -128,6 +128,59 @@ class LoopbackCase(unittest.TestCase):
         codereq.answer("shop", codereq.pending()[0]["id"], CODE)
         t.join(5)
         self.assertEqual(box["code"], CODE)
+
+    def test_an_agent_that_hangs_up_before_our_line_is_an_answer_too(self):
+        srv, _key = codereq._bind_loopback(codereq.folder(create=True) / "shop.port")
+        self.addCleanup(srv.close)
+
+        def hang_up():
+            for _ in range(20):
+                srv.accept()[0].close()
+        threading.Thread(target=hang_up, daemon=True).start()
+        for _ in range(20):
+            with self.assertRaisesRegex(codereq.CodeError, "no longer waiting"):
+                codereq.answer("shop", "x", CODE)
+
+    def test_a_code_that_the_agent_takes_late_is_not_called_lost(self):
+        t, box = self.asking()
+        rid = codereq.pending()[0]["id"]
+        port = json.loads((self.dir / "shop.port").read_text())["port"]
+        for _ in range(2):   # connections that say nothing: each holds the agent for PEER_WAIT
+            self.addCleanup(socket.create_connection(("127.0.0.1", port), timeout=3).close)
+        codereq.answer("shop", rid, CODE)
+        t.join(5)
+        self.assertEqual(box, {"code": CODE})
+
+    def test_an_agent_too_busy_to_take_the_code_is_not_called_gone(self):
+        t, box = self.asking()
+        rid = codereq.pending()[0]["id"]
+        port = json.loads((self.dir / "shop.port").read_text())["port"]
+        self.addCleanup(socket.create_connection(("127.0.0.1", port), timeout=3).close)
+        with mock.patch.object(codereq, "ANSWER_WAIT", 0.3), self.assertRaisesRegex(codereq.CodeError, "busy.*Try again") as e:
+            codereq.answer("shop", rid, CODE)
+        self.assertNotIsInstance(e.exception, codereq.Late)   # it was never sent, and the page says so
+        self.assertEqual(box, {})
+        codereq.answer("shop", rid, CODE)                     # trying again works
+        t.join(5)
+        self.assertEqual(box, {"code": CODE})
+
+    def test_no_answer_after_the_code_was_sent_is_said_as_it_is(self):
+        srv, key = codereq._bind_loopback(codereq.folder(create=True) / "shop.port")
+        self.addCleanup(srv.close)
+        got, done = [], threading.Event()
+        self.addCleanup(done.set)
+
+        def take_it_and_say_nothing():
+            conn, _ = srv.accept()
+            with conn:
+                theirs = codereq._line(conn, 3)["hello"]
+                codereq._send(conn, {"nonce": "n", "proof": codereq._proof(key, "asker", theirs, "n")})
+                got.append(codereq._line(conn, 3))
+                done.wait(5)
+        threading.Thread(target=take_it_and_say_nothing, daemon=True).start()
+        with mock.patch.object(codereq, "ANSWER_WAIT", 0.5), self.assertRaisesRegex(codereq.Late, "not certain"):
+            codereq.answer("shop", "x", CODE)
+        self.assertEqual(got[0]["code"], CODE)
 
 
 if __name__ == "__main__":

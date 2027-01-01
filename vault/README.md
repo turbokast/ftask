@@ -48,6 +48,8 @@ ftask-vault board on        # adds the Logins page to your board
 ftask serve                 # the board, at http://localhost:4747. Leave it running; if it ran already, restart it
 ```
 
+To update later, run `pipx upgrade --include-injected --pip-args=--pre ftask` and restart the board. If you use the broker, run its set-up again too.
+
 ## Site logins
 
 ```sh

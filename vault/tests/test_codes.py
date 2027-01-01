@@ -141,6 +141,50 @@ class AskTests(CodeCase):
         self.assertEqual(got["code"], "123456")
 
 
+@helpers.linux_only   # test_loopback_codes.py has the same for the Windows channel
+class EarlyCloseTests(CodeCase):
+    def test_an_agent_that_hangs_up_before_our_line_is_an_answer_too(self):
+        """It says nothing before it has read the line, so there is no reason to lose: the board says that nobody waits any more."""
+        srv = codereq._bind(codereq.folder(create=True) / "bank-portal.sock")
+        self.addCleanup(srv.close)
+
+        def hang_up():
+            for _ in range(20):
+                srv.accept()[0].close()
+        t = threading.Thread(target=hang_up, daemon=True)
+        t.start()
+        for _ in range(20):
+            with self.assertRaisesRegex(codereq.CodeError, "no longer waiting"):
+                codereq.answer("bank-portal", "x", "123456")
+        t.join(5)
+
+
+@helpers.linux_only   # test_loopback_codes.py has the same for the Windows channel
+class BusyAgentTests(CodeCase):
+    def idle(self, n):
+        for _ in range(n):   # connections that say nothing: each holds the agent for PEER_WAIT
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(str(codereq.folder() / "bank-portal.sock"))
+            self.addCleanup(s.close)
+
+    def test_a_code_that_the_agent_takes_late_is_not_called_lost(self):
+        got, th = self.asker()
+        rid = self.waiting()[0]["id"]
+        self.idle(2)
+        codereq.answer("bank-portal", rid, "123456")
+        th.join(5)
+        self.assertEqual(got, {"code": "123456"})
+
+    def test_no_answer_in_time_is_said_as_it_is(self):
+        got, th = self.asker()
+        rid = self.waiting()[0]["id"]
+        self.idle(1)
+        with mock.patch.object(codereq, "ANSWER_WAIT", 0.3), self.assertRaisesRegex(codereq.CodeError, "not certain"):
+            codereq.answer("bank-portal", rid, "123456")
+        th.join(5)
+        self.assertEqual(got, {"code": "123456"})   # and here it did arrive
+
+
 class WhoTests(unittest.TestCase):
     def test_the_card_never_shows_an_argument(self):
         py = "/usr/bin/python3.12"
@@ -169,6 +213,16 @@ class BoardPageTests(CodeCase):
         self.assertEqual(got["code"], "123456")
         self.assertNotIn("Code needed", boardpage.board_page("", {"sent": ["1"]})[1])
         self.assertNotIn(b"123456", b"".join(f.read_bytes() for f in self.tmp.rglob("*") if f.is_file()))
+
+    def test_the_page_does_not_say_not_sent_when_that_is_not_certain(self):
+        one = {"name": ["bank-portal"], "id": ["x"], "code": ["123456"]}
+        with mock.patch.object(codereq, "_request", side_effect=codereq.Late("bad request")), mock.patch.object(codereq, "folder", return_value=self.tmp):
+            status, page = boardpage.board_post("/code", one)
+        self.assertEqual(status, 409)
+        self.assertIn("it is not certain that the agent has the code", page)
+        self.assertNotIn("Not sent", page)
+        with mock.patch.object(codereq, "_request", return_value=None), mock.patch.object(codereq, "folder", return_value=self.tmp):
+            self.assertIn("Not sent: the agent is no longer waiting", boardpage.board_post("/code", one)[1])
 
     def test_no_password_is_shown_and_what_agents_wrote_is_escaped(self):
         with mock.patch.object(lg, "_unseal", side_effect=AssertionError("the board must not open the chip")):
@@ -208,6 +262,11 @@ class BoardTaskTests(CodeCase):
         self.assertTrue(boardtasks.code_needed("shop", 180))
         s = st.Store(str(self.tmp / "tasks.db"))
         self.assertEqual((s.get("vault/code/shop")["status"], s.get("vault/code/shop")["title"]), ("open", "Code needed: shop"))
+        try:
+            link = st.normalize_link("/x/vault")
+        except st.ValidationError:                          # an ftask up to 0.5.2: the task comes all the same, with the words only
+            link = None
+        self.assertEqual(s.get("vault/code/shop")["steps"][0].get("link"), link)
         boardtasks.code_done("shop")
         self.assertEqual(s.get("vault/code/shop")["status"], "done")
         boardtasks.code_needed("shop", 180)

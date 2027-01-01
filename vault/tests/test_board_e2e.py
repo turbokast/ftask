@@ -71,7 +71,6 @@ class LoginsPageTest(ChromeCase):
         self.assertEqual(task()["status"], "open")
         tab.call("Page.navigate", url=self.base + "/x/vault")
         self.until(tab, "document.readyState === 'complete' && !!document.querySelector('input[name=code]')")
-        self.until(tab, "/^[0-9a-f]{64}$/.test(document.querySelector('input[name=_ftoken]').value)")
         self.shot(tab, "logins")
         text = self.ev(tab, "document.documentElement.outerHTML")
         for hidden in ("E2E-login-pw", "sk-E2E-secret", "GEZDGNBV"):
@@ -80,7 +79,7 @@ class LoginsPageTest(ChromeCase):
         self.ev(tab, "document.querySelector('input[name=code]').value = '12'; document.querySelector('main.v form').requestSubmit(); true")
         self.until(tab, "((document.body || {}).innerText || '').includes('must be 4 to 10 digits')")
         self.assertIsNone(agent.poll())   # a mistyped code leaves the agent waiting
-        self.until(tab, "/^[0-9a-f]{64}$/.test((document.querySelector('input[name=_ftoken]') || {}).value)")
+        self.until(tab, "document.readyState === 'complete' && !!document.querySelector('input[name=code]')")
         self.ev(tab, "document.querySelector('input[name=code]').value = '482 913'; document.querySelector('main.v form').requestSubmit(); true")
         out, err = agent.communicate(timeout=20)
         self.assertEqual((out.strip(), agent.returncode), ("agent got 482913", 0), err)

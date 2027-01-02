@@ -61,12 +61,12 @@ Use the first of these that fits:
 
 | If this works | Run |
 | --- | --- |
-| `pipx --version` | `pipx install ftask` |
-| `uv --version` | `uv tool install ftask` |
-| neither | install uv for this user only (below), then `uv tool install ftask` |
+| `pipx --version` (on a Mac, only pipx from Homebrew) | `pipx install ftask` |
+| `uv --version` | `uv tool install --python 3.13 ftask` |
+| neither | install uv for this user only (below), then `uv tool install --python 3.13 ftask` |
 
-uv installs into the user's own folder, needs no administrator, and fetches a Python of its own when the computer has none that fits
-(ftask needs 3.9 or later):
+uv installs into the user's own folder, needs no administrator, and fetches Python 3.13 when the computer does not have it. Name the
+version as written: the Python 3.9 that comes with Apple's developer tools cannot keep a passphrase.
 
 ```sh
 curl -LsSf https://astral.sh/uv/install.sh | sh          # Linux, macOS

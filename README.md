@@ -76,8 +76,12 @@ Two things stay yours: you choose the passphrase in your own terminal, and you p
 that it all works. The page is written for the agent to follow by itself: [docs/AGENT-SETUP.md](https://github.com/turbokast/ftask/blob/main/docs/AGENT-SETUP.md).
 An agent has been through it on Linux; on macOS and Windows not yet.
 
-Requires Python 3.9+ on Linux, macOS or Windows (made for Windows 11 and 10 from version 1903; tested on Windows Server 2025). It is made for
-macOS too, but nobody has tried it on a real Mac yet: if you do, [tell us how it went](https://github.com/turbokast/ftask/issues).
+Requires Python 3.9+ on Linux, macOS or Windows (made for Windows 11 and 10 from version 1903; tested on Windows Server 2025). On macOS 26
+with Apple silicon an automated script has tried the install, the passphrase, the background service, and a task answered and marked done in
+Chrome.
+
+On a Mac, install it with pipx from Homebrew or with `uv tool install --python 3.13 ftask`. The Python 3.9 that comes with Apple's developer
+tools cannot keep a passphrase.
 
 On Windows, use PowerShell or Windows Terminal for `ftask passphrase` (Git Bash's own window hides what you type from it, so ftask
 refuses). Use Python from python.org, not the one from the Microsoft Store: the Store's keeps its programs' files where other programs do

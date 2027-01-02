@@ -51,7 +51,7 @@ QUESTION = re.compile(r"\besc to (?:cancel|reject|dismiss)\b|\b(?:enter|return) 
 LOW = 18                                    # questions are at the bottom; higher up is what was said before
 PROMPT = re.compile(r"[\s│┃|▌▎▏█]*[>❯›»](?=\s|$)")
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "fish", "tcsh", "csh", "nu", "pwsh"}
-RUNTIME = re.compile(r"(?:node|bun|deno|python[\d.]*)")
+RUNTIME = re.compile(r"(?:node|bun|deno|[Pp]ython[\d.]*)")
 
 
 def _run(argv, timeout=5) -> str:
@@ -165,7 +165,7 @@ def _moot(conn, task_id, seq, close_only) -> str:
         return "the chat moved to an ask"
     # whose pane it is: the last that worked on it (as in hooks.record_owners), by its session, since two agents can go by one name
     last = next((r for r in conn.execute("SELECT actor, session FROM events WHERE task_id=? AND seq<? AND actor NOT IN (?,'backfill') "
-                                         "AND kind NOT IN ('seen','delivered','used','released') ORDER BY seq DESC", (task_id, seq, hooks.FOUNDER))
+                                         "AND kind NOT IN ('seen','delivered','used','sending','released') ORDER BY seq DESC", (task_id, seq, hooks.FOUNDER))
                  if not str(r["actor"] or "").startswith(hooks.unattended())), None)
     for e in conn.execute("SELECT kind, actor, session, detail FROM events WHERE task_id=? AND seq>? ORDER BY seq", (task_id, seq)):
         d = json.loads(e["detail"] or "{}")

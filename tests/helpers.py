@@ -42,6 +42,12 @@ def eventually(fn, timeout=10.0, interval=0.05):
 
 def config_env(config, data=None):
     """The variables that move ftask's folders, on every system."""
+    if sys.platform == "darwin":                # one folder for both there, below the home: links make it <config>/ftask, and <data>/ftask the same
+        (Path(config) / "Library").mkdir(parents=True, exist_ok=True)
+        for link in (Path(config) / "Library/Application Support", *([Path(data)] if data else [])):
+            if not link.exists():
+                link.symlink_to(config, target_is_directory=True)
+        return {"HOME": str(config)}
     e = {"XDG_CONFIG_HOME": str(config), "APPDATA": str(config)}
     return {**e, "XDG_DATA_HOME": str(data), "LOCALAPPDATA": str(data)} if data else e
 

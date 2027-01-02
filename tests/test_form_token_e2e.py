@@ -1,6 +1,6 @@
 """Form tokens in a real headless Chrome: the human signs in on the board, opens
 the Ask page in the same tab and sends an ask; the page never carries a token, the board's script fetches it with the
-tab's session and puts it in what is sent. A browser with only the cookie (what another local server could replay) can read the page but cannot send.
+tab's session and puts it in what is sent. A browser with only the read-only link token can read the page but cannot send.
 Skipped without Chrome."""
 import json
 import os
@@ -74,7 +74,7 @@ class FormTokenUiTests(ChromeCase):
                      " look(); new MutationObserver(look).observe(document, {subtree: true, childList: true, attributes: true});"
                      " addEventListener('pagehide', look); })(); true")
 
-    def test_a_planted_cookie_does_not_stop_a_form_and_the_page_heals(self):
+    def test_a_planted_cookie_of_the_old_name_does_not_stop_a_form(self):
         """What another server on this computer can do: set a cookie of the same name for a longer path, or over the real one."""
         tab = self.new_tab("about:blank")
         self.sign_in(tab)
@@ -87,35 +87,119 @@ class FormTokenUiTests(ChromeCase):
             self.until(tab, "/^\\/x\\/ask\\/[A-Za-z0-9]+$/.test(location.pathname) && (document.body || {innerText: ''}).innerText.includes('Planted %d')" % n)
             self.assertEqual(len(self.store.asks(ask.key_prefix())), n + 1)
 
-    def test_a_real_cookie_for_the_api_only_does_not_hide_a_planted_one(self):
-        """Whoever received the real cookie can set it for /api alone, with junk for the rest: each request to /api then looks right."""
-        tab = self.new_tab("about:blank")
-        self.sign_in(tab)
-        tab.call("Network.enable")
-        real = self.srv.app.sessions.cookie_for(self.ev(tab, "localStorage.getItem('ftask_session')"))
+    NO_STORE = ("const get = Storage.prototype.getItem; let n = 0; Storage.prototype.getItem = function (k) {"
+                " if (k === 'ftask.stream' && n++ < %s) throw new Error('no'); return get.call(this, k); };")
 
-        def plant():
-            for value, path in ((real, "/api"), ("junk", "/")):
-                tab.call("Network.setCookie", name="ftask_session", value=value, domain="localhost", path=path, httpOnly=True)
-        self.go(tab, "/x/ask", "!!document.querySelector('textarea[name=text]') && " + GOT_TOKEN)
-        plant()
-        self.ev(tab, "document.querySelector('textarea[name=text]').value = 'Planted';"
-                     "document.querySelector('form[data-draft=new]').requestSubmit(); true")
-        self.until(tab, "/^\\/x\\/ask\\/[A-Za-z0-9]+$/.test(location.pathname)")
-        self.assertEqual(len(self.store.asks(ask.key_prefix())), 1)
-        plant()
-        self.go(tab, "/", "performance.getEntriesByType('resource').some(r => r.name.includes('/api/tasks') && r.responseStatus === 200)")
-        self.go(tab, "/x/ask", "location.pathname === '/x/ask' && !!document.querySelector('textarea[name=text]')")
+    def go_without_store(self, tab, path, times):
+        """Open path in a page whose first `times` looks at the stored mode fail; the next page can read it again."""
+        broken = tab.call("Page.addScriptToEvaluateOnNewDocument", source=self.NO_STORE % times)
+        self.go(tab, path, "!!document.getElementById('stream-label') && document.readyState === 'complete'")
+        tab.call("Page.removeScriptToEvaluateOnNewDocument", identifier=broken["identifier"])
 
     def test_a_store_that_cannot_be_read_once_does_not_leave_streaming_mode_on(self):
+        """In doubt the board hides, and so do the pages beside it; the next load that can read the store shows everything again."""
         tab = self.new_tab("about:blank")
         self.sign_in(tab)
-        broken = tab.call("Page.addScriptToEvaluateOnNewDocument", source="const get = Storage.prototype.getItem; Storage.prototype.getItem ="
-                          " function (k) { if (k === 'ftask.stream') throw new Error('no'); return get.call(this, k); };")
-        self.go(tab, "/?a=1", "document.documentElement.hasAttribute('data-stream')")        # in doubt it hides
-        tab.call("Page.removeScriptToEvaluateOnNewDocument", identifier=broken["identifier"])
+        self.go_without_store(tab, "/?a=1", "Infinity")
+        self.assertTrue(self.ev(tab, "document.documentElement.hasAttribute('data-stream')"))
+        self.assertNotIn("textarea", self.ev(tab, "fetch('/x/ask').then(r => r.text())"))
+        self.assertNotIn("name=\"a\"", self.ev(tab, "fetch('/x/shop').then(r => r.text())"))
         self.go(tab, "/?a=2", "!document.documentElement.hasAttribute('data-stream')")
-        self.assertNotIn("ftask_stream=1", self.ev(tab, "document.cookie"))
+        self.assertNotIn("ftask_stream", self.ev(tab, "document.cookie"))
+        self.assertIn("textarea", self.ev(tab, "fetch('/x/ask').then(r => r.text())"))
+
+    def test_only_the_first_look_at_the_store_fails(self):
+        """They had switched the mode off once, so '0' is stored: a guess must not be written over it."""
+        tab = self.new_tab("about:blank")
+        self.sign_in(tab)
+        self.ev(tab, "localStorage.setItem('ftask.stream', '0'); true")
+        self.go_without_store(tab, "/?a=3", 1)
+        self.assertEqual(self.ev(tab, "localStorage.getItem('ftask.stream')"), "0")
+        self.go(tab, "/?a=4", "!document.documentElement.hasAttribute('data-stream')")
+        self.assertNotIn("ftask_stream", self.ev(tab, "document.cookie"))
+
+    def test_streaming_mode_switched_on_by_the_person_outlasts_a_store_that_cannot_be_read(self):
+        tab = self.new_tab("about:blank")
+        self.sign_in(tab)
+        self.go(tab, "/?stream=1", "document.cookie.includes('ftask_stream=1')")
+        self.go_without_store(tab, "/?a=5", "Infinity")
+        self.assertIn("ftask_stream=1", self.ev(tab, "document.cookie"))
+        self.go(tab, "/?a=6", "document.documentElement.hasAttribute('data-stream')")
+        self.assertIn("ftask_stream=1", self.ev(tab, "document.cookie"))
+
+    BROKEN = ("window.R = %s; for (const m of ['getItem', 'setItem']) { const o = Storage.prototype[m]; Storage.prototype[m] = function (k, ...a) {"
+              " if (k === 'ftask.stream' && (window.R || m === 'setItem')) throw new Error('no'); return o.call(this, k, ...a); }; } window.confirm = () => true;"
+              " window.press = () => document.getElementById('stream-toggle').click(); window.look = () => dispatchEvent(new StorageEvent('storage', { key: 'ftask.stream' }));")
+    ON_AIR = "document.documentElement.hasAttribute('data-stream')"
+
+    def test_switched_on_stays_on_when_the_store_cannot_be_written(self):
+        """Off, then on again: the next look at the store must not take the mode off by itself."""
+        for reads_fail in ("true", "false"):
+            with self.subTest(reads_fail=reads_fail):
+                tab = self.new_tab("about:blank")
+                self.sign_in(tab) if reads_fail == "true" else tab.call("Page.enable")
+                tab.call("Page.addScriptToEvaluateOnNewDocument", source=self.BROKEN % reads_fail)
+                self.go(tab, "/?stream=1", self.ON_AIR)
+                self.ev(tab, "press(); true")
+                self.until(tab, "!" + self.ON_AIR)
+                self.ev(tab, "look(); true")
+                self.assertFalse(self.ev(tab, self.ON_AIR))             # off stays off too
+                self.ev(tab, "press(); look(); true")
+                self.assertTrue(self.ev(tab, self.ON_AIR))
+                self.assertIn("ftask_stream=1", self.ev(tab, "document.cookie"))
+
+    def test_a_cookie_cleared_by_another_board_does_not_take_a_tab_off_air_that_could_not_save_it(self):
+        """Boards on other ports of this computer share the cookie. Here the store can be read, never written."""
+        tab = self.new_tab("about:blank")
+        self.sign_in(tab)
+        # the page's own sessionStorage works: only localStorage refuses
+        tab.call("Page.addScriptToEvaluateOnNewDocument", source="const set = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) {"
+                 " if (k === 'ftask.stream' && this === localStorage) throw new Error('no'); return set.call(this, k, v); }; window.confirm = () => true;"
+                 " window.press = () => document.getElementById('stream-toggle').click(); window.look = () => dispatchEvent(new StorageEvent('storage', { key: 'ftask.stream' }));")
+        self.go(tab, "/?a=1", "!!document.getElementById('stream-label')")
+        clear = "document.cookie = 'ftask_stream=; path=/; max-age=0'; "
+        self.ev(tab, "press(); true")
+        self.ev(tab, clear + "look(); true")
+        self.assertTrue(self.ev(tab, self.ON_AIR))
+        self.ev(tab, clear + "true")
+        self.go(tab, "/?a=2", self.ON_AIR + " && !!document.getElementById('stream-label')")      # a reload too, and the pages beside the board hide again
+        self.assertIn("ftask_stream=1", self.ev(tab, "document.cookie"))
+        self.ev(tab, "press(); look(); true")                          # they can still switch it off, and it stays off
+        self.assertFalse(self.ev(tab, self.ON_AIR))
+        self.go(tab, "/?a=3", "!!document.getElementById('stream-label')")
+        self.assertFalse(self.ev(tab, self.ON_AIR))
+
+    def test_on_in_another_tab_reaches_a_tab_switched_off_without_a_store(self):
+        tab = self.new_tab("about:blank")
+        self.sign_in(tab)
+        tab.call("Page.addScriptToEvaluateOnNewDocument", source=self.BROKEN % "true")
+        self.go(tab, "/?a=1", self.ON_AIR)
+        self.ev(tab, "press(); look(); true")
+        self.assertFalse(self.ev(tab, self.ON_AIR))
+        other = self.new_tab("about:blank")
+        other.call("Page.enable")
+        self.go(other, "/?stream=1", self.ON_AIR)
+        self.ev(tab, "look(); true")
+        self.assertTrue(self.ev(tab, self.ON_AIR))
+
+    def test_another_tab_does_not_end_the_guess_or_put_a_cookie_back(self):
+        tab = self.new_tab("about:blank")
+        self.sign_in(tab)
+        tab.call("Page.addScriptToEvaluateOnNewDocument", source=self.BROKEN % "true")
+        self.go(tab, "/?a=1", self.ON_AIR)
+        other = self.new_tab("about:blank")
+        other.call("Page.enable")
+        other.call("Page.addScriptToEvaluateOnNewDocument", source="window.look = () => dispatchEvent(new StorageEvent('storage', { key: 'ftask.stream' }));")
+        self.go(other, "/?a=2", "!!document.getElementById('stream-label')")      # opens, reads the store, takes the guess away
+        self.ev(tab, "look(); true")                                         # the next poll of the guessing tab
+        for _ in range(3):
+            self.ev(other, "look(); true")
+            self.assertIn("ftask_stream=guess", self.ev(tab, "document.cookie"))
+        # really on: a poll never puts the cookie back (another board on this computer shares it and may have been switched off)
+        self.go(other, "/?stream=1", self.ON_AIR)
+        self.ev(other, "document.cookie = 'ftask_stream=; path=/; max-age=0'; look(); true")
+        self.assertNotIn("ftask_stream=1", self.ev(other, "document.cookie"))
+        self.assertTrue(self.ev(other, self.ON_AIR))
 
     def test_a_send_stopped_by_an_emptied_box_does_not_spoil_the_next(self):
         tab = self.new_tab("about:blank")
@@ -145,7 +229,7 @@ class FormTokenUiTests(ChromeCase):
         tab = self.new_tab("about:blank")
         self.sign_in(tab)
         self.go(tab, "/x/ask", "!!document.querySelector('textarea[name=text]')")
-        # the page as served carries no token (fetched with the cookie only); the script puts this session's token in what is sent
+        # the page as served carries no token (fetched through the link worker); the script puts this session's token in what is sent
         served = self.ev(tab, "fetch('/x/ask', {credentials: 'same-origin'}).then(r => r.text())")
         self.assertIn('name="_ftoken" value=""', served)
         self.until(tab, GOT_TOKEN)
@@ -401,10 +485,10 @@ class FormTokenUiTests(ChromeCase):
         self.until(new, "!document.getElementById('signin').open && document.body.innerText.includes('Water the lemon tree')")
         self.until(waiting, "!document.getElementById('signin').open && document.body.innerText.includes('Water the lemon tree')")
 
-    def test_a_tab_with_only_the_cookie_cannot_send(self):
+    def test_a_tab_whose_session_is_gone_can_read_but_not_send(self):
         first = self.new_tab("about:blank")
-        self.sign_in(first)                      # the browser now holds the cookie
-        self.ev(first, "localStorage.removeItem('ftask_session'); true")   # a browser that kept the cookie and lost the rest
+        self.sign_in(first)                      # the link worker now holds the read-only token
+        self.ev(first, "localStorage.removeItem('ftask_session'); true")   # a browser that kept the worker and lost the rest
         tab = self.new_tab("about:blank")
         tab.call("Page.enable")
         self.go(tab, "/x/ask", "!!document.querySelector('textarea[name=text]')")

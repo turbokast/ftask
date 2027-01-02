@@ -283,6 +283,35 @@ class ToolTests(TempDbCase):
         self.assertIn("human asked", self.c.tool("ftask_close", task="ask/1", outcome="withdrawn", text="no"))
         self.assertEqual(self.c.tool("ftask_close", task="ask/1", outcome="finished", text="Done it")["status"], "done")
 
+    def test_closing_is_refused_whole_or_done_whole(self):
+        self.add()
+        self.store.add_message("website/renew", "Use the other card")
+        self.c.tool("ftask_show", task="website/renew")
+        self.store.add_message("website/renew", "Wait, one more thing")
+        for outcome in ("finished", "withdrawn"):
+            self.assertIn("wrote again", self.c.fails(self, "ftask_close", task="website/renew", outcome=outcome, text="All done"))
+        t = self.store.get("website/renew")
+        self.assertEqual((t["status"], [e["kind"] for e in self.store.events() if e["kind"] == "reply"]), ("open", []))       # no "All done" on a task that is not
+        self.c.tool("ftask_show", task="website/renew")
+        self.assertEqual(self.c.tool("ftask_close", task="website/renew", outcome="finished", text="Did that too")["status"], "done")
+        self.store.set_status("website/renew", "open", actor="founder")
+        self.store.set_status("website/renew", "cancelled", actor="founder")
+        self.assertIn("already cancelled", self.c.fails(self, "ftask_close", task="website/renew", outcome="finished", text="x"))
+        self.store.upsert({"project": "Agents", "title": "Agent: rebuild it", "key": "x/agents/b", "size": "build"}, actor="agent")
+        self.assertIn("--evidence", self.c.fails(self, "ftask_close", task="x/agents/b", outcome="finished", text="x"))
+        self.assertEqual(self.store.get("x/agents/b")["status"], "open")
+
+    def test_cancelling_what_is_not_there_stops_nothing(self):
+        self.add()
+        rid = self.c.send("tools/call", {"name": "ftask_wait", "arguments": {"task": "website/renew"}})
+        eventually(lambda: st.connect(self.db).execute("SELECT COUNT(*) FROM waiters").fetchone()[0] == 1)
+        for other in (rid + 50, None, {}, [rid], str(rid)):
+            self.c.raw(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": other}}))
+        self.c.raw(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled"}))
+        self.assertEqual(self.c.ask("ping")["result"], {})
+        self.store.set_status("website/renew", "done", actor="founder")
+        self.assertEqual(self.c.get()["id"], rid)
+
     def test_an_agent_cannot_reach_past_its_own_side(self):
         for bad in ({"notify_cmd": "touch /tmp/x"}, {"created_by": "founder"}, {"status": "done"}, {"minutes": "10"},
                     {"minutes": True}, {"steps": [{"text": "x", "secret": {"name": "k"}}]}, {"steps": [{"value": "x"}]},

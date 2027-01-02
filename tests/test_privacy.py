@@ -37,6 +37,8 @@ class PrivacyTests(unittest.TestCase):
     def test_no_private_names_paths_or_emails(self):
         bad = []
         for name, text in text_files():
+            if name == "ftask/ui.html":      # the plugin's public address, in the line that connects Claude Code: the name stands nowhere else in the page
+                text = re.sub(r"\b[a-z]+/ftask-plugin\b", "", text, count=1)
             for tok in set(re.findall(r"[a-z0-9]+", re.sub(r"\\[nrt]", " ", text).lower())):   # "\nName" in a literal
                 h = hashlib.sha256(tok.encode()).hexdigest()
                 if h in PRIVATE or (h == PUBLISHER and name not in PUBLISHER_FILES):

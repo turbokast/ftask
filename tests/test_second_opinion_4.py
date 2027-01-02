@@ -67,6 +67,106 @@ class EachAgentReadsForItselfTests(TempDbCase):
             with self.assertRaisesRegex(st.ValidationError, "wrote again"):
                 self.s.set_status(a, "done", actor="p/claude")
 
+    def test_a_message_unread_when_the_chat_moved_keeps_the_ask_open_until_it_is_read(self):
+        one = ("one", "p/claude")
+        self.s.add_message(KEY, "is the soup right")
+        self.by(one, self.s.mark_seen)
+        self.s.add_message(KEY, "and the fish")
+        a = ask.from_task(self.s, KEY, "%012x" % 1)["ask"]
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "one"}):
+            with self.assertRaisesRegex(st.ValidationError, "wrote again"):
+                self.s.set_status(a, "done", actor="p/claude")
+            self.assertTrue(self.s.mark_seen(a, "p/claude"))
+            self.assertFalse(self.s.mark_seen(a, "p/claude"))                                # once
+            self.assertTrue(self.s.set_status(a, "done", actor="p/claude")["changed"])
+
+    def test_what_came_along_and_was_first_read_in_the_ask_counts_as_read_there(self):
+        self.s.add_message(KEY, "is the soup right")
+        a = ask.from_task(self.s, KEY, "%012x" % 1)["ask"]
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "one"}):
+            self.assertTrue(self.s.mark_seen(a, "p/claude"))
+            self.assertFalse(self.s.mark_seen(a, "p/claude"))
+            self.s.add_message(a, "and the fish")
+            with self.assertRaisesRegex(st.ValidationError, "wrote again"):
+                self.s.set_status(a, "done", actor="p/claude")
+            self.assertTrue(self.s.mark_seen(a, "p/claude"))
+            self.assertTrue(self.s.set_status(a, "done", actor="p/claude")["changed"])
+
+    def test_a_message_read_before_the_chat_moved_does_not_keep_the_ask_open(self):
+        self.s.add_message(KEY, "is the soup right")
+        self.by(("one", "p/claude"), self.s.mark_seen)
+        a = ask.from_task(self.s, KEY, "%012x" % 1)["ask"]
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "one"}):
+            self.assertFalse(self.s.mark_seen(a, "p/claude"))                                # nothing new to write down
+            self.assertTrue(self.s.set_status(a, "done", actor="p/claude")["changed"])
+
+    def test_only_what_moved_with_the_chat_counts_when_a_task_is_moved_twice(self):
+        self.s.add_message(KEY, "is the soup right")
+        ask.from_task(self.s, KEY, "%012x" % 1)
+        self.s.set_status(KEY, "open", actor="founder")
+        self.s.add_message(KEY, "and the fish")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "one"}):
+            self.s.mark_seen(KEY, "p/claude")                                                 # read on the task, before the second move
+        b = ask.from_task(self.s, KEY, "%012x" % 2)["ask"]
+        self.s.set_status(KEY, "open", actor="founder")
+        self.s.add_message(KEY, "something else")                                             # after it: not of this ask
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "one"}):
+            self.assertFalse(self.s.mark_seen(b, "p/claude"))
+            self.assertTrue(self.s.set_status(b, "done", actor="p/claude")["changed"])
+
+    def test_what_moved_can_still_be_read_on_the_task_after_the_move(self):
+        self.s.add_message(KEY, "is the soup right")
+        self.by(("one", "p/claude"), self.s.mark_seen)
+        self.s.add_message(KEY, "and the fish")
+        a = ask.from_task(self.s, KEY, "%012x" % 1)["ask"]
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "one"}):
+            self.s.mark_seen(KEY, "p/claude")                                                 # both messages are there too
+            self.s.add_reply(KEY, "both are fine", actor="p/claude")
+            self.assertTrue(self.s.set_status(a, "done", actor="p/claude")["changed"])
+        self.s.set_status(a, "open", actor="founder")
+        self.s.add_message(a, "and the wine")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "one"}):
+            with self.assertRaisesRegex(st.ValidationError, "wrote again"):
+                self.s.set_status(a, "done", actor="p/claude")
+
+    def test_what_it_read_before_an_earlier_move_counts_in_the_second_ask(self):
+        for typed in ("and the wine", ""):
+            with self.subTest(typed=typed):
+                key = KEY + typed[:3].strip() + "x"
+                self.s.upsert({"project": "P", "title": "Menu", "key": key}, actor="agent")
+                self.s.add_message(key, "is the soup right")
+                with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "one"}):
+                    self.s.mark_seen(key, "p/claude")
+                ask.from_task(self.s, key, "%012x" % 1, "and the fish")
+                self.s.set_status(key, "open", actor="founder")
+                self.s.add_message(key, "and the bread")
+                b = ask.from_task(self.s, key, "%012x" % 2, typed)["ask"]
+                with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "one"}):
+                    with self.assertRaisesRegex(st.ValidationError, "wrote again"):
+                        self.s.set_status(b, "done", actor="p/claude")
+                    self.assertTrue(self.s.mark_seen(b, "p/claude"))
+                    self.assertTrue(self.s.set_status(b, "done", actor="p/claude")["changed"])
+
+    def test_a_message_in_the_ask_is_not_read_by_reading_the_task(self):
+        for n, order in enumerate(((0, 1), (1, 0))):                                          # moved again first, or read first
+            with self.subTest(order=order):
+                key = KEY + "o%d" % n
+                self.s.upsert({"project": "P", "title": "Menu", "key": key}, actor="p/claude")
+                self.s.add_message(key, "is the soup right")
+                a = ask.from_task(self.s, key, "%012x" % 1)["ask"]
+                with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "one"}):
+                    self.s.mark_seen(a, "p/claude")
+                self.s.add_message(a, "only in the ask")
+                self.s.set_status(key, "open", actor="founder")
+                self.s.add_message(key, "back on the task")
+                with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "one"}):
+                    for step in order:
+                        (lambda: ask.from_task(self.s, key, "%012x" % 2), lambda: self.s.mark_seen(key, "p/claude"))[step]()
+                    with self.assertRaisesRegex(st.ValidationError, "wrote again"):
+                        self.s.set_status(a, "done", actor="p/claude")
+                    self.assertTrue(self.s.mark_seen(a, "p/claude"))
+                    self.assertTrue(self.s.set_status(a, "done", actor="p/claude")["changed"])
+
     def test_a_look_in_passing_under_the_same_name_does_not_keep_the_message_from_its_pane(self):
         self.by(("one", "p/claude"), self.s.add_reply, "yes")
         self.s.add_message(KEY, "and the fish")
@@ -194,6 +294,7 @@ class AnotherStepAtTheQuestionsPlaceTests(ap.ApproveUiCase):
         self.assertEqual(self.store.get("t/mail")["answers"][0]["words"], "My version.")      # the move put it there
         self.reads()
         self.assertEqual((self.js(self.OWN + ".value"), self.js(self.PRESSED)), ("only if Sam agrees", ["false", "false"]))
+        self.until(self.tab, "!document.querySelector('.choice').disabled")                   # it stands lower now, so it waits a moment
         self.js("document.querySelector('.choice').click(); true")                            # refused: the question is not here now
         self.until(self.tab, NOTICES + ".includes('only if Sam agrees')")
         self.until(self.tab, BOX + " !== null")
@@ -230,6 +331,24 @@ class AnotherStepAtTheQuestionsPlaceTests(ap.ApproveUiCase):
         self.assertEqual(self.store.get("t/mail")["steps_done"], [1])
         self.reads()
         self.assertTrue(self.js("document.querySelector('.detail input[data-index]').checked"))
+
+    def test_a_tick_stays_with_its_own_step_when_two_read_the_same(self):
+        a, b = [{"text": "Open the page", "link": "https://example.com/" + x} for x in "ab"]
+        self.put(self.Q, a, b)
+        self.open_typing()
+        self.put(self.Q, b, a)
+        self.store.set_step("t/mail", 1, True, actor="founder")
+        self.reads()
+        self.assertEqual(self.js("[...document.querySelectorAll('.detail input[data-index]')].map(c => c.checked)"), [False, False])
+
+    def test_a_tick_does_not_go_to_a_step_that_went_when_two_read_the_same(self):
+        a, b, c = [{"text": "Open the page", "link": "https://example.com/" + x} for x in "abc"]
+        self.put(self.Q, a, b)
+        self.open_typing()
+        self.put(self.Q, b, c)
+        self.store.set_step("t/mail", 1, True, actor="founder")                               # b, drawn below
+        self.reads()
+        self.assertEqual(self.js("[...document.querySelectorAll('.detail input[data-index]')].map(c => c.checked)"), [False, False])
 
     def test_on_air_a_tick_is_not_shown_on_another_step_that_reads_the_same(self):
         self.put(self.Q, "Email bob@example.com")

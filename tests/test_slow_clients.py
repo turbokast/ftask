@@ -77,12 +77,12 @@ class SlowClientTests(TempDbCase):
         eventually(lambda: not self.srv.live, timeout=8)         # and none of them stays past its time
         del gets, posts
 
-    def test_the_cookie_alone_cannot_fill_the_board(self):
+    def test_the_link_token_alone_cannot_fill_the_board(self):
         self.start(conns=6, wait=1.0)
         tok = self.srv.app.sessions.create()
         for _ in range(6):
-            self.dial(("POST /x/ask/send HTTP/1.1\r\nHost: localhost:%d\r\nOrigin: http://localhost:%d\r\nCookie: ftask_session=%s\r\nContent-Type: application/x-www-form-urlencoded\r\n"
-                       "Content-Length: 900\r\n\r\na" % (self.port, self.port, self.srv.app.sessions.cookie_for(tok))).encode())
+            self.dial(("POST /x/ask/send HTTP/1.1\r\nHost: localhost:%d\r\nOrigin: http://localhost:%d\r\nX-Ftask-Link: %s\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                       "Content-Length: 900\r\n\r\na" % (self.port, self.port, self.srv.app.sessions.link_for(tok))).encode())
         time.sleep(1.5)
         self.assertEqual(len(self.srv.live), 6)                  # no deadline: a form or a download over a slow line may take its time ...
         for _ in range(3):                                        # ... but the signed-in page always gets in
@@ -96,7 +96,7 @@ class SlowClientTests(TempDbCase):
         s = auth.Sessions(ttl=10, clock=lambda: now[0])
         t = s.create()
         now[0] = 9
-        self.assertTrue(s.known(t) and s.known("", s._cookie(t)))
+        self.assertTrue(s.known(t) and s.known("", s._link(t)))
         self.assertFalse(s.known("") or s.known("x", "y"))
         now[0] = 11
         self.assertFalse(s.known(t) or s.valid(t))

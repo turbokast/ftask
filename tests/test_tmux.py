@@ -341,7 +341,8 @@ class ScreenTests(unittest.TestCase):
             self.assertFalse(tmux._is_ours(text), text)
 
     def test_the_name_of_a_program(self):
-        for command, name in (("agy", "agy"), ("/usr/bin/codex --x", "codex"), ("node /usr/lib/bin/copilot -p", "copilot"), ("python3 /x/aider.py", "aider"), ("python3.12 -m aider --x", "aider"), ("node --no-warnings /usr/bin/gemini", "gemini"), ("node", "node"), ("-zsh", "zsh")):
+        for command, name in (("agy", "agy"), ("/usr/bin/codex --x", "codex"), ("node /usr/lib/bin/copilot -p", "copilot"), ("python3 /x/aider.py", "aider"), ("python3.12 -m aider --x", "aider"),
+                              ("/opt/homebrew/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python /x/bin/aider", "aider"), ("node --no-warnings /usr/bin/gemini", "gemini"), ("node", "node"), ("-zsh", "zsh")):
             self.assertEqual(tmux._name(command), name)
 
 

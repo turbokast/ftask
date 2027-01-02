@@ -156,11 +156,13 @@ def cmd_add(store, args):
         flag_data["notify_cmd"] = args.notify_cmd
     if getattr(args, "call_window", None) is not None:
         flag_data["call_windows"] = [] if args.call_window == [""] else args.call_window
-    actor = _actor(args)
+    payload = _load_json(args.json) if args.json else None
+    items = payload if isinstance(payload, list) else [payload]
+    said = args.by or os.environ.get("FTASK_BY", "").strip()
+    own = [i["by"].strip() if isinstance(i, dict) and isinstance(i.get("by"), str) else "" for i in items]      # "by" in the JSON is --by for that task
+    actor = own[0] if own and not said and all(own) else _actor(args)      # the note about a missing --by only when one is missing
     supplied_lines = set()  # line ids this command sets (not those an existing task already had), for the unknown-line warning
     if args.json:
-        payload = _load_json(args.json)
-        items = payload if isinstance(payload, list) else [payload]
         if isinstance(payload, list) and flag_data:
             raise st.ValidationError("task flags cannot be combined with a JSON array; put fields in the JSON")
         if not items:
@@ -174,8 +176,11 @@ def cmd_add(store, args):
             for field in ("created_by", "by"):
                 if auth.is_reserved(merged.get(field)):
                     raise UsageError("the actors 'human' and 'founder' are reserved for the web board; use your own label")
-            if "created_by" not in merged and "by" not in merged:
-                merged["created_by"] = actor
+            who = merged.pop("by", None)
+            if who is not None and not isinstance(who, str):
+                raise st.ValidationError("by must be text")
+            if "created_by" not in merged:
+                merged["created_by"] = said or (who or "").strip() or actor
             ready.append(merged)
     else:
         missing = [n for n in ("project", "title") if n not in flag_data]
@@ -185,9 +190,9 @@ def cmd_add(store, args):
         flag_data["created_by"] = actor
         ready = [flag_data]
     results, failed, partly = [], None, None
-    for data in ready:
+    for data, who in zip(ready, own):
         try:
-            results.append(store.upsert(data, actor=actor, reopen=args.reopen))
+            results.append(store.upsert(data, actor=actor if said else who or actor, reopen=args.reopen))
         except (Exception, KeyboardInterrupt) as e:      # what is saved by then is still told, or a retry makes it a second time
             failed, partly = e, getattr(e, "saved", None)
             if not partly:
@@ -237,7 +242,7 @@ def _print_added(store, results, lines) -> None:
         for a in r.get("attached", []):
             f = a["file"]
             print(f"  attached #{f['id']} {f['name']} ({fs.format_size(f['size'])}) -> {f['path']}"
-                  + ("  (unchanged)" if a["action"] == "unchanged" else ""))
+                  + ("  (unchanged)" if a["action"] == "unchanged" else f"  (now at step {f['step_index'] + 1})" if a["action"] == "moved" else ""))
 
 
 def _stopped_at(done, total, partly) -> str:
@@ -463,17 +468,23 @@ def _detail(e):
         return f"step {d.get('step')} {'ticked' if d.get('done') else 'unticked'}: {d.get('text', '')}"
     if k == "note":
         return json.dumps(d.get("note", ""), ensure_ascii=False)
+    if k == "note-same":
+        return "(the note stays as it is)"
     if k in ("message", "reply", "handled"):
         return json.dumps(d.get("text", ""), ensure_ascii=False)
     if k == "read":
         return "(replies seen)"
+    if k == "sending":
+        return f"step {d.get('step')}: " + ("not sent, free for another agent" if d.get("released") else f"sending it (until {d.get('until')})")
     if k == "used":
         return f"step {d.get('step')} used (sha256 {str(d.get('sha256'))[:12]})" + (f": {d['note']}" if d.get("note") else "")
     if k == "answer":
         chosen = d.get("chosen") or []
         return f"step {d.get('step')}: " + (", ".join(chosen) if chosen else "(answer cleared)")
     if k == "updated":
-        return "fields: " + ", ".join(d.get("fields", []))
+        again = d.get("approvals_cleared") or []
+        return "fields: " + ", ".join(d.get("fields", [])) + (f" (to be decided again: step {', '.join(map(str, again))})" if again else "") + (
+            f" (files moved: {', '.join(f'#{i} ' + (f'to step {n}' if n else 'under Files') for i, n in d['files_moved'].items())})" if d.get("files_moved") else "")
     if k == "created":
         return d.get("title", "")
     if k == "waiting":
@@ -517,7 +528,7 @@ def _evidence_check(store, args, actor):
     if ev:
         store.check_close(t["id"], actor)
         stamp = datetime.now().strftime("%d %b %H:%M")
-        line = f"{stamp} evidence ({actor}): {ev}"
+        line = f"{stamp} evidence ({st.name_in_note(actor)}): {ev}"
         store.add_to_note(t["id"], line, actor=actor)
         return 0
     if st.is_agent_task(t) and (t.get("size") or "chore") == "build" and actor != "founder":
@@ -593,7 +604,10 @@ def cmd_run(store, args):
         return 0
     if a == "end":
         tin, tout = _transcript_tokens(args.transcript) if args.transcript else (None, None)
-        r = store.run_end(args.session, reason=args.reason or "other", tokens_in=tin, tokens_out=tout, note=args.note)
+        # An agent the board started has two ids: its claims carry FTASK_SESSION, its hooks give the tool's own. Not when another session ends this one.
+        own = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or args.session
+        r = store.run_end(args.session, reason=args.reason or "other", tokens_in=tin, tokens_out=tout, note=args.note,
+                          also=os.environ.get("FTASK_SESSION") if own == args.session else None)
         if r is None:
             print(f"no run {args.session}")
             return 1
@@ -704,7 +718,7 @@ def cmd_agent(store, args):
         if not st.is_agent_task(t):
             raise st.ValidationError(f"{args.ref} is a human task; drop is for agent tasks")
         store.check_close(t["id"], actor)
-        store.add_to_note(t["id"], f"Dropped by {actor}: {args.reason}", actor=actor)
+        store.add_to_note(t["id"], f"Dropped by {st.name_in_note(actor)}: {args.reason}", actor=actor)
         store.set_status(t["id"], "cancelled", actor=actor)
         if not args.quiet:
             # a notice the human must see: not in the agent project or under the agent key part (the board hides those)
@@ -959,7 +973,7 @@ def cmd_attach(store, args):
     r = store.attach_path(args.ref, args.path, step_index=idx, label=args.label, by=_actor(args))
     f = r["file"]
     verb = {"created": "attached", "replaced": "attached (replaced the earlier version)",
-            "unchanged": "already attached, unchanged"}[r["action"]]
+            "unchanged": "already attached, unchanged", "moved": f"already attached, now at step {(f['step_index'] or 0) + 1}:"}[r["action"]]
     print(f"{verb} #{f['id']} {f['name']} ({fs.format_size(f['size'])}, {f['mime']})")
     print(f"path: {f['path']}")
     if r.get("moved_from"):
@@ -995,6 +1009,11 @@ def cmd_hook_run(store, args):
     from . import hooks
     seqs = [int(x) for x in args.seq.split(",") if x.strip().isdigit()]
     return hooks.run_events(store.path, seqs)
+
+
+def cmd_import(store, args):
+    from . import bringin
+    return bringin.cmd_import(store, args)
 
 
 def cmd_backup(store, args):
@@ -1080,6 +1099,8 @@ def _not_ready_reason(info) -> str:
         return "the task was cancelled"
     if not info["not_before_passed"]:
         return f"not before {info['not_before']}"
+    if info["sending"]:
+        return f"{info['sending']['by']} is sending it (since {info['sending']['at']})"
     return ""
 
 
@@ -1140,10 +1161,38 @@ def cmd_ready(store, args):
     return 0
 
 
+def cmd_sending(store, args):
+    if args.step < 1:
+        raise st.ValidationError("step is 1-based (as in `ftask show`)")
+    if args.text_only and (args.json or args.release):
+        raise st.ValidationError("--text-only cannot be combined with --json or --release")
+    r = store.take_send(args.ref, args.step - 1, args.claim or "", args.release, args.minutes, actor=_actor(args))
+    a = r["approval"]
+    if args.json:
+        _out(r)
+    name = f"step {args.step} of {a['key'] or a['task_id']}"
+    if not r["ok"]:
+        print(f"{PROG}: {name}: {r['why']}", file=sys.stderr)
+        return 1
+    if a["unfinished"] and not args.release:
+        print(f"{PROG}: {name}: {st.look_first(a)}", file=sys.stderr)
+    if r["changed"] and not args.release:
+        print(f"{PROG}: {name}: {st.CHANGED}", file=sys.stderr)
+    if not args.json:
+        print(f"{name}: " + ("released, another agent may send it" if args.release else
+                             f"yours to send until {r['until']} (claim {r['claim']}). Sent: {PROG} used {args.ref} {args.step} --claim {r['claim']}. Nothing went out: the same with sending ... --release"),
+              file=sys.stderr if args.text_only else sys.stdout)
+    if args.text_only:
+        sys.stdout.flush()
+        sys.stdout.buffer.write(a["text"].encode("utf-8"))      # as in cmd_approved: nothing else
+        sys.stdout.buffer.flush()
+    return 0
+
+
 def cmd_used(store, args):
     if args.step < 1:
         raise st.ValidationError("step is 1-based (as in `ftask show`)")
-    r = store.mark_used(args.ref, args.step - 1, args.note or "", actor=_actor(args))
+    r = store.mark_used(args.ref, args.step - 1, args.note or "", actor=_actor(args), claim=args.claim or "")
     a = r["approval"]
     print(f"{a['key'] or a['task_id']} step {args.step} " + ("marked used" if r["changed"] else "was already marked used"))
     return 0
@@ -1259,7 +1308,7 @@ def build_parser():
 
     p = sub.add_parser("add", parents=[by], formatter_class=raw, help="add a task (or update the one with the same --key)",
         description="Add a task. With --key, an existing task with that key is updated in place instead of duplicated "
-                    "(the human's ticked steps and note are kept unless the number of steps changes). "
+                    "(the human's ticked steps and note are kept unless the number of steps changes; a step whose text changes loses its tick, one that asks for a file also with another value, link, options or sort of file). "
                     "A done/cancelled task is only reopened with --reopen.",
         epilog="""\
 examples:
@@ -1274,7 +1323,7 @@ examples:
 
 --step starts a new step; the --value / --link / --upload / --accept / --label / --choice / --multi that follow
 attach to that step.
-JSON fields: project, title, why, minutes, priority, key, waiting_on, created_by, notify_cmd, line, kind,
+JSON fields: project, title, why, minutes, priority, key, waiting_on, by (as --by), notify_cmd, line, kind,
 upload/accept/upload_label (task-level file request),
 steps:[{text, value?, link?, upload?, accept?, label?, attach?, choices?, multi?,
         approve?:true (with value), to?, subject?, not_before?}]. A JSON array adds several tasks.
@@ -1286,7 +1335,7 @@ file request:
 
 approve an exact text (an email: the human reads it in an editable box and approves it as written, approves their own changes, or says
 not to send it; `value` is the text, `--to` / `--subject` are shown above it, `--not-before` is the time before which it must not be
-used; then `ftask approved KEY N` / `ftask ready` / `ftask used KEY N` -- ftask sends nothing itself):
+used; then `ftask sending KEY N --text-only`, send that, and `ftask used KEY N` -- ftask sends nothing itself):
   ftask add --project Studio --title "Approve the reply to Sam" --key studio/sam-reply \\
       --step "Approve this email" --value "Hi Sam, ..." --approve --to sam@example.com --subject "Re: the pilot" \\
       --not-before 2026-12-08T09:00:00Z
@@ -1539,7 +1588,9 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
     p = sub.add_parser("attach", parents=[by], formatter_class=raw, help="attach a file for the human to download",
         description="Copy a local file into the task's file store. The UI shows a Download link and the full local path "
                     "with a Copy button (for web forms that need the file picked from disk). Attaching the same name "
-                    "again replaces the earlier version; identical content is a no-op.",
+                    "again replaces the earlier version; identical content is a no-op. Another version under the same name ends "
+                    "an approval on the task that was not used yet, and is refused when that task is closed: give a signed or "
+                    "sent copy another name.",
         epilog="examples:\n  ftask attach acme/shop/listing ./build/cover.pdf --label 'Cover PDF'\n"
                "  ftask attach k3m9xq ./icon.png --step 2\n")
     p.add_argument("ref", metavar="ID|KEY")
@@ -1624,7 +1675,8 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
                     "SHA-256 of the approved text, not_before and whether the step is ready (approved, not_before absent or passed, "
                     "text intact, not yet marked used). --text-only N prints exactly the approved text (their edit if they changed it) to "
                     "stdout, with no newline added and nothing else, and exits 0; if the step is refused, not decided, stale, "
-                    "or not_before has not passed it prints nothing on stdout, says why on stderr and exits 1. ftask sends nothing.",
+                    "or not_before has not passed it prints nothing on stdout, says why on stderr and exits 1. It keeps nobody else from sending: "
+                    "straight before you send, use `ftask sending`. ftask sends nothing.",
         epilog="examples:\n  ftask approved studio/sam-reply\n  ftask approved studio/sam-reply 2 --json\n"
                "  ftask approved studio/sam-reply 2 --text-only > /tmp/body.txt\n\n"
                "exit codes: 0 ok (--text-only: approved, text printed) | 1 --text-only and the text is not approved for use | 2 usage/validation\n"
@@ -1642,6 +1694,24 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_ready)
 
+    p = sub.add_parser("sending", parents=[by], formatter_class=raw, help="take the send of the approved text of step N, so that no other agent sends it too",
+        description="Run it straight before you send. The first caller gets the send (exit 0) and a claim code; until `ftask used`, or until the "
+                    "claim lapses, everybody else is refused and told who has it, also another agent under your name. Any other exit code: do not send, "
+                    "the message says why (another agent has it, it was sent, it is not approved, the board did not answer). --text-only prints exactly "
+                    "the approved text to stdout and the rest to stderr. With --claim CODE it "
+                    "stays yours for longer, and you are told if the human changed the text meanwhile. Nothing went out: --claim CODE --release. If an agent took the send and never said how it ended, that is "
+                    "said on stderr: look whether it went out before you send.",
+        epilog="example:\n  ftask sending studio/sam-reply 2 --text-only > body.txt   # exit 0: send it, then:\n"
+               "  ftask used studio/sam-reply 2 --claim CODE\n\nexit codes: 0 the send is yours (--release: it is free again) | 1 do not send, stderr says why | 2 usage/validation | 3 task not found\n")
+    p.add_argument("ref", metavar="ID|KEY")
+    p.add_argument("step", type=int, metavar="N", help="step number (1-based)")
+    p.add_argument("--text-only", action="store_true", help="print exactly the approved text on stdout, once the send is yours")
+    p.add_argument("--claim", metavar="CODE", help="the code you got when you took it")
+    p.add_argument("--release", action="store_true", help="nothing went out: another agent may send it (needs --claim)")
+    p.add_argument("--minutes", type=int, default=st.SEND_MIN, help=f"how long it stays yours if you go quiet (default {st.SEND_MIN}, at most 120)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_sending)
+
     p = sub.add_parser("used", parents=[by], formatter_class=raw, help="record that you used the approved text of step N (so `ready` stops listing it)",
         description="Writes a `used` event (by --by / FTASK_BY, never the human; no hook or push). Refused when the step is not approved "
                     "or its not_before has not passed. Marking it twice is harmless. If the human approves again later (a new decision) "
@@ -1650,6 +1720,7 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
     p.add_argument("ref", metavar="ID|KEY")
     p.add_argument("step", type=int, metavar="N", help="step number (1-based)")
     p.add_argument("--note", metavar="TEXT", help="what you did (shown in the history)")
+    p.add_argument("--claim", metavar="CODE", help="the code of `ftask sending`: refused when the human has approved something else since you took it")
     p.set_defaults(func=cmd_used)
 
     p = sub.add_parser("budget", formatter_class=raw, help="this week's hours budget against the human's measured time",
@@ -1680,6 +1751,14 @@ multiple-choice question (the human clicks one; --multi lets them pick several; 
                                                    "the newest --keep copies there")
     p.add_argument("--keep", type=int, default=14, help="copies kept with --rotate (default 14, at least 1)")
     p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("import", formatter_class=raw, help="put the download of an ftask Cloud board on this board",
+                       description="FILE is the zip that *Download it all* gives on the account page of an ftask Cloud board. Its tasks, messages, history\n"
+                                   "and files are added to this board; what is here already is not changed. The same file twice adds nothing twice.\n"
+                                   "It holds the human's answers, so it asks for the passphrase (`ftask passphrase`), in a terminal.",
+                       epilog="example:\n  ftask import ~/Downloads/ftask-export.zip\n")
+    p.add_argument("file", help="the zip, as it was downloaded")
+    p.set_defaults(func=cmd_import)
 
     p = sub.add_parser("passphrase", help="set or change the human's board passphrase (the human, in their own terminal)",
         epilog="The board records your answers, ticks and Done as yours only after you sign in with this passphrase.\n"

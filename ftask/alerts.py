@@ -999,7 +999,7 @@ class Phone:
     @staticmethod
     def _acted(c, task_id, came) -> bool:
         """Have they done anything on this task since? Opening it counts; a mark that they read replies older than that does not."""
-        for e in c.execute("SELECT kind, detail FROM events WHERE task_id=? AND seq>? AND actor=?", (task_id, came, OWN[0])).fetchall():
+        for e in c.execute("SELECT kind, detail FROM events WHERE task_id=? AND seq>? AND actor=? AND kind!='note-same'", (task_id, came, OWN[0])).fetchall():
             upto = _detail(e["detail"]).get("upto")
             if not (e["kind"] == "read" and type(upto) is int and 0 < upto < came):
                 return True

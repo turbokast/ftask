@@ -154,12 +154,11 @@ class AsTheGuideSays(TempDbCase):
         self.assertIn("1 thing done in the last 7 days", page)
         self.assertIn("Send the &lt;i&gt;invoice&lt;/i&gt;", page)
         self.assertNotIn("<i>invoice", page)
-        # the form, sent as the browser sends it: the cookie, and the token the board's script puts in the empty field
+        # the form, sent as the browser sends it: the token the board's script puts in the empty field
         self.assertRegex(page, r'name="_ftoken" value=""')
         form = {"what": "Fixed the <shelf>", "_ftoken": json.loads(self.ask("GET", "/api/form-token")[1])["token"]}
         st, _, r = self.ask("POST", re.search(r'action="([^"]+)"', page)[1], urllib.parse.urlencode(form),
-                            {"Content-Type": "application/x-www-form-urlencoded",
-                             "Cookie": f"ftask_session={self.srv.app.sessions.cookie_for(self.session_token)}"})
+                            {"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual((st, r.getheader("Location")), (303, "/x/week"))
         page = self.ask("GET", "/x/week")[1]
         self.assertIn("2 things done", page)

@@ -44,7 +44,8 @@ of only writing it in chat: they may not read the chat.
 `value` and the exact address in `link`.
 - Always pass a stable `key` such as "website/renew-domain": the same key updates the task instead of adding another.
 - A question is a step with `choices`, your recommendation first. A text they must approve word for word is a step with \
-`approve` and the text in `value`; afterwards use only what ftask_approved returns, then call ftask_used.
+`approve` and the text in `value`; straight before you send it call ftask_sending: it gives the exact text \
+and keeps other agents from sending it too. After sending, call ftask_used.
 - Then call ftask_wait with the `cursor` you got back. If it returns with timed_out true, call it again with the new cursor, or \
 carry on with other work and look at ftask_news later.
 - An ask (its key starts with "ask/", unless the board says otherwise) is work the human wants from an agent. Read `who` in ftask_show first: it \
@@ -85,7 +86,7 @@ STEP = _obj({
 TOOLS = [
     {"name": "ftask_add", "title": "Put a task on the human's board",
      "description": "Add a task for the human, or update the one with the same key (their ticks, answers and notes are kept "
-                    "unless the number of steps changes). Returns the task's id and a cursor for ftask_wait.",
+                    "unless the number of steps changes; a reworded step loses its tick, and one that asks for a file also with another value, link, options or sort of file). Returns the task's id and a cursor for ftask_wait.",
      "inputSchema": _obj({
          "project": _s("Project name shown on the card"),
          "title": _s("One imperative line, e.g. \"Renew the domain\""),
@@ -146,12 +147,18 @@ TOOLS = [
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "ftask_approved", "title": "Get the approved text",
      "description": "The exact text the human approved at a step (they may have edited it). Fails while it is undecided, "
-                    "refused, too early or already used. Send exactly this text, then call ftask_used.",
+                    "refused, too early, already used or being sent by another agent. This is for reading: straight before you send it, call ftask_sending.",
      "inputSchema": _obj({"task": _TASK, "step": _STEP_NO}, ["task", "step"]),
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+    {"name": "ftask_sending", "title": "Take the send of an approved text",
+     "description": "Call straight before you send or publish an approved text: it gives the exact text and a claim, and until ftask_used, or for 10 "
+                    "minutes, every other agent is refused. Fails when another agent has it, or it is used or not approved: then do not send, and read why. With your claim: 10 more minutes.",
+     "inputSchema": _obj({"task": _TASK, "step": _STEP_NO, "claim": _s("The claim you were given, when you call again"),
+                          "release": {"type": "boolean", "description": "With claim: nothing went out, another agent may send it"}}, ["task", "step"]),
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "ftask_used", "title": "Record that the approved text was used",
      "description": "Call once, right after sending or publishing the approved text, so nobody sends it twice.",
-     "inputSchema": _obj({"task": _TASK, "step": _STEP_NO, "note": _s("Optional: where it went")}, ["task", "step"]),
+     "inputSchema": _obj({"task": _TASK, "step": _STEP_NO, "note": _s("Optional: where it went"), "claim": _s("The claim from ftask_sending")}, ["task", "step"]),
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
     {"name": "ftask_attach", "title": "Give the human a file",
      "description": "Copy a file from this machine onto a task; the board shows a Download button.",
@@ -265,6 +272,8 @@ def _full(store, t) -> dict:
             a = approvals[i + 1]
             row["decision"] = a["decision"]
             row["used"] = bool(a["used"])
+            if a["sending"]:
+                row["sending"] = a["sending"]
         elif t["answers"].get(i):
             row["answer"] = t["answers"][i]
         steps.append(row)
@@ -391,27 +400,40 @@ def t_handled(store, a, call):
     return _brief(store.add_handled(a["task"], a["text"], actor=call.actor)["task"])
 
 
+def _where(info) -> str:
+    return f"step {info['step']} of {info['key'] or info['task_id']}"
+
+
 def t_approved(store, a, call):
     info = store.approvals(a["task"], a["step"] - 1)[0]
-    where = f"step {info['step']} of {info['key'] or info['task_id']}"
-    if info["used"]:
-        raise st.ValidationError(f"{where} was already used ({info['used_at']} by {info['used_by']}): do not send it again")
-    if not info["approved"]:
-        why = {"refused": "the human refused it: do not send it", "pending": "the human has not decided yet",
-               "stale": "the text, link or a file changed, or the task was cancelled, after they decided, so they must be asked again"}
-        raise st.ValidationError(f"{where} is not approved: {why.get(info['decision'], info['decision'])}")
-    if not info["intact"]:
-        raise st.ValidationError(f"{where}: the stored approval does not match its hash; do not send it")
-    if info["status"] == "cancelled":
-        raise st.ValidationError(f"{where}: the task was cancelled, so do not send it")
-    if not info["not_before_passed"]:
-        raise st.ValidationError(f"{where} is approved, but must not be used before {info['not_before']}")
+    why = st.send_refusal(info)
+    if not why and info["sending"]:
+        why = (f"{info['sending']['by']} is sending it (since {info['sending']['at']}, until {info['sending']['until']}), so do not send it. "
+               "If that is you, ftask_sending with your claim gives you the text again")
+    if why:
+        raise st.ValidationError(f"{_where(info)}: {why}")
+    return _text(info)
+
+
+def _text(info) -> dict:
     return {"text": info["text"], "to": info["to"], "subject": info["subject"], "edited_by_human": info["decision"] == "changed",
             "sha256": info["sha256"]}
 
 
+def t_sending(store, a, call):
+    r = store.take_send(a["task"], a["step"] - 1, a.get("claim", ""), a.get("release", False), actor=call.actor)
+    info = r["approval"]
+    if not r["ok"]:
+        raise st.ValidationError(f"{_where(info)}: {r['why']}")
+    if a.get("release"):
+        return {"step": a["step"], "released": True}
+    return dict(_text(info), claim=r["claim"], yours_until=r["until"],
+                next="send exactly this text now, then ftask_used with this claim. If nothing went out: ftask_sending with this claim and release true",
+                **({"look_first": st.look_first(info)} if info["unfinished"] else {}), **({"changed": st.CHANGED} if r["changed"] else {}))
+
+
 def t_used(store, a, call):
-    r = store.mark_used(a["task"], a["step"] - 1, a.get("note", ""), actor=call.actor)
+    r = store.mark_used(a["task"], a["step"] - 1, a.get("note", ""), actor=call.actor, claim=a.get("claim", ""))
     return {"step": a["step"], "recorded": r["changed"], "used_at": r["approval"]["used_at"]}
 
 
@@ -447,7 +469,8 @@ def t_close(store, a, call):
 
 
 HANDLERS = {"ftask_add": t_add, "ftask_wait": t_wait, "ftask_show": t_show, "ftask_list": t_list, "ftask_news": t_news,
-            "ftask_reply": t_reply, "ftask_take": t_take, "ftask_handled": t_handled, "ftask_approved": t_approved, "ftask_used": t_used,
+            "ftask_reply": t_reply, "ftask_take": t_take, "ftask_handled": t_handled, "ftask_approved": t_approved, "ftask_sending": t_sending,
+            "ftask_used": t_used,
             "ftask_attach": t_attach, "ftask_customise": t_customise, "ftask_close": t_close}
 
 

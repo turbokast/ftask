@@ -1,12 +1,15 @@
 import contextlib
+import sys
 import errno
 import hashlib
 import http.client
+import io
 import json
 import os
 import socket
 import sqlite3
 import threading
+import time
 import unittest
 from pathlib import Path
 from urllib.parse import quote
@@ -14,6 +17,7 @@ from unittest import mock
 
 from helpers import TempDbCase, PRIVATE, WINDOWS
 from ftask import files as fs
+from ftask import redact
 from ftask import server
 from ftask import store as st
 
@@ -285,6 +289,18 @@ class StoreFileTests(TempDbCase):
         self.assertEqual(list(d.iterdir()) if d.exists() else [], [])
         self.assertEqual(self.s.list_files("p/t"), [])
 
+    def test_disk_full_when_the_file_gets_its_name(self):
+        d = self.data_dir / "files" / self.t["id"]
+        self.s.attach_path("p/t", self.src("a.txt", b"first"))
+        with mock.patch.object(fs.osdep, "replace", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            for name, body in (("b.txt", b"new"), ("a.txt", b"second")):            # a new one, and one that takes the place of another
+                with self.subTest(name), self.assertRaises(st.StorageError) as cm:
+                    self.s.attach_path("p/t", self.src(name, body))
+                self.assertIn("disk is full", str(cm.exception))
+        self.assertEqual([(p.name, p.read_bytes()) for p in d.iterdir()], [("a.txt", b"first")])       # no empty file under the name, no leftover
+        self.assertEqual([f["name"] for f in self.s.list_files("p/t")], ["a.txt"])
+        self.assertEqual(self.s.attach_path("p/t", self.src("b.txt", b"new"))["file"]["name"], "b.txt")
+
     def test_not_enough_space_up_front(self):
         with mock.patch.object(fs, "free_space", return_value=1000):
             with self.assertRaises(st.StorageError) as cm:
@@ -381,6 +397,395 @@ class CliFileTests(TempDbCase):
         self.assertEqual(json.loads(self.ftask("show", "k", "--json").stdout)["status"], "waiting")
         self.ftask("wait", "k", "--on", "x", "--for", "done", check=2)
         self.ftask("wait", check=2)
+
+
+class StepOfAFileTests(TempDbCase):
+    """A file he sends says which step it is for by the mark the page got with that step (redact.step_mark)."""
+    ONE, TWO = ({"text": "Send a picture", "upload": True, "label": x} for x in ("Front", "Back"))
+
+    def setUp(self):
+        super().setUp()
+        self.store = st.Store(self.db)
+        self.put([self.ONE])
+
+    def put(self, steps):
+        self.store.upsert({"project": "P", "title": "T", "key": "p/t", "steps": steps}, actor="agent")
+        self.steps = self.store.get("p/t")["steps"]
+
+    def where(self, mark, which=".1.1"):
+        return st.marked_step(self.steps, mark + which)
+
+    def test_the_step_is_found_where_it_is_now(self):
+        one = redact.step_mark(self.steps[0])
+        for steps, to in (([self.ONE], 0), (["Read it", self.ONE], 1), ([self.TWO, self.ONE], 1), ([self.TWO, self.ONE, "Pay"], 1),
+                          ("Read it, Look at it".split(", ") + [self.ONE], 2)):
+            self.put(steps)
+            self.assertEqual(self.where(one), to, steps)
+        self.put(["A", "B", "Shop A", self.ONE, "Shop B", self.ONE])
+        among = redact.list_mark(self.steps)
+        self.assertEqual([self.where(one[:16], f"{w}.{among}") for w in (".1.2", ".2.2")], [3, 5], "two the same: in their order")
+
+    def page_mark(self, at):
+        """The mark that the page sends for a file chosen at step `at` (ui.html, fileMark)."""
+        steps = [dict(s) for s in self.steps]
+        redact.mark_steps(steps)
+        s, marks = steps[at], [x.get("mark", "") for x in steps]
+        same = [i for i, m in enumerate(marks) if m[:16] == s["mark"][:16]]
+        alone = sum(m[16:] == s["mark"][16:] for m in marks) == 1
+        return ".".join([s["mark"] if alone else s["mark"][:16], str(same.index(at) + 1), str(len(same))] + ([s["among"]] if "among" in s else []))
+
+    def test_steps_that_say_the_same_are_told_apart_by_what_stands_around_them(self):
+        one, near = self.ONE, dict(self.ONE, text="Please send the picture")
+        self.put(["For Martin", dict(one, text="Send picture"), "For Marvin", near])      # the same but for small words
+        mark = self.page_mark(1)
+        self.put(["For Marvin", dict(one, text="Send picture"), "For Martin", near])
+        with self.assertRaises(st.StepChanged):
+            self.where(mark, "")
+        for name, after in (("they change places", ["For Marvin", one, "For Martin", one]), ("another name", ["For Ann", one, "For Marvin", one]),
+                            ("one goes", ["For Marvin", one]), ("one more", ["For Ann", one, "For Martin", one, "For Marvin", one]),
+                            ("named below them", [one, "For Marvin", one, "For Martin"])):
+            self.put([one, "For Martin", one, "For Marvin"] if name == "named below them" else ["For Martin", one, "For Marvin", one])
+            for at in [i for i, s in enumerate(self.steps) if s.get("upload")]:
+                with self.subTest(name, at=at):
+                    before, mark = self.steps, self.page_mark(at)
+                    self.assertEqual(self.where(mark, ""), at)
+                    self.put(after)
+                    with self.assertRaises(st.StepChanged):
+                        self.where(mark, "")
+                    self.put(before)
+        with self.assertRaisesRegex(st.StepChanged, "reload the page"):      # a page from before this mark was there
+            self.where(self.page_mark(0).rpartition(".")[0], "")
+
+    def test_a_name_in_the_brief_alone_tells_steps_apart_too(self):
+        who = lambda name, **k: dict({"text": "Send a picture", "brief": {"facts": [["Person", name]]}}, **k)
+        for name, steps, at in (("on the steps themselves", [who("Martin", upload=True), who("Marvin", upload=True)], 0),
+                                ("above them", [who("Martin"), self.ONE, who("Marvin"), self.ONE], 1)):
+            with self.subTest(name):
+                self.put(steps)
+                mark = self.page_mark(at)
+                self.assertEqual(self.where(mark, ""), at)
+                self.put(steps[len(steps) // 2:] + steps[:len(steps) // 2])
+                with self.assertRaises(st.StepChanged):
+                    self.where(mark, "")
+
+    def test_a_file_on_its_way_goes_where_one_that_was_there_already_goes(self):
+        one, two, case = self.ONE, self.TWO, self
+        near = dict(one, text="Send picture")
+        names = ["For Martin", one, "For Marvin", one]
+        for name, before, after, at, to in (
+                ("the two change places", names, ["For Marvin", one, "For Martin", one], 1, None),
+                ("the two change places, named below", [one, "For Martin", one, "For Marvin"], [one, "For Marvin", one, "For Martin"], 0, None),
+                ("the names change places over nearly the same words", ["For Martin", near, "For Marvin", one], ["For Marvin", near, "For Martin", one], 1, None),
+                ("one more like it, named below", [one, "For Martin"], [one, "For Marvin", one, "For Martin"], 0, None),
+                ("one more above two the same", names, ["Read it"] + names, 3, None),
+                ("one more above", ["For Martin", one], ["Read it", "For Martin", one], 1, 2),
+                ("the names change", names, ["For Marvin", one, "For Ann", one], 1, None),
+                ("nothing changes", names, names, 3, 3),
+                ("alone, and moved", [one, two], [two, one], 0, 1),
+                ("another link", [one], [dict(one, link="https://a.example")], 0, None),
+                ("no file asked for any more", [{"text": "Send it", "upload": True}], ["Send it"], 0, None)):
+            with self.subTest(name):
+                self.put(before)
+                for f in self.store.list_files("p/t"):
+                    self.store.remove_file(f["id"], actor="founder")
+                mark = self.page_mark(at)
+
+                class Slow(io.BytesIO):
+                    def read(self, n=-1):
+                        case.put(after)
+                        return super().read(n)
+                send = lambda: self.store.ingest("p/t", Slow(b"abc"), name="a.txt", size=3, step_index=at, step_mark=mark, direction="founder", by="founder")
+                if to is None:
+                    self.assertRaises(st.StepChanged, send)
+                    self.assertEqual(self.store.list_files("p/t"), [])
+                else:
+                    self.assertEqual(send()["file"]["step_index"], to)
+
+    def test_the_mark_of_the_list_is_the_same_on_air_and_says_nothing(self):
+        self.put(["For Martin", self.ONE, "For Marvin", self.ONE, self.TWO])
+        self.assertEqual(st.twins(self.steps), {1, 3})
+        t = self.store.get("p/t")
+        air = redact.mask_payload(t)["steps"]
+        self.assertEqual([s.get("among") for s in air], [None, redact.list_mark(t["steps"]), None, redact.list_mark(t["steps"]), None])
+        redact.mark_steps(t["steps"])                          # as the list for the page has them, before it is masked
+        self.assertEqual([s.get("among") for s in redact.mask_payload(t)["steps"]], [s.get("among") for s in air])
+
+    def test_a_step_that_is_gone_or_cannot_be_told_from_another_is_refused(self):
+        one = redact.step_mark(self.steps[0])
+        for steps in ([], ["Read it"], [self.TWO], [self.ONE, self.ONE], *([dict(self.ONE, **{k: v})] for k, v in (("link", "https://a.example"), ("value", "INV-2042"), ("accept", ".csv"), ("choices", ["Yes", "No"])))):
+            self.put(steps)
+            with self.assertRaises(st.StepChanged):
+                self.where(one)
+        self.put([{"text": "Send it"}, {"text": "Send it", "upload": True}])
+        self.assertEqual(self.where(redact.step_mark(self.steps[1])), 1, "a step that asks for no file does not count")
+        self.put([self.TWO])
+        with self.assertRaises(st.StepChanged):
+            self.where(one[:16])                               # he saw two with these words: only the very same step will do
+
+    def test_a_step_that_goes_while_the_file_is_on_its_way_leaves_nothing_behind(self):
+        mark, case = redact.step_mark(self.steps[0]) + ".1.1", self
+
+        class Slow(io.BytesIO):
+            def read(self, n=-1):
+                case.put(["Read it"])
+                return super().read(n)
+        with self.assertRaises(st.StepChanged):
+            self.store.ingest("p/t", Slow(b"abc"), name="a.txt", size=3, step_index=0, step_mark=mark, direction="founder", by="founder")
+        self.assertEqual(self.store.list_files("p/t"), [])
+        self.assertEqual([p for p in self.store.files_root().rglob("*") if p.is_file()], [])
+
+    def goes(self, before, after, at=0, **attach):
+        """Where a file of theirs on step `at` is (its number from 0, None: under Files) after the agent has sent the steps again."""
+        self.store.upsert({"project": "P", "title": "T", "key": "p/g", "steps": []}, actor="agent")
+        for f in self.store.get("p/g")["files"]:
+            self.store.remove_file(f["id"], actor="agent" if f["direction"] == "agent" else "founder")
+        self.store.upsert({"project": "P", "title": "T", "key": "p/g", "steps": before}, actor="agent")
+        self.store.ingest("p/g", io.BytesIO(b"abc"), name="mine.txt", size=3, step_index=at, direction="founder", by="founder")
+        self.store.upsert({"project": "P", "title": "T", "key": "p/g", "steps": after}, actor="agent")
+        return self.store.list_files("p/g")[0]["step_index"]
+
+    def test_a_file_that_is_there_already_goes_along_with_its_step(self):
+        one, two = self.ONE, self.TWO
+        for name, before, after, at, to in (
+                ("a step more above", [one], ["Read it", one], 0, 1),
+                ("one less above", ["Read it", one], [one], 1, 0),
+                ("the two change places", [one, two], [two, one], 0, 1),
+                ("another file asked for above", [one], [two, one], 0, 1),
+                ("two the same: the first", ["A", one, "B", one], ["Read it", "A", one, "B", one], 1, 2),
+                ("two the same: the second", ["A", one, "B", one], ["Read it", "A", one, "B", one], 3, 4),
+                ("two the same, one more above: by the step above it", ["Ann", one], ["Bob", one, "Ann", one], 1, 3),
+                ("two the same change places", ["Ann", one, "Bob", one], ["Bob", one, "Ann", one], 1, 3),
+                ("nothing above it changes", ["A", one], ["B", one, "C"], 1, 1),
+                ("one more the same below", [one], [one, one], 0, 0),
+                ("two under other names: each by its name", ["Martin", one, "Marvin", one], ["Marvin", one, "Ann", one], 3, 1),
+                ("four in a row, one more above: the third", [one] * 4, ["Read it", *[one] * 4], 2, 3),
+                ("two in a row under a name", ["Ann", one, one], ["Read it", "Ann", one, one], 2, 3),
+                ("the first of two, a name put above it", [one, "Bob", one], ["Ann", one, "Bob", one], 0, 1),
+                ("the same step above both, another word below", ["Open it", one, "Open it", one, "Bye"], ["Open it", one, "Open it", one, "Bye now"], 3, 3),
+                ("the same step above both, one more on top", ["Open it", one, "Open it", one], ["Read it", "Open it", one, "Open it", one], 1, 2),
+                ("parts below names, one more on top", ["Martin", "Front", one, "Back", one, "Marvin", "Front", one, "Back", one], ["Read it", "Martin", "Front", one, "Back", one, "Marvin", "Front", one, "Back", one], 9, 10),
+                ("parts below names change places", ["Martin", "Front", one, "Back", one, "Marvin", "Front", one, "Back", one], ["Marvin", "Front", one, "Back", one, "Martin", "Front", one, "Back", one], 4, 9),
+                ("a small word in the name", ["For Martin", one, "For Marvin", one], ["For Martin, please", one, "For Marvin", one], 1, 1),
+                ("the sorts of file in another order", [dict(one, accept=".pdf,.csv")], [dict(one, accept=".csv, .pdf")], 0, 0),
+                ("a step more below", [one], [one, "Thanks"], 0, 0)):
+            with self.subTest(name):
+                self.assertEqual(self.goes(before, after, at), to)
+
+    def test_a_reworded_step_keeps_its_file(self):
+        one, two, new = self.ONE, self.TWO, dict(self.ONE, text="Please, send a picture:")
+        for name, before, after, at, to in (
+                ("at its place", [one], [new], 0, 0),
+                ("a step more above", [one, "Pay"], ["Read it", new, "Pay"], 0, 1),
+                ("a step more above, alone", [one], ["Read it", new], 0, 1),
+                ("another label", [one, "Pay"], [dict(one, label="the front"), "Pay"], 0, 0),
+                ("both reworded", [one, self.TWO], [new, dict(self.TWO, text="Please send a picture")], 1, 1),
+                ("small words, and a step more below", [one], [new, "Tell me"], 0, 0),
+                ("both reworded, and they change places", [one, two], [dict(two, text="Please send a picture"), new], 0, 1)):
+            with self.subTest(name):
+                self.assertEqual(self.goes(before, after, at), to)
+
+    def test_a_file_never_stands_for_something_it_was_not_given_for(self):
+        one, other, bill = self.ONE, {"text": "Send the invoice", "upload": True}, {"text": "Send the invoice of 2025", "upload": True}
+        for name, before, after, at in (
+                ("the step went", ["Read it", one], ["Read it"], 1),
+                ("the step went, another is at its number", [one, "Pay"], ["Pay"], 0),
+                ("another file is asked for elsewhere", [one, "Pay"], ["Pay", other], 0),
+                ("two others are asked for in its place", [one], [other, self.TWO], 0),
+                ("another one is asked for in its place", [one], [other], 0),
+                ("the front, not the back", [one], [self.TWO], 0),
+                *((x + " / " + y, ["Read it", {"text": x, "upload": True}], [{"text": y, "upload": True}], 1) for x, y in (
+                    ("Upload the bank statement for January", "Upload the bank statement for February"), ("Upload the photograph of the left side", "Upload the photograph of the right side"),
+                    ("Upload your passport", "Upload your passport photo"), ("Upload the invoice", "Upload the credit note for the invoice"), ("Upload the signed form", "Upload the unsigned form"),
+                    ("Upload the invoice for Martin", "Upload the invoice for Marvin"), ("Upload the invoice for Johnson", "Upload the invoice for Johnston"), ("Upload the employer contract", "Upload the employee contract"))),
+                ("another name, at the same place", [{"text": "Upload the invoice for Martin", "upload": True}], [{"text": "Upload the invoice for Marvin", "upload": True}], 0),
+                *((x + " / " + y, [{"text": x, "upload": True}], [{"text": y, "upload": True}], 0) for x, y in (
+                    ("Upload the invoice for Martin", "Upload the invoice"), ("Upload the invoice", "Upload the invoice for Marvin"), ("Upload the form, signed", "Upload the form, not signed"),
+                    ("Upload the letter from Martin to Marvin", "Upload the letter from Marvin to Martin"), ("Upload the letter from Ann to Bob, copy to Ann", "Upload the letter from Ann to Bob, copy"),
+                    ("Upload plan A", "Upload plan"), ("Upload the NOW TV bill", "Upload the TV bill"), ("Upload the bill of .5", "Upload the bill of 5"), ("Upload plan a for Martin", "Upload plan for Martin"), ("Upload the passport of An Nguyen", "Upload the passport of Nguyen"), ("Upload the 6' pipe", "Upload the 6\" pipe"), ("Upload the first invoice", "Upload the invoice"), ("Upload the invoice of 12.50", "Upload the invoice of 1250"), ("Upload the C# test", "Upload the C test"),
+                    ("\u0930\u093e\u092e \u0915\u093e \u092c\u093f\u0932", "\u0930\u092e\u093e \u0915\u093e \u092c\u093f\u0932"), ("\u0e1a\u0e34\u0e25 \u0e01\u0e34\u0e48\u0e07", "\u0e1a\u0e34\u0e25 \u0e01\u0e34\u0e49\u0e07"),
+                    ("Upload the bill of M\u0308x", "Upload the bill of Mx"), ("Upload the bill of Wei\u00df", "Upload the bill of Weiss"))),
+                *((f"another {k}", [dict(other, **{k: x})], [dict(other, **{k: y})], 0) for k, x, y in (
+                    ("value", "INV-2041", "INV-2042"), ("link", "https://a.example/INV-2041", "https://a.example/INV-2042"), ("accept", ".pdf", ".csv"), ("choices", ["2025", "2026"], ["Martin", "Marvin"]))),
+                ("the same step under another name", ["Martin", one, "Marvin", one], ["Marvin", one, "Ann", one], 1),
+                ("the same, with one left", ["Martin", one, "Marvin", one], ["Ann", one], 1),
+                ("the same, another name in the first place", ["Martin", one, "Marvin", one], ["Ann", one, "Marvin", one], 1),
+                ("the same, a name two steps above", ["Martin", "Read it", one, "Marvin", "Read it", one], ["Marvin", "Read it", one, "Ann", "Read it", one], 2),
+                ("a part below a name", ["Martin", "Front", one, "Back", one], ["Marvin", "Front", one, "Back", one], 4),
+                ("the first of two with no name, both named now", [one, "Bob", one], ["Ann", one, "Carl", one], 0),
+                ("two that differ in small words, under another name", ["Martin", one, "Marvin", dict(one, text="Please send a picture")], ["Marvin", one, "Ann", dict(one, text="Please send a picture")], 1),
+                ("no name above the first, the name of the second above the one left", [one, "For Marvin", one], ["For Marvin", "Sharp please", one], 0),
+                ("the same, with a step below", [one, "For Marvin", one, "Bye"], ["For Marvin", "Sharp please", one, "Bye"], 0),
+                ("the same step above both, the name of the second above the one left", ["Photo", one, "For Marvin", "Photo", one], ["For Marvin", "No glasses", "Photo", one], 1),
+                ("no name above the first, another name above the one left", [one, "For Marvin", one], ["For Zed", one], 0),
+                ("a text to approve now", [{"text": "The contract", "upload": True}], [{"text": "The contract", "approve": True, "value": "I agree"}], 0),
+                ("a question now", [{"text": "The contract", "upload": True}], [{"text": "The contract", "choices": ["Yes", "No"]}], 0),
+                ("two in a row under another name", ["Martin", one, one], ["Ann", one, one], 2),
+                ("one with no name, then two with names", [one], ["Ann", one, "Bob", one], 0),
+                ("the same, reworded, under another name", ["Martin", one, "Marvin", one], ["Marvin", one, "Ann", dict(one, text="Please send a picture")], 1),
+                ("another year", [bill], [dict(bill, text="Send the invoice of 2026")], 0),
+                ("no file is asked for in its place", [one], ["Pick a date"], 0)):
+            with self.subTest(name):
+                self.assertIsNone(self.goes(before, after, at))
+
+    def test_the_agents_file_goes_along_too_and_is_not_attached_twice(self):
+        src = self.tmp / "cover.pdf"
+        src.write_bytes(b"cover")
+        look = {"text": "Look at the cover", "attach": str(src)}
+        self.put([look])
+        r = self.store.upsert({"project": "P", "title": "T", "key": "p/t", "steps": ["Read it", look]}, actor="agent")
+        self.assertEqual([a["action"] for a in r["attached"]], ["unchanged"])
+        self.assertEqual([f["step_index"] for f in self.store.list_files("p/t")], [1])
+
+    def test_a_newer_file_of_the_agent_takes_the_place_of_the_old_one_whatever_became_of_the_step(self):
+        old, new = self.tmp / "1" / "c.pdf", self.tmp / "2" / "c.pdf"
+        for f in (old, new):
+            f.parent.mkdir()
+            f.write_bytes(f.parent.name.encode())
+        look = lambda text, f: {"text": text, "attach": str(f)}      # noqa: E731
+        self.put([look("Look at the cover", old)])
+        for steps, at in (([look("Check this one", new), "Then tell me"], 0), (["Then tell me"], None), (["Then tell me", look("Check this one", new)], 1), (["Read it", look("What now?", new)], 1)):
+            self.put(steps)
+            files = self.store.list_files("p/t")
+            self.assertEqual([f["step_index"] for f in files], [at], steps)
+        self.assertEqual(files[0]["sha256"], st.text_sha256("2"))
+
+    def test_two_files_of_one_name_are_not_taken_for_each_other(self):
+        for n in "12":
+            (self.tmp / n).mkdir()
+            (self.tmp / n / "shot.png").write_bytes(n.encode())
+        front, back = ({"text": x, "attach": str(self.tmp / n / "shot.png")} for x, n in (("Look at the front", "1"), ("Look at the back", "2")))
+        mail = {"text": "Approve this", "approve": True, "value": "Hello"}
+        self.put([mail, front, back])
+        self.store.set_approval("p/t", 0, "as_written", actor="founder")
+        ids = [f["id"] for f in self.store.list_files("p/t")]
+        self.put([mail])
+        self.put([mail, front, back])      # taken up again, each at its own step: nothing in what was approved has changed
+        self.assertEqual([(f["id"], f["step_index"]) for f in self.store.list_files("p/t")], [(ids[0], 1), (ids[1], 2)])
+        self.assertEqual(self.store.get("p/t")["answers"][0]["decision"], "as_written")
+        self.put([mail, back])
+        self.put([mail, back, {"text": "Sign the lease", "attach": str(self.tmp / "2" / "shot.png")}])
+        self.assertEqual(len(self.store.list_files("p/t")), 3)     # the front is still there, under Files
+
+    def test_a_tick_goes_with_the_file_when_the_label_names_another_one(self):
+        ask = lambda who, **more: [{"text": "Upload the invoice", "upload": True, "label": who, **more}]      # noqa: E731
+        self.put(ask("Martin"))
+        self.store.ingest("p/t", io.BytesIO(b"abc"), name="mine.txt", size=3, step_index=0, direction="founder", by="founder")
+        self.store.set_step("p/t", 0, True, actor="founder")
+        self.store.upsert({"project": "P", "title": "Another title", "key": "p/t", "steps": ask("Martin")}, actor="agent")
+        self.assertEqual((self.store.get("p/t")["steps_done"], self.store.list_files("p/t")[0]["step_index"]), ([0], 0))
+        self.put(ask("Marvin"))
+        self.assertEqual((self.store.get("p/t")["steps_done"], self.store.list_files("p/t")[0]["step_index"]), ([], None))
+
+    def test_a_tick_goes_with_the_file_when_the_value_the_link_or_the_name_above_is_another(self):
+        bill = lambda **more: {"text": "Upload the invoice", "upload": True, **more}      # noqa: E731
+        for before, after, at in (([bill(value="INV-2041")], [bill(value="INV-2042")], 0), ([bill(link="https://a.example/1")], [bill(link="https://a.example/2")], 0),
+                                  (["Martin", bill(), "Marvin", bill()], ["Marvin", bill(), "Ann", bill()], 1)):
+            with self.subTest(after=after):
+                self.assertEqual(self.goes(before, before, at), at)
+                self.store.set_step("p/g", at, True, actor="founder")
+                self.store.upsert({"project": "P", "title": "T", "key": "p/g", "steps": after}, actor="agent")
+                t = self.store.get("p/g")
+                self.assertEqual((t["steps_done"], [f["step_index"] for f in t["files"]]), ([], [None]))
+
+    def test_a_tick_does_not_stay_on_a_text_to_approve_that_was_a_file(self):
+        self.assertEqual(self.goes([{"text": "The contract", "upload": True}], [{"text": "The contract", "upload": True}]), 0)
+        self.store.set_step("p/g", 0, True, actor="founder")
+        self.store.upsert({"project": "P", "title": "T", "key": "p/g", "steps": [{"text": "The contract", "approve": True, "value": "I agree"}]}, actor="agent")
+        self.assertEqual(self.store.get("p/g")["steps_done"], [])
+
+    def test_the_agents_file_follows_a_loosely_reworded_step(self):
+        for before, after, at, to in ((["Read this letter"], ["Check the total", "Read letter"], 0, 1), (["Look at a cover"], ["Pay", "Look at the cover"], 0, 1),
+                                      (["Pay", "Read the first draft"], ["Read the draft", "Pay", "Bye"], 1, 0),
+                                      (["Get sign-off form", "x", "y"], ["Open page", "x", "Get sign off form", "z"], 0, 2)):
+            self.assertEqual(st._file_places(*[[{"text": x} for x in xs] for xs in (before, after)], agent=True)[at], to, after)
+
+    def test_the_agents_file_follows_a_step_whose_typing_slip_was_put_right(self):
+        for before, after, at, to in ((["Read the pasport", "Pay"], ["Read the receipt", "Pay", "Read the passport"], 0, 2),
+                                      (["Pay", "Open the recieved letter"], ["Open the received letter", "Pay", "Bye"], 1, 0),
+                                      # a word with a capital can be a name, a number or a short word another one: not a slip, so it goes by its place
+                                      (["Read Martin's contract", "Pay"], ["Read Martin's new contract", "Pay", "Read Marvin's contract"], 0, 0),
+                                      (["Read page a12345", "Pay"], ["Read the receipt", "Pay", "Read page a12346"], 0, 0),
+                                      (["Read the form", "Pay"], ["Read the receipt", "Pay", "Read the farm"], 0, 0),
+                                      # the word is still there: another word, not a slip
+                                      (["Check the contract", "Pay"], ["Check the signed contract", "Pay", "Check the contact"], 0, 0),
+                                      # two that it could be: not one of them
+                                      (["Read the pasport", "Pay"], ["Read the receipt", "Pay", "Read the passport", "Read the pasporta"], 0, 0)):
+            steps = [[{"text": x} for x in xs] for xs in (before, after)]
+            self.assertEqual(st._file_places(*steps, agent=True)[at], to, after)
+        slip = [[{"text": x, "upload": True}, {"text": "Pay"}] for x in ("Send the pasport", "Send the passport")]
+        self.assertIsNone(st._file_places(*slip)[0])      # the human's own file: under Files, as before
+
+    def test_a_file_taken_up_again_is_news_to_an_open_board(self):
+        src = self.tmp / "cover.pdf"
+        src.write_bytes(b"cover")
+        self.put(["Read it", {"text": "Look at the cover", "attach": str(src)}])
+        self.put(["Read it"])
+        self.put(["Read it", "Is this fine?"])
+        fid, seen = self.store.list_files("p/t")[0]["id"], self.store.version()
+        r = self.store.attach_path("p/t", str(src), step_index=1, by="agent")
+        self.assertEqual((r["action"], r["file"]["id"], r["file"]["step_index"]), ("moved", fid, 1))
+        self.assertGreater(self.store.version(), seen)
+        last = self.store.task_events("p/t")[-1]
+        self.assertEqual((last["kind"], last["detail"]["files_moved"]), ("updated", {str(fid): 2}))
+        self.assertIn(f"#{fid} to step 2", self.ftask("show", "p/t").stdout)
+        seen = self.store.version()
+        self.assertEqual(self.store.attach_path("p/t", str(src), step_index=1, by="agent")["action"], "unchanged")
+        self.assertEqual(self.store.version(), seen)
+        self.put(["Read it"])
+        self.put(["Read it", "Is this fine?"])
+        self.assertIn("already attached, now at step 2", self.ftask("attach", "p/t", str(src), "--step", "2").stdout)
+        self.put(["Read it"])
+        again = {"project": "P", "title": "T", "key": "p/t", "steps": ["Read it", {"text": "Look", "attach": str(src)}]}
+        self.assertIn("(now at step 2)", self.ftask("add", "--json", "-", input=json.dumps(again)).stdout)
+
+    def test_a_step_that_asks_for_the_file_of_somebody_else_now_is_news(self):
+        one = self.ONE
+        for steps, news in ((["Marvin", one, "Ann", one], True), (["Read it", "Martin", one, "Marvin", one], False), (["Marvin", one], False)):
+            with self.subTest(steps):
+                self.put([])
+                self.put(["Martin", one, "Marvin", one])
+                self.store.ingest("p/t", io.BytesIO(b"abc"), name="mine.txt", size=3, step_index=1, direction="founder", by="founder")
+                self.put(steps)
+                self.assertEqual(bool(self.store.task_events("p/t")[-1]["detail"].get("asks")), news)
+
+    def test_a_plain_step_whose_file_went_is_no_news_and_a_tick_that_went_is(self):
+        news = lambda: bool(self.store.task_events("p/g")[-1]["detail"].get("asks"))      # noqa: E731
+        self.assertIsNone(self.goes(["Read it", "Pay"], ["Look", "Pay"], 0))
+        self.assertFalse(news())
+        one, two = (["Ann", self.ONE, "Bob", self.ONE], ["Ann", self.ONE, "Zed", self.ONE])
+        self.goes(one, one, 1)
+        self.store.set_step("p/g", 3, True, actor="founder")
+        self.store.upsert({"project": "P", "title": "T", "key": "p/g", "steps": two}, actor="agent")
+        self.assertEqual((self.store.get("p/g")["steps_done"], news()), ([], True))
+
+    def test_long_steps_are_compared_at_once(self):
+        long = lambda n: [{"text": f"{i} " + f"word{n} " * 300, "upload": True} for i in range(60)]      # noqa: E731
+        at = time.process_time()
+        st._file_places(long(1), long(2))
+        same = [{"text": "Send it", "value": "x" * 9000, "upload": True}] * 100
+        self.assertEqual(st._file_places(same, [{"text": "Read it"}, *same]), {i: i + 1 for i in range(100)})
+        self.assertLess(time.process_time() - at, 5)
+
+    def test_the_agents_file_stays_at_a_step_with_quite_other_words(self):
+        self.put(["Look at the cover", "Pay"])
+        (self.tmp / "c.pdf").write_bytes(b"c")
+        self.store.attach_path("p/t", str(self.tmp / "c.pdf"), step_index=0, by="agent")
+        for steps, at in ((["Is this fine?", "Pay"], 0), (["Read", "Is this fine?", "Pay"], 1), (["Pay"], None)):
+            self.put(steps)
+            self.assertEqual([f["step_index"] for f in self.store.list_files("p/t")], [at], steps)
+
+    def test_the_history_says_where_the_files_went(self):
+        a, b = (self.store.ingest("p/t", io.BytesIO(b"abc"), name=n, size=3, step_index=0, direction="founder", by="founder")["file"]["id"] for n in ("a.txt", "b.txt"))
+        moved = lambda: self.store.task_events("p/t")[-1]["detail"].get("files_moved")
+        self.put(["Read it", self.ONE])
+        self.assertEqual(moved(), {str(a): 2, str(b): 2})
+        self.put(["Read this", self.ONE])
+        self.assertIsNone(moved())
+        self.put(["Read this"])
+        self.assertEqual(moved(), {str(a): None, str(b): None})
+        out = self.ftask("show", "p/t").stdout
+        self.assertIn(f"#{a} to step 2", out)
+        self.assertIn(f"#{a} under Files", out)
 
 
 class HttpUploadTests(TempDbCase):
@@ -616,7 +1021,8 @@ class HttpUploadTests(TempDbCase):
         self.assertEqual(j["file"]["size"], size)
         self.assertEqual(j["file"]["sha256"], want.hexdigest())
         self.assertEqual(os.path.getsize(j["file"]["path"]), size)
-        self.assertLess(rss1 - rss0, 60 * 1024, "server buffered the upload in memory")  # KiB
+        unit = 1024 if sys.platform == "darwin" else 1           # bytes there, KiB elsewhere
+        self.assertLess((rss1 - rss0) / unit, 60 * 1024, "server buffered the upload in memory")  # KiB
 
 
 if __name__ == "__main__":

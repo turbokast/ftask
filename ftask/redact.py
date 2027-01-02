@@ -118,7 +118,9 @@ def _path_repl(m):
 # --------------------------------------------------------------------------------------------------------------
 # patterns, in the order they run
 
-_NAME_WORD = r"[A-Z][a-z]+(?:[-'’][A-Z][a-z]+)*"
+_UP = "A-Z" + "".join(c for c in map(chr, range(0xC0, 0x250)) if c.isupper())
+_LOW = "a-z" + "".join(c for c in map(chr, range(0xC0, 0x250)) if c.islower()) + "\u0300-\u036f"
+_NAME_WORD = rf"(?:[{_UP}]['’])?[{_UP}][{_LOW}]+(?:[-'’]?[{_UP}][{_LOW}]+)*"      # also McDonald, MacLeod, O'Brien, José
 _NAME = _NAME_WORD + r"(?:[ \t]+" + _NAME_WORD + r"){0,2}"
 
 _SECRET_PREFIXED = (
@@ -250,6 +252,9 @@ _NAME_STOP = {
     "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
     "December", "Today", "Tomorrow", "Yesterday", "Now", "Then", "Later", "Again", "Back", "Out", "Up", "Down", "All",
     "Each", "Both", "Any", "Some", "None", "Customer", "Client", "Support", "Ads", "Console", "Search", "Play", "Store", "Business", "Account", "Analytics", "Team", "Sales", "Press", "Page",
+    "App", "Form", "Forms", "Centre", "Center", "Site", "Website", "Testers", "Users", "Customers", "Clients", "Claude", "Codex", "YouTube", "QuickBooks", "WhatsApp", "TikTok", "PayPal", "Trustpilot", "Etsy", "Railway",
+    "If", "From", "On", "In", "At", "For", "And", "Or", "But", "So", "No", "Not", "Yes", "Where", "When", "What", "Who", "Why", "How", "Same", "Thank", "Thanks", "Two", "Three",
+    "Office", "Script", "Details", "Invoice", "Reddit", "World", "Hello", "Sans", "Lens", "Shop", "There",
 }
 _NAME_CUE_RE = re.compile(r"\b(" + _CUES + r")\b([,:]?\s+)(" + _NAME + r")|\b(" + _HEADER_CUES + r")(\s*:\s*)(" + _NAME + r")")
 _SIGNOFF_RE = re.compile(r"(?m)^((?:Best|Regards|Kind regards|Best wishes|Thanks|Cheers|Sincerely|Warm regards|Yours),?\s*\n\s*)("
@@ -283,7 +288,26 @@ _OUTREACH_RE = re.compile(
 def is_outreach(task: dict) -> bool:
     """True for tasks that look like they involve writing to or talking about people."""
     bits = [str(task.get(k) or "") for k in ("project", "title", "key", "why", "created_by", "waiting_on")]
-    return bool(_OUTREACH_RE.search(" ".join(bits)))
+    if _OUTREACH_RE.search(" ".join(bits)):
+        return True
+    title = redact_text(str(task.get("title") or ""))       # "Call Jane Fraser" is about a person, whatever the project is called
+    project = redact_text(str(task.get("project") or ""))
+    return _on_air_title(title) != title or on_air_project(project) != project
+
+
+_ASK_PREFIX = "Ask: "       # what the board puts before the title of a chat moved to Ask (ask.py): the word after it is no name
+
+
+def _on_air_title(title, names=True):
+    if isinstance(title, str) and title.startswith(_ASK_PREFIX):
+        return _ASK_PREFIX + redact_text(title[len(_ASK_PREFIX):], names=names)
+    return redact_text(title, names=names)
+
+
+def on_air_project(project):
+    """A project's name on air. It never depends on the task: the page matches a task's project with the names in the list of
+    projects (`_by_project`), so both must read the same. A plain name stays readable; "Lead: Jane Fraser" loses the name."""
+    return redact_text(project, names=True)
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -327,15 +351,19 @@ def _hide_re():
 
 # --------------------------------------------------------------------------------------------------------------
 # the central function
+_ENDLESS = re.compile(r"\S{1000,}")      # masked before anything else looks at it ...
+_LONG = re.compile(r"\S{300,}")          # ... and this once a link has been cut down to its address
+_WIDE = re.compile(r"\s{101,}")
 
 @functools.lru_cache(maxsize=8192)
-def _redact_cached(text: str, names: bool, hide_key, hide_on: bool = True) -> str:
-    out = text
+def _redact_cached(text: str, names, hide_key, hide_on: bool = True) -> str:
+    # some patterns below take time that grows with the square of an unbroken run, and hold every other thread up meanwhile
+    out = _WIDE.sub(lambda m: m.group(0)[:100], _ENDLESS.sub(_m, text))
     hide = _hide_re() if hide_on else None
     if hide is not None:
         out = hide.sub(MASK, out)
     out = _MAILTO.sub(_m, out)
-    out = _URL.sub(_url_repl, out)
+    out = _LONG.sub(_m, _URL.sub(_url_repl, out))
     out = _PATH.sub(_path_repl, out)
     for rx, repl in EMAIL_PASSES:
         out = rx.sub(repl, out)
@@ -345,7 +373,84 @@ def _redact_cached(text: str, names: bool, hide_key, hide_on: bool = True) -> st
         out = _SIGNOFF_RE.sub(_signoff_repl, out)
         out = _NAME_CUE_RE.sub(_name_cue_repl, out)
         out = _TITLE_RE.sub(_name_cue_repl, out)
+        if names is not True:                                # the names this task hides somewhere: hidden wherever else it says them
+            out = _hide_names(out, names)
     return out
+
+
+_WORD = re.compile(r"[^\W_]+")
+_BETWEEN = re.compile(r"[\s_'’\-\u0300-\u036f]+")
+_MOST_WORDS = 8
+
+
+@functools.lru_cache(maxsize=1024)
+def _by_words(names):
+    """The names as tuples of words: a whole name in any case (JANE FRASER, jane_fraser.pdf), a single word only as written, or "Will"
+    would take every "will"."""
+    split = [tuple(_WORD.findall(n)) for n in names]
+    return frozenset(tuple(w.lower() for w in ws) if len(ws) > 1 else ws for ws in split if 0 < len(ws) <= _MOST_WORDS)
+
+
+def _hide_names(text, names):
+    """At most _MOST_WORDS look-ups a word, however many names there are."""
+    known = _by_words(names)
+    most, first = max(map(len, known), default=0), {ws[0].lower() for ws in known}
+    words, out, at, i = list(_WORD.finditer(text)), [], 0, 0
+    while i < len(words):
+        if words[i].group(0).lower() not in first:
+            i += 1
+            continue
+        n = 1
+        while n < most and i + n < len(words) and _BETWEEN.fullmatch(text, words[i + n - 1].end(), words[i + n].start()):
+            n += 1
+        while n and (tuple(w.group(0).lower() for w in words[i:i + n]) if n > 1 else (words[i].group(0),)) not in known:
+            n -= 1
+        if n:
+            out += (text[at:words[i].start()], MASK)
+            at = words[i + n - 1].end()
+        i += n or 1
+    return "".join(out) + text[at:]
+
+
+@functools.lru_cache(maxsize=8192)
+def _names_in(text: str) -> frozenset:
+    """The names that `names=True` would hide in this text: what stands after "Reply to", "Dr", a greeting."""
+    text = _WIDE.sub(lambda m: m.group(0)[:100], _ENDLESS.sub(" ", text))      # the patterns are slow on endless runs, and hold up every other request
+    found = set()
+    for rx in (_SIGNOFF_RE, _NAME_CUE_RE, _TITLE_RE):
+        for m in rx.finditer(text):
+            words = m.group(m.lastindex).split()
+            label = ":" in m.group(m.lastindex - 1)          # "Contact: Update footer": one word after a label may be any word
+            while words and words[0] in _NAME_STOP:
+                words.pop(0)
+            while words and words[-1] in _NAME_STOP:          # "Call Jane Fraser Monday"
+                words.pop()
+            if len(words) > 1 or (words and not label):
+                found.add(" ".join(words))
+            if len(words) > 2:                               # "Call Jane Fraser Renewal"
+                found.add(" ".join(words[:2]))
+    return frozenset(found)
+
+
+def _strings(o):
+    if isinstance(o, str):
+        yield o
+    elif isinstance(o, dict):
+        for v in o.values():
+            yield from _strings(v)
+    elif isinstance(o, (list, tuple)):
+        for v in o:
+            yield from _strings(v)
+
+
+def _task_names(task: dict):
+    """What to pass on as `names` for a task about a person: the names found anywhere in it, or True when there are none."""
+    found = set()
+    for k, v in task.items():
+        if k not in ("key", "notify_cmd", "created_by"):
+            for s in _strings(v):
+                found |= _names_in(s[len(_ASK_PREFIX):] if s.startswith(_ASK_PREFIX) else s)
+    return frozenset(found) or True
 
 
 def redact_text(text, *, names: bool = False, hide: bool = True):
@@ -354,7 +459,7 @@ def redact_text(text, *, names: bool = False, hide: bool = True):
     if not isinstance(text, str) or not text:
         return text
     _hide_re()  # refresh the cache key before it is used as part of the lru key
-    return _redact_cached(text, bool(names), _hide_cache["key"], bool(hide))
+    return _redact_cached(text, names if isinstance(names, frozenset) else bool(names), _hide_cache["key"], bool(hide))
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -365,6 +470,16 @@ CREDENTIAL_REFUSAL = ("This looks like a password, key or token. Agents read thi
 
 # Shapes of a credential, written in the syntax Python and JavaScript share: the page gets this very list
 # (see CREDENTIAL_SHAPES_JSON) so that the check before sending and the check on the server cannot drift apart.
+# The long-run rule (the seventh) lets one thing through: a run that is, from end to end, plain lower-case words (16 letters at most) and
+# dates (month 01-12, day 01-31), a date with or without its time, joined by single dashes. That is how agents name their reports
+# (2026-12-22-1238-weekly-sales-report-summary); one capital, underscore, odd digit or longer word anywhere and the run is judged as before.
+# The rule after it (letters, digits, + and /) stops at a dash, so of a report's full path it sees /projects/shop/reports/weekly/2026:
+# folders in plain lower-case words (and /Users, where a Mac keeps them), then the year of such a date, pass there too.
+_DAY = r"(?:19|20)[0-9]{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
+_DATED = _DAY + r"(?:-(?:[01][0-9]|2[0-3])[0-5][0-9])?"
+_PLAIN_PART = r"(?:" + _DATED + r"|[a-z]{1,16})"
+_DATED_NAME = _PLAIN_PART + r"(?:-" + _PLAIN_PART + r")*(?![A-Za-z0-9_\-])"
+_DATED_PATH = r"/?(?:Users/)?(?:[a-z]{1,16}/)+" + _DAY + r"(?![A-Za-z0-9+])"          # what follows the date is a run of its own, judged by itself
 # (pattern, ignore case, dot matches newline)
 CREDENTIAL_SHAPES = [
     (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", False, False),
@@ -373,8 +488,8 @@ CREDENTIAL_SHAPES = [
     (r"\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=\-]{16,}", True, False),
     (r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", True, False),
     (r"\b[0-9a-fA-F]{24,}\b", False, False),
-    (r"(?<![A-Za-z0-9_\-])(?=[A-Za-z0-9_\-]*[0-9])(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_\-])", False, False),
-    (r"(?<![A-Za-z0-9+/])(?=[A-Za-z0-9+/]*[0-9])(?=[A-Za-z0-9+/]*[A-Za-z])(?=[A-Za-z0-9+/]*[+/])[A-Za-z0-9+/]{40,}={0,2}", False, False),
+    (r"(?<![A-Za-z0-9_\-])(?!" + _DATED_NAME + r")(?=[A-Za-z0-9_\-]*[0-9])(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{32,}(?![A-Za-z0-9_\-])", False, False),
+    (r"(?<![A-Za-z0-9+/])(?!" + _DATED_PATH + r")(?=[A-Za-z0-9+/]*[0-9])(?=[A-Za-z0-9+/]*[A-Za-z])(?=[A-Za-z0-9+/]*[+/])[A-Za-z0-9+/]{40,}={0,2}", False, False),
     # the Twitch shape (client id / secret: 30 lower-case letters and digits) and anything like it: a long run of lower-case
     # letters and digits with both, which no word or name is
     (r"(?<![a-z0-9])(?=[a-z0-9]*[0-9])(?=[a-z0-9]*[a-z])[a-z0-9]{20,}(?![a-z0-9])", False, False),
@@ -427,8 +542,8 @@ _PASS_KEYS = {"id", "task_id", "seq", "at", "created_at", "updated_at", "done_at
               "free_bytes", "reserve_bytes", "ask", "moved_to", "nonce"}
 # the values of `kind` that this program itself writes; any other (a kind of work the human named for their defaults) is words
 KNOWN_KINDS = {"decide", "approve", "sign-in", "pay", "call", "console", "read", "post", "do", "notice",       # of a task (store.KINDS)
-               "created", "updated", "note", "step", "answer", "upload", "attached", "detached", "open", "done", "cancelled", "reopened",
-               "waiting", "message", "reply", "delivered", "routed", "seen", "handled", "wanted", "taken", "used", "copied",
+               "created", "updated", "note", "note-same", "step", "answer", "upload", "attached", "detached", "open", "done", "cancelled", "reopened",
+               "waiting", "message", "reply", "delivered", "routed", "seen", "handled", "wanted", "taken", "used", "sending", "copied",
                "claimed", "released", "asked-of", "deferred", "promoted", "moved", "carried", "kept", "starting", "start-failed"}
 
 
@@ -497,13 +612,17 @@ BOARD_KEY = "ftask/make-it-yours/"       # store.BOARD_KEY: the page must know t
 
 def redact_task(t: dict) -> dict:
     """A stream-safe copy of a task dict (as `Store.get` / `Store.snapshot` produce it)."""
-    names = is_outreach(t)
+    names = is_outreach(t) and _task_names(t)
     out = {}
     for k, v in t.items():
         if k == "key":
             out[k] = BOARD_KEY if (v or "").startswith(BOARD_KEY) else MASK if v else v  # agent-made slugs that often carry a person or company name
-        elif k in ("project", "title", "created_by"):
-            out[k] = redact_text(v)  # titles and projects stay readable: patterns only, never names
+        elif k == "project":
+            out[k] = on_air_project(v)
+        elif k == "title":
+            out[k] = _on_air_title(v, names) if names else redact_text(v)      # readable, but no name that is hidden in the steps below it
+        elif k == "created_by":
+            out[k] = redact_text(v, names=names)
         elif k == "steps":
             out[k] = _redact_steps(v, names)
         elif k == "answers":
@@ -511,7 +630,7 @@ def redact_task(t: dict) -> dict:
                       for i, xs in (v or {}).items()}
         elif k == "files":
             out[k] = [redact_file(f, names=names) for f in v or []]
-        elif k == "notify_cmd":
+        elif k in ("notify_cmd", "note"):  # the saved note is private text: the page says it is hidden, so no word of it goes on air
             out[k] = MASK if v else v
         elif k == "thread":
             out[k] = [mask_payload(dict(m, by=on_air_name(m.get("by"))), names=names) for m in v or []]
@@ -555,10 +674,47 @@ def step_rev(step) -> str:
     return hmac.new(_REV_KEY, json.dumps([step.get(k) for k in SEEN_FIELDS]).encode(), "sha256").hexdigest()[:32]
 
 
+def step_mark(step) -> str:
+    """Which step a file is for: 16 hex digits for all the step asks (also the file and its label), then 16 for its words,
+    label, value, link, options and sort of file. Keyed like step_rev, so on air it says nothing about them. store.marked_step finds the step again."""
+    def half(*v):
+        return hmac.new(_REV_KEY, json.dumps(["file", *v]).encode(), "sha256").hexdigest()[:16]
+    words = [step.get("text"), step.get("label")]
+    return half([step.get(k) for k in SEEN_FIELDS], *words, step.get("accept")) + half(*words, *(step.get(k) for k in ("value", "link", "choices", "accept")))
+
+
+def mark_steps(steps, to=None):
+    """Each step that asks for a file gets its `mark`; when another one on the task asks for the same (store.twins), also `among`: a mark for the
+    whole list, because only the steps around it say which of them it is. `to`: the steps that get them (the masked ones), else `steps` themselves."""
+    from .store import twins                                # not at the top: store imports this module
+    same = twins(steps)
+    among = list_mark(steps) if same else None
+    for i, (s, m) in enumerate(zip(steps, steps if to is None else to)):
+        if s.get("upload"):
+            m["mark"] = step_mark(s)
+            if i in same:
+                m["among"] = among
+
+
+def list_mark(steps) -> str:
+    """16 hex digits for all the steps of a task in their order, with everything in them (a name can stand in the brief alone), but not the marks themselves."""
+    whole = [{k: v for k, v in s.items() if k not in ("mark", "among")} for s in steps]
+    return hmac.new(_REV_KEY, json.dumps(["list", whole], sort_keys=True).encode(), "sha256").hexdigest()[:16]
+
+
+def with_marks(snap):
+    """The list for the page: each step that asks for a file comes with its mark, which goes back with a file chosen there."""
+    for t in snap["tasks"]:
+        mark_steps(t["steps"])
+    return snap
+
+
 def _with_revs(masked, task):
     for m, step in zip(masked.get("steps") or [], task.get("steps") or []):
         if isinstance(m, dict) and isinstance(step, dict):
             m["rev"] = step_rev(step)
+    if isinstance(masked.get("steps"), list):
+        mark_steps(task["steps"], masked["steps"])
     return masked
 
 
@@ -566,10 +722,13 @@ def _by_project(counts: dict) -> dict:
     """{project: {status: n}} with the project names made safe; two that then read the same are added up."""
     out = {}
     for proj, c in counts.items():
-        bucket = out.setdefault(redact_text(proj), {})
+        bucket = out.setdefault(on_air_project(proj), {})
         for s, n in c.items():
             bucket[s] = bucket.get(s, 0) + n
     return out
+
+
+_MARK = re.compile(r"[0-9a-f]{32}")
 
 
 def mask_payload(o, *, names: bool = False):
@@ -591,9 +750,12 @@ def mask_payload(o, *, names: bool = False):
         if "task_id" in o and "kind" in o and "detail" in o:
             if o["kind"] in ("taken", "starting", "start-failed"):         # on air: that an agent is on it, never which, on what, or what went wrong
                 o = dict(o, detail={})
-            names = True  # history rows carry no task context, so they get the stricter name handling
+            if isinstance(o["detail"], dict):      # the note, and what it was before
+                o = dict(o, detail={k: MASK if k in ("note", "previous") and v else v for k, v in o["detail"].items()})
+            names = names or True  # history rows alone carry no task context, so they get the stricter name handling
         return {k: (MASK if k in ("key", "task_key") and isinstance(v, str) and v
                     else on_air_name(v) if k in ("actor", "note_by", "claimed_by") and not isinstance(v, (dict, list))
+                    else v if k == "once" and isinstance(v, str) and _MARK.fullmatch(v)      # the page's own random mark: how it knows their message arrived
                     else v if _passes(k, v) and not isinstance(v, (dict, list)) else mask_payload(v, names=names))
                 for k, v in o.items()}
     if isinstance(o, str):

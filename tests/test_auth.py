@@ -1,4 +1,6 @@
+import contextlib
 import http.client
+import io
 import json
 import os
 import socket
@@ -107,6 +109,19 @@ class PassphraseStoreTests(AuthFileCase):
         self.assertTrue(auth.verify("a new passphrase 123"))
         self.assertFalse(auth.verify(PASSPHRASE))
 
+    def test_a_python_without_scrypt_says_so_and_asks_for_nothing(self):
+        """Apple's own Python 3.9: `uv tool install ftask` takes it on a Mac with the developer tools, and the board could be signed in to by nobody."""
+        said = io.StringIO()
+        with mock.patch.object(auth.hashlib, "scrypt", None), mock.patch("sys.stdin.isatty", return_value=True), contextlib.redirect_stderr(said), \
+                mock.patch("getpass.getpass", side_effect=AssertionError("asked")):
+            said.isatty = lambda: True
+            self.assertEqual(auth.set_passphrase_interactive(), 1)
+            self.assertEqual(server.serve(self.db, "127.0.0.1", 0), 1)
+            self.assertIn("--python 3.13 ftask", auth.no_scrypt())
+        self.assertEqual(said.getvalue().count("was built without scrypt"), 2)
+        self.assertFalse(self.auth_file.exists())
+        self.assertEqual(auth.no_scrypt(), "")
+
 
 class SessionTests(unittest.TestCase):
     def test_tokens_expire_and_can_be_revoked(self):
@@ -179,23 +194,24 @@ class SessionTests(unittest.TestCase):
         now[0] = 61                                             # and it ends with the window
         self.assertTrue(s.begin_attempt("127.0.0.1"))
 
-    def test_the_cookie_token_is_separate_and_only_for_reading(self):
+    def test_the_link_token_is_separate_and_only_for_reading(self):
         now = [0.0]
         s = auth.Sessions(ttl=10, clock=lambda: now[0])
         token = s.create()
-        cookie = s.cookie_for(token)
-        self.assertTrue(cookie and cookie != token)
-        self.assertTrue(s.valid_cookie(cookie))
-        self.assertFalse(s.valid(cookie))                       # never a session token
-        self.assertFalse(s.valid_cookie(token))
-        self.assertEqual(s.live_cookies(["b" * 64, cookie, token, ""]), [cookie])
-        self.assertEqual(s.cookie_for(cookie), "")
+        link = s.link_for(token)
+        self.assertTrue(link and link != token)
+        self.assertTrue(s.valid_link(link))
+        self.assertFalse(s.valid(link))                       # never a session token
+        self.assertFalse(s.valid_link(token))
+        self.assertEqual(s.keys(), [s.key_for(token)])
+        self.assertFalse(s.valid(s.key_for(token)) or s.valid_link(s.key_for(token)))      # the name a form token is made for opens nothing
+        self.assertEqual(s.link_for(link), "")
         now[0] = 11
-        self.assertFalse(s.valid_cookie(cookie))                # expires with its session
+        self.assertFalse(s.valid_link(link))                # expires with its session
         token = s.create()
-        cookie = s.cookie_for(token)
-        s.revoke(token)                                         # signing out ends the cookie with the session
-        self.assertFalse(s.valid_cookie(cookie))
+        link = s.link_for(token)
+        s.revoke(token)                                         # signing out ends the link token with the session
+        self.assertFalse(s.valid_link(link))
 
     def test_a_session_lasts_at_least_twelve_hours_without_use(self):
         now = [0.0]
@@ -215,18 +231,35 @@ class SessionTests(unittest.TestCase):
         now = [1e9]
         a = self.kept(now)
         token = a.create()
-        cookie = a.cookie_for(token)
+        link = a.link_for(token)
         self.assertEqual(self.file.stat().st_mode & 0o777, PRIVATE)
         text = self.file.read_text()
         self.assertNotIn(token, text)
-        self.assertNotIn(cookie, text)
+        self.assertNotIn(link, text)
         b = self.kept(now)
-        self.assertTrue(b.valid(token) and b.valid_cookie(cookie))
-        self.assertEqual(b.cookie_for(token), cookie)
+        self.assertTrue(b.valid(token) and b.valid_link(link))
+        self.assertEqual(b.link_for(token), link)
         for k, r in json.loads(text)["sessions"].items():
-            self.assertFalse(b.valid(k) or b.valid(r["cookie"]) or b.valid_cookie(k) or b.valid_cookie(r["cookie"]))
+            self.assertFalse(b.valid(k) or b.valid(r["link"]) or b.valid_link(k) or b.valid_link(r["link"]))
         b.revoke(token)
         self.assertFalse(self.kept(now).valid(token))                  # signed out stays signed out
+
+    def test_a_session_saved_by_an_older_version_goes_on_and_its_cookie_opens_nothing(self):
+        import hashlib, hmac
+        now = [1e9]
+        token = self.kept(now).create()
+        old = hmac.new(token.encode(), b"cookie", hashlib.sha256).hexdigest()      # as 0.7 made it: a program may have copied it
+        d = json.loads(self.file.read_text())
+        for r in d["sessions"].values():
+            del r["link"]
+            r["cookie"] = hashlib.sha256(old.encode()).hexdigest()
+        self.file.write_text(json.dumps(d))
+        s = self.kept(now)
+        self.assertFalse(s.valid_link(old) or s.valid_link("") or s.known("", "") or s.known("", old))
+        link = s.link_for(token)                                       # still signed in, with a link token of its own
+        self.assertTrue(link and s.valid_link(link))
+        self.assertTrue(self.kept(now).valid_link(link))               # which is in the file at once
+        self.assertFalse(self.kept(now).valid_link(old))
 
     def test_a_restart_keeps_the_idle_time_and_use_reaches_the_file(self):
         now = [1e9]
@@ -266,11 +299,11 @@ class SessionTests(unittest.TestCase):
     def test_a_damaged_file_or_a_full_disk_only_costs_a_sign_in(self):
         now = [1e9]
         self.kept(now)
-        for text in ("", "{", "[]", '{"sessions": {"a": 1}}', '{"sessions": {"a": {"cookie": "b", "until": "x"}}}',
-                     '{"sessions": {"a": {"cookie": "b", "until": ' + "9" * 400 + '}}}', "[" * 200000):
+        for text in ("", "{", "[]", '{"sessions": {"a": 1}}', '{"sessions": {"a": {"link": "b", "until": "x"}}}',
+                     '{"sessions": {"a": {"link": "b", "until": ' + "9" * 400 + '}}}', "[" * 200000):
             self.file.write_text(text)
             s = self.kept(now)
-            self.assertFalse(s.valid("a") or s.valid_cookie("b"))
+            self.assertFalse(s.valid("a") or s.valid_link("b"))
         with mock.patch("tempfile.mkstemp", side_effect=OSError(28, "full")):
             token = s.create()
         self.assertTrue(s.valid(token))
@@ -451,12 +484,7 @@ class BoardSignInTests(AuthFileCase):
 
     def login(self, passphrase=PASSPHRASE):
         s, r, j = self.call("POST", "/api/login", {"passphrase": passphrase})
-        cookie = r.getheader("Set-Cookie")   # the session is also a read-only cookie for links (downloads, /x/ pages)
-        if s == 200:
-            self.assertIn("HttpOnly", cookie)
-            self.assertIn("SameSite=Strict", cookie)
-        else:
-            self.assertIsNone(cookie)
+        self.assertIsNone(r.getheader("Set-Cookie"))      # browsers send a localhost cookie to every port: there is none
         return s, j, (j or {}).get("session")
 
     def answer(self, session):
@@ -524,13 +552,13 @@ class BoardSignInTests(AuthFileCase):
     def test_a_new_passphrase_ends_every_session(self):
         """Someone who learned the old passphrase signed in before it was changed."""
         token = self.login()[2]
-        cookie = self.srv.app.sessions.cookie_for(token)
+        link = self.srv.app.sessions.link_for(token)
         self.assertEqual(self.call("GET", "/api/tasks", session=token)[0], 200)
         auth.store_passphrase("a different long passphrase", PASSPHRASE)
         self.assertEqual(self.call("GET", "/api/tasks", session=token)[0], 401)
         self.assertEqual(self.call("POST", f"/api/tasks/{self.t['id']}/note", {"note": "x"}, session=token)[0], 401)
-        self.assertFalse(self.srv.app.sessions.valid_cookie(cookie))
-        self.assertFalse(self.srv.app.sessions.known(token, cookie))
+        self.assertFalse(self.srv.app.sessions.valid_link(link))
+        self.assertFalse(self.srv.app.sessions.known(token, link))
         self.assertEqual(self.login()[0], 401)
         self.assertEqual(self.call("GET", "/api/tasks", session=self.login("a different long passphrase")[2])[0], 200)
 

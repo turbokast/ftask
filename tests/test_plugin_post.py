@@ -57,13 +57,13 @@ class PluginPostTests(TempDbCase):
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(lambda: (self.srv.shutdown(), self.srv.server_close()))
         self.session = self.srv.app.sessions.create()
-        self.cookie = self.srv.app.sessions.cookie_for(self.session)
+        self.link = self.srv.app.sessions.link_for(self.session)
         self.addCleanup(lambda: [plugins.sys.modules.pop(n, None) for n in ("ftdemo_form_plugin", "ftdemo_ro_plugin")])
 
-    def req(self, method, path, body=None, headers=None, cookie=True):
+    def req(self, method, path, body=None, headers=None, link=True):
         h = {"Host": f"localhost:{self.port}"}
-        if cookie:
-            h["Cookie"] = f"ftask_session={self.cookie}"
+        if link:
+            h["X-Ftask-Link"] = self.link
         h.update(headers or {})
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         c.request(method, path, body=body, headers=h)
@@ -86,7 +86,7 @@ class PluginPostTests(TempDbCase):
     def token(self):
         return self.form_token_for(self.session)
 
-    def post(self, path="/x/formdemo/save", fields=None, token=True, origin=True, extra=None, cookie=True, ctype=None):
+    def post(self, path="/x/formdemo/save", fields=None, token=True, origin=True, extra=None, link=False, ctype=None):
         fields = dict(fields or {"a": "hello"})
         if token is True:
             fields["_ftoken"] = self.token()
@@ -96,7 +96,7 @@ class PluginPostTests(TempDbCase):
         if origin:
             h["Origin"] = f"http://localhost:{self.port}"
         h.update(extra or {})
-        return self.req("POST", path, urlencode(fields), h, cookie=cookie)
+        return self.req("POST", path, urlencode(fields), h, link=link)
 
     def test_a_signed_in_same_origin_form_with_its_token_reaches_the_plugin(self):
         st, body, hdr = self.post(fields={"a": "one", "b": "two words"})
@@ -123,29 +123,30 @@ class PluginPostTests(TempDbCase):
         self.assertIn(f'<script nonce="{nonce}">', body)
         self.assertIn("/api/form-token", body)
 
-    def test_a_stolen_cookie_reads_but_cannot_get_a_form_token_or_post(self):
-        # another local server gets the cookie (browsers send localhost cookies to every port): it can read pages ...
+    def test_the_link_token_reads_but_cannot_get_a_form_token_or_post(self):
+        # the read-only token the link worker holds opens pages ...
         st, body, _ = self.req("GET", "/x/formdemo")
         self.assertEqual(st, 200)
         self.assertNotRegex(body, r'value="[0-9a-f]{64}"')
-        # ... but the form-token route answers only to the session header, never to the cookie or the cookie as a header
-        for h in ({"Cookie": f"ftask_session={self.cookie}"}, {"X-Ftask-Session": self.cookie}, {}):
+        # ... but the form-token route answers only to the session header, never to the link token, also not in its place
+        for h in ({"X-Ftask-Link": self.link}, {"X-Ftask-Session": self.link}, {}):
             with self.subTest(h=h):
-                self.assertEqual(self.req("GET", "/api/form-token", headers=h, cookie=False)[0], 401)
+                self.assertEqual(self.req("GET", "/api/form-token", headers=h, link=False)[0], 401)
         self.assertEqual(self.post(token=False)[0], 403)
         self.assertEqual(self.post(token="")[0], 403)
-        # and the cookie never works where the session header is needed
+        # and it never works where the session header is needed
         st, _, _ = self.req("POST", "/api/tasks/x/note", json.dumps({"text": "hi"}), headers={
-            "Content-Type": "application/json", "X-CSRF-Token": self.srv.app.token, "X-Ftask-Session": self.cookie,
+            "Content-Type": "application/json", "X-CSRF-Token": self.srv.app.token, "X-Ftask-Session": self.link,
             "Origin": f"http://localhost:{self.port}"})
         self.assertEqual(st, 401)
 
     def test_missing_or_wrong_token_is_refused(self):
         self.assertEqual(self.post(token=False)[0], 403)
         self.assertEqual(self.post(token="0" * 64)[0], 403)
-        # a token made for another session
+        # a token made for a session that has ended
         other = self.srv.app.sessions.create()
         foreign = self.form_token_for(other)
+        self.srv.app.sessions.revoke(other)
         self.assertEqual(self.post(token=foreign)[0], 403)
 
     def test_cross_site_and_unlabelled_requests_are_refused(self):
@@ -160,29 +161,36 @@ class PluginPostTests(TempDbCase):
         mod = __import__("ftdemo_form_plugin")
         self.assertEqual(len(mod.SEEN), 1)       # only the one good request got through
 
-    def test_signed_out_is_refused_and_header_only_session_is_not_enough(self):
+    def test_signed_out_is_refused_and_only_the_token_signs_a_form_in(self):
         tok = self.token()
-        self.assertEqual(self.post(token=tok, cookie=False)[0], 401)
-        self.assertEqual(self.post(token=tok, cookie=False, extra={"X-Ftask-Session": self.session})[0], 401)
-        self.assertEqual(self.post(token=tok, cookie=False, extra={"Cookie": "ftask_session=nope"})[0], 401)
+        everything = {"X-Ftask-Session": self.session, "X-Ftask-Link": self.link, "Cookie": f"ftask_session={self.link}"}
+        self.assertEqual(self.post(token=False, extra=everything)[0], 403)
+        self.assertEqual(self.post(token=tok)[0], 200)                  # as a browser sends it: nothing but the form
         self.srv.app.sessions.revoke(self.session)
-        self.assertEqual(self.post(token=tok)[0], 401)
+        self.assertEqual(self.post(token=tok, extra=everything)[0], 403)
 
-    def test_a_planted_cookie_of_the_same_name_does_not_block_him(self):
-        """Another local server can plant `ftask_session` for localhost with Path=/x: the browser then sends that one first, and signing
-        in again does not replace it (zatddw)."""
-        tok, real = self.token(), f"ftask_session={self.cookie}"
-        other = self.srv.app.sessions.cookie_for(self.srv.app.sessions.create())     # a live one of another sign-in, planted in front
-        for planted in ("ftask_session=junk; " + real, real + "; ftask_session=junk", "ftask_session=; " + real,
-                        "ftask_session=\xe9; " + real, f"ftask_session={other}; " + real):
-            with self.subTest(planted[:24]):
-                self.assertEqual(self.req("GET", "/x/formdemo", headers={"Cookie": planted}, cookie=False)[0], 200)
-                self.assertEqual(self.post(token=tok, cookie=False, extra={"Cookie": planted})[0], 200)
-        # junk opens nothing, however much of it there is, and a token only works beside the cookie it was made for
-        self.assertEqual(self.post(token=tok, cookie=False, extra={"Cookie": "ftask_session=a; ftask_session=b"})[0], 401)
-        self.assertEqual(self.post(token=tok, cookie=False, extra={"Cookie": f"ftask_session=junk; ftask_session={other}"})[0], 403)
-        self.srv.app.sessions.revoke(self.session)
-        self.assertEqual(self.post(token=tok, cookie=False, extra={"Cookie": f"ftask_session={other}; " + real})[0], 403)
+    def test_half_a_form_is_not_done(self):
+        """The line dropped, or its time ran out, after the token had arrived."""
+        import socket
+        body = urlencode({"_ftoken": self.token(), "a": "half of it"}).encode()
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        self.addCleanup(s.close)
+        s.sendall((f"POST /x/formdemo/save HTTP/1.1\r\nHost: localhost:{self.port}\r\nOrigin: http://localhost:{self.port}\r\n"
+                   f"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {len(body) + 50}\r\n\r\n").encode() + body)
+        s.shutdown(socket.SHUT_WR)
+        self.assertIn(b" 400 ", s.recv(4096).split(b"\r\n")[0])
+        self.assertEqual(getattr(plugins.sys.modules.get("ftdemo_form_plugin"), "SEEN", []), [])
+
+    def test_a_cookie_of_the_old_name_is_nothing(self):
+        """Other programs on this computer can plant one. It neither helps nor hinders, and the board clears it."""
+        for planted in ("ftask_session=junk", "ftask_session=\xe9", f"ftask_session={self.link}"):
+            with self.subTest(planted[:20]):
+                self.assertEqual(self.req("GET", "/x/formdemo", headers={"Cookie": planted}, link=False)[0], 401)
+                st, _, hdr = self.req("GET", "/x/formdemo", headers={"Cookie": planted})
+                self.assertEqual(st, 200)
+                self.assertIn("Max-Age=0", hdr["Set-Cookie"])
+                self.assertEqual(self.post(token=self.token(), extra={"Cookie": planted})[0], 200)
+        self.assertNotIn("Set-Cookie", self.req("GET", "/x/formdemo", headers={"Cookie": "other=1"})[2])
 
     def test_content_type_and_body_size(self):
         self.assertEqual(self.post(ctype="application/json")[0], 415)
@@ -199,7 +207,7 @@ class PluginPostTests(TempDbCase):
         st, body, hdr = self.post("/x/formdemo/evil")
         self.assertEqual(st, 502)
         self.assertNotIn("Location", hdr)
-        st, body, _ = self.post(extra={"Cookie": f"ftask_session={self.cookie}; ftask_stream=1"})
+        st, body, _ = self.post(extra={"Cookie": "ftask_stream=1"})
         self.assertEqual(st, 403)
         mod = __import__("ftdemo_form_plugin")
         self.assertEqual(mod.SEEN, [])

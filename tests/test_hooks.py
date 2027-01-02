@@ -2,6 +2,7 @@ import http.client
 import io
 import json
 import os
+import subprocess
 import threading
 import time
 import unittest
@@ -10,6 +11,7 @@ from pathlib import Path
 from helpers import TempDbCase, eventually, WINDOWS
 from ftask import paths
 from ftask import hooks
+from ftask import osdep
 from ftask import store as st
 from ftask import server
 from ftask import store as st
@@ -112,6 +114,43 @@ cat > "{self.out}/{name}.$seq.json"
         self.assertIn("started", log)
         time.sleep(0.5)
         self.assertFalse((self.out / "survived").exists())
+
+    @unittest.skipIf(WINDOWS, "taskkill ends the whole tree at once there")
+    def test_a_program_out_of_time_is_ended_with_all_it_started(self):
+        """Deaf: takes no notice of the first signal."""
+        deaf = "trap '' TERM; echo $$ > {0}/{1}; while :; do sleep 0.05; done"
+        plain = "echo $$ > {0}/{1}; while :; do sleep 0.05; done"
+        for first, child in ((plain, plain), (deaf, plain), (deaf, deaf), (plain, deaf)):
+            with self.subTest(first=first, child=child):
+                (self.out / "c.sh").write_text(child.format(self.out, "child"))
+                p = subprocess.Popen(["sh", "-c", f"sh {self.out}/c.sh & " + first.format(self.out, "first")], **osdep.own_group())
+                pids = [eventually(lambda: (self.out / n).exists() and (self.out / n).read_text().strip()) for n in ("first", "child")]
+                osdep.end_group(p, grace=0.5)
+                self.assertIsNotNone(p.returncode)
+                try:
+                    eventually(lambda: not self.runs(int(pids[1])), timeout=3)
+                finally:
+                    if self.runs(int(pids[1])):
+                        os.kill(int(pids[1]), 9)
+                for n in ("first", "child"):
+                    (self.out / n).unlink()
+
+    @unittest.skipIf(WINDOWS, "taskkill ends the whole tree at once there")
+    def test_what_it_started_may_finish_tidily(self):
+        (self.out / "c.sh").write_text(f"trap 'sleep 0.3; echo saved > {self.out}/saved; exit' TERM; echo $$ > {self.out}/child; while :; do sleep 0.05; done")
+        p = subprocess.Popen(["sh", "-c", f"sh {self.out}/c.sh & while :; do sleep 0.05; done"], **osdep.own_group())
+        eventually(lambda: (self.out / "child").exists() and (self.out / "child").read_text().strip())
+        osdep.end_group(p, grace=10)
+        self.assertEqual((self.out / "saved").read_text(), "saved\n")
+        self.assertLess(p.returncode, 0)
+
+    @staticmethod
+    def runs(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
 
     def test_failing_hook_is_logged_and_next_hook_still_runs(self):
         self.write_hook("on-done", "echo oops >&2\nexit 3\n")

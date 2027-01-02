@@ -319,6 +319,80 @@ class WordsAndDoneTests(CardCase):
         helpers.eventually(lambda: self.store.get(self.KEY)["status"] == "done")
         self.assertEqual(self.store.get(self.KEY)["answers"][0], ["Friday"])
 
+    def everywhere(self):
+        """All the page holds: its markup (titles, labels, what a screen reader is told), what is in the boxes, what this tab keeps and what the board sent it on air."""
+        return self.js("JSON.stringify([document.title, location.href, document.documentElement.outerHTML, "
+                       "[...document.querySelectorAll('input, textarea')].map(x => x.value), {...localStorage}, {...sessionStorage}, window.__air])")
+
+    # what the board answered on air, and the version of the last list it gave: the page is drawn from that at once
+    AIR = ("window.__air = []; window.__list = 0; { const real = window.fetch; window.fetch = async (u, o) => { const r = await real(u, o), text = await r.clone().text().catch(() => ''); "
+           "if (((o || {}).headers || {})['X-Ftask-Stream'] === '1') window.__air.push(text); "
+           "if (/\\/api\\/tasks(\\?|$)/.test(String(u))) try { const v = JSON.parse(text).version; setTimeout(() => { window.__list = v; }, 200); } catch (e) {} return r; }; }")
+
+    def drawn(self):
+        self.until(self.tab, "window.__list >= %d" % self.store.version())
+
+    def off_air(self):
+        self.js("window.confirm = () => true, document.getElementById('stream-toggle').click(), 1")
+        self.until(self.tab, "!document.documentElement.hasAttribute('data-stream') && /^Note for the agent/.test((document.querySelector('.note label') || {}).textContent)")
+
+    def test_on_air_the_words_of_the_saved_note_are_nowhere_on_the_page(self):
+        """'Saved note (hidden on stream)' stood above the note's own words (wf69kr)."""
+        box = "(b => !!b && !b.hidden && b.getClientRects().length > 0 && b.textContent)(document.querySelector('.note-saved'))"
+        self.make()
+        self.open(self.KEY, self.ASKED + self.AIR)
+        self.type_in(".note textarea", "Plant the tulips")
+        self.press("document.querySelector('.card h3')")
+        helpers.eventually(lambda: self.store.get(self.KEY)["note"] == "Plant the tulips")
+        self.assertIn("tulips", self.everywhere())
+        self.on_air()
+        self.assertEqual(self.js(box), "Saved note (hidden on stream)")
+        self.assertNotIn("tulips", self.everywhere())
+        self.store.set_note(self.KEY, "Plant the tulips\nFetch the wheelbarrow", actor="founder")         # on their phone: it changes under the open card
+        self.drawn()
+        self.type_in(".note textarea", "and the marmalade")
+        self.press("document.querySelector('.card h3')")
+        self.until(self.tab, "document.querySelector('.note .save-state').textContent === 'Saved'")
+        self.drawn()
+        self.assertEqual(self.js(box), "Saved note (hidden on stream)")
+        for word in ("tulips", "wheelbarrow", "marmalade"):
+            self.assertNotIn(word, self.everywhere())
+        note = self.store.get(self.KEY)["note"]
+        for word in ("tulips", "wheelbarrow", "marmalade"):
+            self.assertEqual(note.count(word), 1, note)
+        self.off_air()
+        self.assertEqual(self.js("document.querySelector('.note textarea').value"), note)
+        self.press("document.querySelector('.note textarea')")                          # in and out of the box: nothing is saved over it
+        self.press("document.querySelector('.card h3')")
+        time.sleep(1)
+        self.assertEqual(self.store.get(self.KEY)["note"], note)
+
+    def test_a_note_half_typed_as_the_mode_changes_is_kept_and_not_shown(self):
+        self.make()
+        self.store.set_note(self.KEY, "Plant the tulips", actor="founder")
+        self.open(self.KEY, self.ASKED + self.AIR)
+        self.js("(e => { e.focus(); e.setSelectionRange(e.value.length, e.value.length); })(document.querySelector('.note textarea'))")
+        self.tab.call("Input.insertText", text=" by the gate")
+        self.on_air()
+        helpers.eventually(lambda: self.store.get(self.KEY)["note"] == "Plant the tulips by the gate")
+        self.drawn()
+        for word in ("tulips", "gate"):
+            self.assertNotIn(word, self.js("document.documentElement.outerHTML + JSON.stringify([window.__air, [...document.querySelectorAll('textarea')].map(x => x.value)])"))
+        self.type_in(".note textarea", "and the marmalade")
+        self.off_air()
+        helpers.eventually(lambda: self.store.get(self.KEY)["note"] == "Plant the tulips by the gate\nand the marmalade")
+        self.until(self.tab, "document.querySelector('.note textarea').value === 'Plant the tulips by the gate\\nand the marmalade'")
+
+    def test_on_air_a_task_gets_the_line_with_its_first_note(self):
+        shown = "!document.querySelector('.note-saved').hidden"
+        self.make()
+        self.open(self.KEY, self.ASKED + self.AIR)
+        self.on_air()
+        self.assertFalse(self.js(shown))
+        self.store.set_note(self.KEY, "Fetch the wheelbarrow", actor="p/claude")
+        self.until(self.tab, shown)
+        self.assertNotIn("wheelbarrow", self.everywhere())
+
     def lose_the_first_reply(self):
         """The note is stored and the line breaks before the page hears so."""
         self.js("""(() => { const real = window.fetch; let n = 0;
@@ -397,7 +471,7 @@ class WordsAndDoneTests(CardCase):
         self.type_in(".note textarea", "ring first")
         leave = lambda said: (self.press("document.querySelector('.card h3')"),
                               self.until(self.tab, "/%s/.test(document.querySelector('.note .save-state').textContent)" % said))
-        leave("Failed to fetch")
+        leave("answer was lost")
         with mock.patch.object(self.store, "set_note", side_effect=st.DatabaseBusy("database is busy")):
             self.js("document.querySelector('.note textarea').focus()")
             leave("database is busy")
@@ -445,8 +519,8 @@ class WordsAndDoneTests(CardCase):
 
     def test_words_held_for_a_changed_question_are_there_after_leaving_and_a_reload(self):
         self.held()
-        for go in ("location.hash = '#task=t/other'; 1", "location.reload(); 1"):
-            self.js(go)
+        for go in (lambda: self.js("location.hash = '#task=t/other'; 1"), lambda: self.reload_tab(self.tab)):
+            go()
             self.until(self.tab, "document.readyState === 'complete' && !!document.querySelector('.card')")
             self.js("location.hash = '#task=t/card'; 1")
             self.until(self.tab, self.OWN + " === 'yes, go ahead'")
@@ -454,7 +528,7 @@ class WordsAndDoneTests(CardCase):
             time.sleep(0.4)
             self.assertEqual(self.store.get(self.KEY)["answers"], {})
         self.make([{"text": "Something else?", "choices": ["Yes", "No"]}])
-        self.js("location.reload(); 1")
+        self.reload_tab(self.tab)
         self.until(self.tab, "document.readyState === 'complete' && [...document.querySelectorAll('.step-gone pre')].filter(p => p.textContent === 'yes, go ahead').length === 1")
         self.assertEqual(self.js(self.OWN), "")
 
@@ -464,13 +538,35 @@ class WordsAndDoneTests(CardCase):
         helpers.eventually(lambda: self.store.get(self.KEY)["answers"])
         self.until(self.tab, "!document.querySelector('.choice').disabled")
         self.assertRegex(self.js("document.querySelector('.q-own .save-state').textContent"), "^Unsaved")
-        self.js("location.reload(); 1")
+        self.reload_tab(self.tab)
         self.until(self.tab, "document.readyState === 'complete' && " + self.OWN + " === 'yes, go ahead'")
         self.until(self.tab, "(e => { if (e) e.focus(); return !!e && document.activeElement === e; })(document.querySelector('.q-own input'))")
         for kind in ("keyDown", "keyUp"):
             self.tab.call("Input.dispatchKeyEvent", type=kind, key="Enter", code="Enter", windowsVirtualKeyCode=13)
         helpers.eventually(lambda: self.store.get(self.KEY)["answers"][0] == ["Yes", "yes, go ahead"])
         self.until(self.tab, "!sessionStorage.getItem('ftask_drafts')")
+
+    # A person as fast as can be: they are in the box as soon as the card stands there, before the page has done its last bit of opening it.
+    AT_ONCE = ("addEventListener('DOMContentLoaded', () => new MutationObserver((l, o) => { const e = document.querySelector('%s'); if (e) { o.disconnect(); "
+               "e.focus(); } }).observe(document.body, {childList: true, subtree: true}));")
+
+    def test_a_box_they_are_in_already_when_the_card_has_opened_keeps_the_focus_and_its_place(self):
+        steps = [{"text": "Read page %d" % n} for n in range(30)] + [{"text": "When?", "choices": ["Monday", "Tuesday"]}]
+        for size in ((1280, 700), (390, 700)):
+            for box in (".q-own input", ".chat textarea", ".choice"):
+                with self.subTest(size=size, box=box):
+                    self.make(steps, key="t/fast")
+                    self.open("t/fast", self.AT_ONCE % box, size=size)
+                    self.js("new Promise(r => setTimeout(() => r(true), 300))")
+                    self.assertTrue(self.js("document.activeElement === document.querySelector('%s')" % box), self.js("document.activeElement.outerHTML.slice(0, 80)"))
+                    self.assertTrue(self.js("(r => r.top >= 0 && r.bottom <= innerHeight)(document.activeElement.getBoundingClientRect())"))
+        for size in ((1280, 700), (390, 700)):               # nobody in a box: the title has it and the card begins at its top, as before
+            self.open("t/fast", "addEventListener('DOMContentLoaded', () => new MutationObserver((l, o) => { if (document.querySelector('.card')) { o.disconnect(); "
+                      "document.getElementById('detail').scrollTop = 400; scrollTo(0, 400); } }).observe(document.body, {childList: true, subtree: true}));", size=size)
+            self.until(self.tab, "document.activeElement.matches('.card h3')")
+            self.assertEqual(self.js("document.getElementById('detail').scrollTop + scrollY"), 0)
+            if size[0] == 1280:       # two panes that scroll by themselves: what is hidden in them must not make the window scroll as well
+                self.assertEqual(self.js("(scrollTo(0, 400), scrollY)"), 0)
 
     def test_the_reason_goes_when_they_have_dealt_with_it(self):
         self.make()
@@ -769,6 +865,8 @@ class CopyAndFilesTests(CardCase):
 
 class EmptyBoardTests(CardCase):
     def test_the_first_screen_of_a_new_board_reads_as_it_is_written(self):
+        self.make(key="t/old")
+        self.store.set_status("t/old", "done", actor="founder")          # a board that never had a task: test_connect_first_e2e.py
         self.open(ready="/All clear/.test(document.body.innerText)")
         self.assertEqual(self.js("[...document.querySelectorAll('*')].filter(e => !e.children.length && /\\bnull\\b|undefined/.test(e.textContent) "
                                  "&& !e.matches('script, style')).length + (/null|undefined/.test(document.body.innerText) ? 1 : 0)"), 0)

@@ -3,9 +3,32 @@ import json
 import re
 import threading
 import unittest
+from unittest import mock
 
-from helpers import TempDbCase
+from helpers import TempDbCase, eventually
 from ftask import server
+
+
+class StartTests(TempDbCase):
+    def test_the_board_starts_without_asking_for_the_name_of_its_address(self):
+        """The network may take long to answer (40 seconds for a Mac's own name), and `ftask service install` gives up after 30."""
+        for host in ("127.0.0.1", "::1"):
+            with mock.patch("socket.getfqdn", side_effect=AssertionError("asked")):
+                try:
+                    srv = server.make_server(self.db, host, 0)
+                except OSError:
+                    continue                                # no IPv6 here
+            self.addCleanup(srv.server_close)
+            self.assertEqual((srv.server_name, srv.server_port), srv.server_address[:2])
+
+    def test_the_full_name_of_this_computer_is_let_in_when_it_is_known(self):
+        known = threading.Event()
+        with mock.patch("socket.getfqdn", side_effect=lambda *a: known.wait(20) and "Box.Example.LAN."):
+            srv = server.make_server(self.db, "0.0.0.0", 0)         # back at once, with nobody answering about the name yet
+            self.addCleanup(srv.server_close)
+            self.assertNotIn("box.example.lan", srv.app.allowed)
+            known.set()
+            eventually(lambda: "box.example.lan" in srv.app.allowed)
 
 
 class HttpTests(TempDbCase):

@@ -6,19 +6,10 @@ import urllib.error
 import urllib.request
 
 import helpers  # noqa: F401
-from ftask import server
 from chromecase import CHROME
 import test_form_token_e2e as ft
 
 PASSPHRASE = ft.PASSPHRASE
-
-
-class SignInPageTests(unittest.TestCase):
-    def test_the_link_is_kept_and_cannot_break_out(self):
-        page = server.sign_in_page('/x/shop/list?a=1&b="><script>x</script>').decode()
-        self.assertIn('content="0;url=/?next=%2Fx%2Fshop%2Flist%3Fa%3D1%26b%3D%22%3E%3Cscript%3E', page)
-        self.assertNotIn("<script>", page)
-        self.assertIn('url=/"', server.sign_in_page("/x/" + "a" * 3000).decode())
 
 
 @unittest.skipUnless(CHROME, "Chrome is not installed")
@@ -46,8 +37,7 @@ class SignedOutLinkTests(ft.FormTokenUiTests):
                 self.sign_in_here_now(tab)
                 self.until(tab, "document.readyState === 'complete' && location.pathname + location.search === %s" % json.dumps(path))
                 self.assertFalse(self.ev(tab, "!!sessionStorage.getItem('ftask_next')"))
-                self.ev(tab, "localStorage.removeItem('ftask_session'); 1")
-                tab.call("Network.clearBrowserCookies")
+                self.srv.app.sessions.revoke(self.ev(tab, "localStorage.getItem('ftask_session')"))
 
     def sign_in_here_now(self, tab):
         self.ev(tab, "document.getElementById('signin-pass').value = %s; document.getElementById('signin-form').requestSubmit(); true" % json.dumps(PASSPHRASE))
@@ -66,13 +56,13 @@ class SignedOutLinkTests(ft.FormTokenUiTests):
                 self.assertEqual(self.ev(tab, "location.origin + location.pathname"), self.base + "/")
                 self.ev(tab, "localStorage.removeItem('ftask_session'); 1")
 
-    def test_no_circle_when_cookies_are_blocked(self):
+    def test_no_circle_when_the_link_does_not_open(self):
         tab = self.open("/x/ask")
         self.ev(tab, "sessionStorage.setItem('ftask_went', JSON.stringify(['/x/ask', Date.now()])); 1")
         tab.call("Page.navigate", url=self.base + "/?next=%2Fx%2Fask")
         self.until(tab, "document.getElementById('signin') && document.getElementById('signin').open")
         self.sign_in_here_now(tab)
-        self.until(tab, "document.getElementById('toast').textContent.includes('blocking cookies')")
+        self.until(tab, "document.getElementById('toast').textContent.includes('That page did not open')")
         self.assertEqual(self.ev(tab, "location.pathname"), "/")
 
     def test_tablet_bar_and_sideways_phone(self):

@@ -14,6 +14,9 @@ What is in it:
 * `functions/phone/[id]/`: serves the page and its manifest at `/phone/<code>/`, with strict headers.
 * `functions/api/phone/[token].js`, `d1/phone.sql`: the mailbox. The page leaves the address there; only the board that made the code can
   fetch it and have it deleted. It can be fetched for 25 minutes.
+  One network may leave 30 addresses in an hour; after that it is refused at almost no cost to the database. An IPv6 network is
+  a /64 here, and one customer can hold hundreds or thousands of those. So this does not stop somebody determined from filling the mailbox (about 20,000
+  addresses, for about half an hour) or from using up the day's requests or database work of a free plan. If that happens to you, add a rate limiting rule for `/api/phone/` at your host.
 * `sweep/`: deletes what was not fetched, every five minutes.
 * `public/phone/index.html`: the help page that ftask.dev shows at `/phone/`. Change its words to yours.
 

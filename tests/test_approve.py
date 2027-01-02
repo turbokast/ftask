@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import TempDbCase, eventually
-from ftask import redact, server, waiting
+from ftask import cli, redact, server, waiting
 from ftask import store as st
 
 TEXT = "Hi Sam,\n\nThanks for Tuesday. We can start on Monday 14 December.\n\nBest wishes,\nAlex"
@@ -45,6 +45,39 @@ class Base(TempDbCase):
 
     def answer_events(self, key="a/mail"):
         return [e for e in self.s.task_events(key) if e["kind"] == "answer"]
+
+
+class WhatTheAgentHearsTests(Base):
+    """The words of the `answer` event: hooks, `ftask wait` and `ftask show` hand them to the agent, which may read no further."""
+    def said(self):
+        return self.answer_events()[-1]["detail"]["chosen"]
+
+    def test_each_decision_says_what_it_is(self):
+        self.add()
+        self.approve("refused", text="Hi Sam, send this")             # words that come with a refusal are kept nowhere
+        a = self.s.get("a/mail")["answers"][1]
+        self.assertEqual((self.said(), a["decision"], a["text"], a["sha256"]), (["NOT to be sent"], "refused", None, None))
+        self.approve("changed", text="Hi Sam!")
+        self.assertRegex(self.said()[0], f"^APPROVED with their changes \\(sha256 {sha('Hi Sam!')[:12]}\\), not the agent's original text\\. Read it with: ftask approved a/mail 2 --text-only$")
+        self.approve("as_written")
+        self.assertRegex(self.said()[0], f"^APPROVED as written \\(sha256 {sha(TEXT)[:12]}\\)\\. Read it with: ftask approved a/mail 2 --text-only$")
+        self.s.set_approval("a/mail", 1, "clear", actor="founder")
+        self.assertEqual(self.said(), [])
+
+    def test_a_task_without_a_key_is_named_by_its_id(self):
+        t = self.add(key=None)
+        self.s.set_approval(t["id"], 1, "as_written", actor="founder")
+        self.assertIn(f"ftask approved {t['id']} 2 --text-only", self.answer_events(t["id"])[-1]["detail"]["chosen"][0])
+
+    def test_undo_works_also_when_the_step_or_a_file_changed_meanwhile(self):
+        """The page asks for what it showed when they decide. To take a yes back nothing may stand in the way."""
+        self.add()
+        self.approve()
+        f = self.tmp / "terms.txt"
+        f.write_text("x")
+        self.s.attach_path("a/mail", str(f))
+        r = self.s.set_approval("a/mail", 1, "clear", actor="founder", seen={"text": "what it said before"}, files=[])
+        self.assertEqual((r["changed"], r["task"]["answers"], self.s.approvals("a/mail")[0]["approved"]), (True, {}, False))
 
 
 class ValidationTests(Base):
@@ -341,6 +374,18 @@ class HttpTests(Base):
         self.sign_in()
         self.assertEqual(self.post({"index": 1, "decision": "as_written"}, token=False)[0], 403)
         self.assertEqual(self.s.get("a/mail")["answers"], {})
+
+    def test_a_press_from_a_page_that_does_not_say_which_files_it_showed(self):
+        self.sign_in()
+        f = self.tmp / "invoice.pdf"
+        f.write_text("first")
+        fid = self.s.attach_path("a/mail", str(f), by="a")["file"]["id"]
+        status, j = self.post({"index": 1, "decision": "as_written"})
+        self.assertEqual((status, self.s.get("a/mail")["answers"]), (400, {}))
+        self.assertIn("reload the board", j["error"])
+        self.assertEqual(self.post({"index": 1, "decision": "as_written", "files": ["x"]})[0], 400)
+        self.assertEqual(self.post({"index": 1, "decision": "as_written", "files": [fid + 1]})[0], 400)
+        self.assertEqual(self.post({"index": 1, "decision": "as_written", "files": [fid]})[0], 200)
 
     def test_a_step_that_was_removed_or_replaced_counts_as_changed(self):
         self.sign_in()
@@ -1029,6 +1074,19 @@ class FileSwapTests(TempDbCase):
         self.s.remove_file(f["id"], actor="a")
         self.assertEqual(self.decision(), "stale")
 
+    def test_the_history_says_which_steps_are_to_be_decided_again(self):
+        updated = lambda: [e for e in self.s.task_events("k") if e["kind"] == "updated"]       # noqa: E731
+        self.attach("another")
+        self.assertEqual(updated(), [], "nothing was decided")
+        self.approve()
+        n = len(updated())
+        self.attach("a third")
+        new = updated()[n:]
+        self.assertEqual([(e["actor"], e["detail"]["approvals_cleared"]) for e in new], [("a", [1])])
+        self.assertIn("to be decided again: step 1", cli._detail(new[0]))
+        self.attach("a fourth")
+        self.assertEqual(len(updated()), n + 1, "it was to be decided again already")
+
     def test_their_own_version_is_kept_and_not_approved(self):
         self.s.set_approval("k", 0, "changed", "Hello Sam")
         self.attach("another")
@@ -1036,6 +1094,30 @@ class FileSwapTests(TempDbCase):
         self.assertEqual((a["decision"], a["why"], a["words"], a["same"]), ("stale", "file", "Hello Sam", True))
         info = self.s.approvals("k")[0]
         self.assertEqual((info["approved"], info["ready"], info["text"]), (False, False, None))
+
+    def test_another_version_put_on_another_step_counts_too(self):
+        self.approve()
+        self.f.write_text("another")                  # nothing lies on that step yet, so nothing is replaced there
+        self.s.attach_path("k", str(self.f), step_index=0, by="a")
+        self.assertEqual((self.decision(), len(self.s.get("k")["files"])), ("stale", 2))
+
+    def test_the_same_file_on_another_step_does_not_but_the_next_version_does(self):
+        self.approve()
+        self.f.write_text("first")
+        self.s.attach_path("k", str(self.f), step_index=0, by="a")
+        self.assertEqual(self.decision(), "as_written", "the same file, shown at another place")
+        self.f.write_text("another")
+        self.s.attach_path("k", str(self.f), step_index=0, by="a")
+        self.assertEqual(self.decision(), "stale")
+        self.approve()
+        self.f.write_text("a third")
+        self.s.attach_path("k", str(self.f), by="a")
+        self.assertEqual(self.decision(), "stale")
+        self.approve()
+        other = self.tmp / "extra.pdf"
+        other.write_text("extra")
+        self.s.attach_path("k", str(other), by="a")
+        self.assertEqual(self.decision(), "as_written", "an extra file")
 
     def test_on_a_done_task_it_is_refused_until_the_task_is_open_again(self):
         self.approve()

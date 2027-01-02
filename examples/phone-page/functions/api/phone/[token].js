@@ -6,10 +6,12 @@
 // it has it (DELETE). Only the board can: <token> is the start of the SHA-256 of a secret that never leaves it, and it sends that.
 //
 // What is kept: that address, what kind of device it is and a random number for this try, until the board has fetched it and for half an hour at most: it can be
-// fetched for KEEP seconds, and what is older is deleted every five minutes by the worker in sweep/ (and here, whenever a phone posts).
+// fetched for KEEP seconds, and what is older is deleted every five minutes by the worker in sweep/ (and here, once a minute while phones post).
 // Nothing can be sent to the address from here: the alert service takes a message only when it is signed with the board's key, and
 // that key is on the board's computer alone.
 // The network address of whoever posts is used only inside a hash that counts tries in this hour; it is never stored.
+// A network that has used up its tries costs one look at its own count, and then nothing in the
+// running copy of this function that saw it: the rest of the database work comes after the limit. Each copy counts all the waiting addresses once a minute.
 
 const SERVICES = /^(fcm\.googleapis\.com|([a-z0-9-]+\.)*push\.services\.mozilla\.com|([a-z0-9-]+\.)*push\.apple\.com|([a-z0-9-]+\.)+notify\.windows\.com)$/;
 const KINDS = ["android", "iphone", "ipad", "computer"];
@@ -17,7 +19,13 @@ const TOKEN = /^[A-Za-z0-9_-]{32}$/;
 const KEEP = 1500;      // seconds an address waits for its board: with the sweep every five minutes, gone within half an hour
 const MOST_BYTES = 2048;
 const TRIES = 30;       // addresses one network may leave in an hour
-const MOST = 20000;     // addresses waiting at once, all in all: more than that is not real use
+const MOST = 20000;     // addresses waiting at once, all in all, or a few more (see `waiting`): more than that is not real use
+
+// Networks refused in this hour, as this copy of the function has seen them: they are answered without asking the database.
+let refused = new Set(), refusedIn = 0;
+const REMEMBER = 10000;
+// How many addresses wait, all in all: counting reads every one of them, so each copy counts once a minute and adds its own in between.
+let waiting = 0, countAgain = 0;
 
 const none = (status) => new Response(null, { status, headers: { "cache-control": "no-store" } });
 
@@ -50,6 +58,14 @@ async function small(request, most) {
   try { return new TextDecoder("utf-8", { fatal: true }).decode(all); } catch { return ""; }
 }
 
+// Whose tries are counted together. An IPv6 customer has at least 2^64 addresses of their own (a /64), so there it is the first half that counts.
+function network(ip) {
+  if (!ip.includes(":") || ip.includes(".")) return ip;
+  const [start, end] = ip.toLowerCase().split("::"), a = start ? start.split(":") : [], b = end ? end.split(":") : [];
+  const all = end === undefined ? a : [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill("0"), ...b];
+  return all.slice(0, 4).map((part) => part.replace(/^0+(?=.)/, "")).join(":") + "::/64";
+}
+
 export function address(endpoint) {
   let u = null;
   try { u = typeof endpoint === "string" && endpoint.length <= 1500 && /^[!-~]+$/.test(endpoint) ? new URL(endpoint) : null; } catch { /* stays null */ }
@@ -72,16 +88,30 @@ export async function onRequestPost({ request, env, params }) {
     n: crypto.randomUUID() });      // new each time: how the board tells another press of the button from what it has refused
 
   const hour = Math.floor(now / 3600);
-  const who = await sha("phone|" + hour + "|" + (request.headers.get("cf-connecting-ip") || ""));
+  const who = await sha("phone|" + hour + "|" + network(request.headers.get("cf-connecting-ip") || ""));
+  if (refusedIn !== hour) { refused = new Set(); refusedIn = hour; }
+  if (refused.has(who)) return none(429);
   const db = env.PAIR;
-  const [, , tried, waiting] = await db.batch([
-    db.prepare("DELETE FROM phone WHERE until <= ?").bind(now),
-    db.prepare("DELETE FROM phone_rate WHERE until <= ?").bind(now),
-    db.prepare("INSERT INTO phone_rate (who, n, until) VALUES (?, 1, ?) ON CONFLICT (who) DO UPDATE SET n = n + 1 RETURNING n").bind(who, (hour + 1) * 3600),
-    db.prepare("SELECT COUNT(*) AS n FROM phone"),
-  ]);
-  if (tried.results[0].n > TRIES) return none(429);
-  if (waiting.results[0].n >= MOST) return none(503);
+  // counts this try, unless they are used up: then nothing is written and no row comes back
+  const tried = await db.prepare("INSERT INTO phone_rate (who, n, until) VALUES (?, 1, ?) ON CONFLICT (who) DO UPDATE SET n = n + 1 WHERE n < ? RETURNING n")
+    .bind(who, (hour + 1) * 3600, TRIES).all();
+  if (!tried.results.length) {
+    if (refused.size < REMEMBER) refused.add(who);
+    return none(429);
+  }
+  if (now >= countAgain) {
+    countAgain = now + 60;      // before the answer is there: many at once count once
+    try {
+      const [, , all] = await db.batch([
+        db.prepare("DELETE FROM phone WHERE until <= ?").bind(now),
+        db.prepare("DELETE FROM phone_rate WHERE until <= ?").bind(now),
+        db.prepare("SELECT COUNT(*) AS n FROM phone"),
+      ]);
+      waiting = all.results[0].n;
+    } catch (e) { countAgain = 0; throw e; }
+  }
+  if (waiting >= MOST) return none(503);
+  waiting++;
   // the newest try counts: a phone whose first address the board could not use presses the button again
   await db.prepare("INSERT INTO phone (token, body, until) VALUES (?, ?, ?) ON CONFLICT (token) DO UPDATE SET body = excluded.body, until = excluded.until")
     .bind(token, body, now + KEEP).run();

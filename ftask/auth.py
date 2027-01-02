@@ -7,13 +7,13 @@ answer, tick, note, upload or done.
 What is stored: a scrypt hash of the passphrase in a 0600 file (never the passphrase, never a token). What a session
 is: two tokens. The SESSION token is what may change things: the page keeps it in localStorage, so every tab of that
 browser is signed in, also after a reload or when the board is opened again later (a deliberate trade: browsers write it to
-disk, so a same-user process could read it there), and sends it in an `X-Ftask-Session` header. The COOKIE token is a
+disk, so a same-user process could read it there), and sends it in an `X-Ftask-Session` header. The LINK token is a
 different value, made from the session token and never the other way round, only for reads a page cannot add a header to
-(links, downloads, /x/ pages): a cookie on `localhost` is sent to every port of that name, so another local server the browser
-opens could get it, and that must not let it write. The cookie token is never accepted as the session token, and the form
+(links, downloads, /x/ pages): the board's service worker adds it (links.py). It is no cookie: a cookie on `localhost` is sent to
+every port of that name, so another local server the browser opens could get it and replay it. The link token is never accepted as the session token, and the form
 token a plugin or Ask form needs is handed out only for the session token (server.py `/api/form-token`). Changing the
 passphrase (or removing its file) ends every session: each one remembers which version of the file it was made under
-(`generation`). Both expire after SESSION_TTL without use; each use of the session token extends them (a read by cookie does not).
+(`generation`). Both expire after SESSION_TTL without use; each use of the session token extends them (a read by link does not).
 
 The served board keeps its sessions in a 0600 file beside the database (`sessions_path`), so a restart signs nobody out. It
 holds SHA-256 hashes of the tokens, which open nothing. Whoever can write that file could add a session of their own, as they
@@ -100,6 +100,15 @@ def generation():
     return s.st_ino, s.st_mtime_ns, s.st_size
 
 
+def no_scrypt() -> str:
+    """Why this Python cannot keep or check a passphrase; '' when it can. The Python 3.9 that Apple ships with its developer tools has no scrypt."""
+    if getattr(hashlib, "scrypt", None):
+        return ""
+    return (f"this Python ({sys.executable}, {sys.version.split()[0]}) cannot check a passphrase: it was built without scrypt, as Apple's own is. "
+            "Install ftask with another one: `uv tool install --force --python 3.13 ftask` (uv fetches it if you have none), "
+            "or pipx from Homebrew. Your tasks stay")
+
+
 def _hash(passphrase: str, salt: bytes, params: dict) -> bytes:
     return hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=params["n"], r=params["r"], p=params["p"],
                           maxmem=128 * 1024 * 1024, dklen=32)
@@ -177,6 +186,9 @@ def set_passphrase_interactive() -> int:
         print("ftask: refusing to set the human passphrase without a terminal; run this yourself in your own shell",
               file=sys.stderr)
         return 2
+    if no_scrypt():                                # before they type anything
+        print(f"ftask: {no_scrypt()}", file=sys.stderr)
+        return 1
     current = None
     changing = configured()
     if changing:
@@ -219,7 +231,7 @@ def _plain(generation):
 
 
 class Sessions:
-    """Human sessions (a session token for changes and a separate cookie token for reads) plus a failure throttle for the
+    """Human sessions (a session token for changes and a separate link token for reads) plus a failure throttle for the
     login route, per client address. Kept in memory, and in `path` when there is one. Thread-safe."""
 
     def __init__(self, ttl=SESSION_TTL, max_failures=LOGIN_MAX_FAILURES, window=LOGIN_WINDOW, clock=None,
@@ -230,7 +242,7 @@ class Sessions:
         self.clock = clock or (time.time if path else time.monotonic)     # a time in the file must mean the same after a restart
         self.tick = clock or time.monotonic      # for the sign-in locks: a computer clock that jumps must not lengthen one
         self.max_lock, self.global_failures = max_lock, global_failures
-        self._rows: dict[str, dict] = {}         # hash of a session token -> {"cookie": hash, "until": expiry, "under": version}
+        self._rows: dict[str, dict] = {}         # hash of a session token -> {"link": hash, "until": expiry, "under": version}
         self._saved: dict[str, float] = {}       # hash of a session token -> the expiry the file has
         self._failures: dict[str, list] = {}     # address -> times of attempts not yet cleared by a success
         self._locked: dict[str, tuple] = {}      # address -> (locked until, lock length)
@@ -245,8 +257,10 @@ class Sessions:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             for k, r in data["sessions"].items():
                 until = min(float(r["until"]), now + self.ttl)       # a clock that was put back lengthens nothing
-                if until > now and isinstance(r["cookie"], str):
-                    self._rows[k] = {"cookie": r["cookie"], "until": until, "under": r["under"]}
+                # a session saved by 0.7 or older has the hash of its cookie instead: it stays signed in, its cookie opens nothing
+                # any more, and it gets its link token at the page's next request (valid)
+                if until > now and isinstance(r.get("link", ""), str):
+                    self._rows[k] = {"link": r.get("link", ""), "until": until, "under": r["under"]}
         except FileNotFoundError:
             return
         except Exception as e:      # whatever is in it, the board starts
@@ -308,11 +322,11 @@ class Sessions:
             return True
 
     @staticmethod
-    def _cookie(token) -> str:
-        return hmac.new(token.encode("utf-8", "surrogatepass"), b"cookie", hashlib.sha256).hexdigest()
+    def _link(token) -> str:
+        return hmac.new(token.encode("utf-8", "surrogatepass"), b"link", hashlib.sha256).hexdigest()
 
     def create(self, addr: str = "", under=...) -> str:
-        """A new session; returns the session token (cookie_for gives its cookie token). `under` is the passphrase's generation read
+        """A new session; returns the session token (link_for gives its link token). `under` is the passphrase's generation read
         BEFORE it was checked, so a change in between ends this session too."""
         token = secrets.token_urlsafe(32)
         under = self.generation() if under is ... else under
@@ -320,7 +334,7 @@ class Sessions:
             now = self.clock()
             for k in [k for k, r in self._rows.items() if r["until"] <= now]:
                 del self._rows[k]
-            self._rows[_sha(token)] = {"cookie": _sha(self._cookie(token)), "until": now + self.ttl, "under": _plain(under)}
+            self._rows[_sha(token)] = {"link": _sha(self._link(token)), "until": now + self.ttl, "under": _plain(under)}
             self._failures.pop(addr, None)
             self._locked.pop(addr, None)
             self._save()
@@ -339,12 +353,12 @@ class Sessions:
         row["until"] = min(row["until"], self.clock() + self.ttl)       # a clock that was put back lengthens nothing
         return True
 
-    def _by_cookie(self, cookie):
-        h = _sha(cookie) if cookie else None
-        return next((k for k, r in self._rows.items() if r["cookie"] == h), None) if h else None
+    def _by_link(self, link):
+        h = _sha(link) if link else None
+        return next((k for k, r in self._rows.items() if r["link"] == h), None) if h else None
 
     def valid(self, token: str) -> bool:
-        """Is this a live SESSION token (never a cookie token)?"""
+        """Is this a live SESSION token (never a link token)?"""
         if not token:
             return False
         key = _sha(token)
@@ -352,33 +366,36 @@ class Sessions:
             if not self._live(key):
                 return False
             until = self._rows[key]["until"] = self.clock() + self.ttl      # idle timeout: use keeps the session alive
-            if self.path and until - self._saved.get(key, 0) > SAVE_EVERY:
+            fresh = not self._rows[key]["link"]
+            if fresh:
+                self._rows[key]["link"] = _sha(self._link(token))
+            if self.path and (fresh or until - self._saved.get(key, 0) > SAVE_EVERY):
                 self._save()
             return True
 
-    def valid_cookie(self, cookie: str) -> bool:
-        """Is this the live COOKIE token of a session? Reads only, and a read by cookie does not extend the session (only the
+    def valid_link(self, link: str) -> bool:
+        """Is this the live LINK token of a session? Reads only, and a read by link does not extend the session (only the
         signed-in page, with the session token, keeps it alive)."""
         with self._lock:
-            return self._live(self._by_cookie(cookie))
+            return self._live(self._by_link(link))
 
-    def live_cookies(self, cookies) -> list:
-        """Those of `cookies` that are the live COOKIE token of a session: one look at the sessions, however many are sent."""
-        sent = {_sha(c): c for c in cookies}
+    def known(self, token: str, link: str = "", key: str = "") -> bool:
+        """Does the session token, the link token or the key (key_for) belong to a live session? Only looks: unlike valid(), it never extends one."""
         with self._lock:
-            keys = {r["cookie"]: k for k, r in self._rows.items()} if sent else {}
-            return [c for h, c in sent.items() if h in keys and self._live(keys[h])]
+            return bool(token and self._live(_sha(token))) or self._live(self._by_link(link)) or self._live(key)
 
-    def known(self, token: str, *cookies: str) -> bool:
-        """Does the session token or any of the cookie tokens belong to a live session? Only looks: unlike valid(), it never extends one."""
+    def link_for(self, token: str) -> str:
+        """The link token of a live session token, else ''."""
+        return self._link(token) if self.valid(token) else ""
+
+    def key_for(self, token: str) -> str:
+        """The name a live session goes by inside this server (its hash, which opens nothing), else ''. Form tokens are made for it."""
+        return _sha(token) if self.valid(token) else ""
+
+    def keys(self) -> list:
+        """The key of every live session (server._form_owner)."""
         with self._lock:
-            if token and self._live(_sha(token)):
-                return True
-        return bool(self.live_cookies(cookies))
-
-    def cookie_for(self, token: str) -> str:
-        """The cookie token of a live session token, else ''."""
-        return self._cookie(token) if self.valid(token) else ""
+            return [k for k in list(self._rows) if self._live(k)]
 
     def revoke(self, token: str) -> None:
         with self._lock:

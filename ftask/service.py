@@ -14,8 +14,8 @@ import sys
 import time
 from pathlib import Path
 
-from . import osdep, paths
-from .store import FtaskError, ValidationError
+from . import auth, osdep, paths
+from .store import FtaskError, ValidationError, default_db_path
 
 UNIT_NAME = "ftask.service"
 LAUNCHD_LABEL = "ftask.serve"
@@ -186,7 +186,7 @@ def _start_background():
 def _install_windows(host, port, print_only, start, allow_hosts) -> int:
     entry = subprocess.list2cmdline(background_argv())
     conf = {"serve": serve_argv(host, port, allow_hosts)[len(ftask_argv()):],
-            "db": os.path.abspath(paths.default_db_path())}
+            "db": os.path.abspath(default_db_path())}
     if print_only:
         print(f"# would write {_settings_file()}\n{json.dumps(conf)}\n# would add the start-up entry HKEY_CURRENT_USER\\{RUN_KEY}\\{RUN_NAME}\n{entry}")
         return 0
@@ -321,8 +321,11 @@ def _wait_until_up(host: str, port: int, log: str, alive=lambda: True) -> None:
 
 
 def install(manager: str, host: str, port: int, print_only: bool, start: bool, allow_hosts=()) -> int:
+    if auth.no_scrypt() and not print_only:     # before the running board is stopped for one that cannot start
+        raise FtaskError(auth.no_scrypt())
     if manager == "windows":
         return _install_windows(host, port, print_only, start, allow_hosts)
+    default_db_path()       # refuses a wrong name for FTASK_DB, which the service would not get either
     env = {"FTASK_DB": os.environ["FTASK_DB"]} if os.environ.get("FTASK_DB") else {}
     argv = serve_argv(host, port, allow_hosts)
     text = render_systemd(argv, env) if manager == "systemd" else render_launchd(argv, env)

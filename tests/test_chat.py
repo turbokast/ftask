@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from helpers import ROOT, TempDbCase, eventually
-from ftask import hooks, server
+from ftask import ask, hooks, redact, server
 from ftask import store as st
 from ftask.redact import MASK
 
@@ -34,6 +34,51 @@ class ChatStoreTests(TempDbCase):
             self.s.add_message(KEY, "x" * (st.LIMITS["message"] + 1), actor="founder")
         r = self.s.add_message(KEY, "x" * st.LIMITS["message"], actor="founder")
         self.assertEqual(len(r["task"]["thread"]), 1)
+
+    def test_a_message_sent_again_with_its_mark_is_stored_once(self):
+        mark = "a" * 32
+        first = self.s.add_message(KEY, "yes", once=mark)
+        again = self.s.add_message(KEY, "yes", once=mark)
+        self.assertEqual((again["seq"], len(again["task"]["thread"])), (first["seq"], 1))
+        self.s.add_message(KEY, "no", once=mark)              # other words are never swallowed
+        self.s.add_message(KEY, "yes", once="b" * 32)
+        self.s.add_message(KEY, "yes")
+        self.assertEqual([m["text"] for m in self.s.get(KEY)["thread"]], ["yes", "no", "yes", "yes"])
+
+    def test_a_message_that_arrived_before_its_chat_moved_is_not_refused_when_sent_again(self):
+        first = self.s.add_message(KEY, "yes", once="a" * 32)
+        ask.from_task(self.s, KEY, "%012x" % 1)
+        self.assertEqual(self.s.add_message(KEY, "yes", once="a" * 32)["seq"], first["seq"])
+        with self.assertRaises(st.ChatMoved):
+            self.s.add_message(KEY, "no", once="a" * 32)
+
+    def test_words_that_moved_with_the_chat_are_not_stored_again_when_sent_with_their_mark(self):
+        self.s.add_message(KEY, "is it right")
+        a = ask.from_task(self.s, KEY, "%012x" % 1, "and Sam", once="a" * 32)["ask"]
+        self.assertEqual(redact.mask_payload(self.s.get(KEY))["moved_to"]["once"], "a" * 32)     # how the page knows that they went along
+        for reopened in (False, True):
+            if reopened:
+                self.s.set_status(KEY, "open", actor="founder")
+            self.s.add_message(KEY, "and Sam", once="a" * 32)
+            self.assertEqual([m["text"] for i in (KEY, a) for m in self.s.get(i)["thread"]], ["is it right", "is it right", "and Sam"])
+        self.s.add_message(KEY, "and Bob", once="a" * 32)
+        self.assertEqual(self.s.get(KEY)["thread"][-1]["text"], "and Bob")
+
+    def test_words_that_moved_to_an_ask_they_cancelled_are_stored_on_the_task_when_sent_again(self):
+        self.s.add_message(KEY, "is it right")
+        a = ask.from_task(self.s, KEY, "%012x" % 1, "and Sam", once="a" * 32)["ask"]
+        self.s.set_status(a, "cancelled", actor="founder")
+        self.s.add_message(KEY, "and Sam", once="a" * 32)
+        self.assertEqual([m["text"] for m in self.s.get(KEY)["thread"]], ["is it right", "and Sam"])
+
+    def test_the_mark_and_not_the_words_say_whether_a_message_moves_with_the_chat(self):
+        self.s.add_message(KEY, "yes", once="a" * 32)
+        said = lambda n, once: [m["text"] for m in self.s.get(ask.from_task(self.s, KEY, "%012x" % n, "yes", once=once)["ask"])["thread"]]
+        self.assertEqual(said(1, "a" * 32), ["yes"])                                          # it had arrived
+        self.s.set_status(KEY, "open", actor="founder")
+        self.s.add_message(KEY, "yes", once="c" * 32)
+        self.assertEqual(said(2, "b" * 32), ["yes", "yes"])                                   # a new one with the same words
+        self.assertEqual([m.get("once") for m in redact.mask_payload(self.s.get(KEY))["thread"]], ["a" * 32, "c" * 32])
 
     def test_reply_refuses_the_founder_actor(self):
         with self.assertRaises(st.ValidationError):

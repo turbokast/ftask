@@ -472,6 +472,32 @@ class NewsTests(PhoneCase):
         self.card("d", steps=[q, q, "Then file it away", "And tell me"])
         self.assertEqual(self.told(), 1, "now the answer went, and both are open")
 
+    def test_a_changed_file_that_ends_an_approval_is_news(self):
+        self.on()
+        path = self.tmp / "quote.pdf"
+        def attach(text):
+            path.write_text(text)
+            return self.store.attach_path("k", str(path), by="a/b")["file"]["id"]
+        self.card(steps=[{"text": "Approve", "value": "Dear Ann", "approve": True}])
+        attach("one")
+        self.assertEqual(self.told(), 1)
+        attach("two")
+        self.assertEqual(self.told(), 0, "nothing was decided yet: the card asks what it asked")
+        self.store.set_approval("k", 0, "as_written")
+        attach("two")
+        self.assertEqual(self.told(), 0, "the same file again: the approval stands")
+        attach("three")
+        self.assertEqual(self.store.get("k")["answers"][0]["decision"], "stale")
+        self.assertEqual(self.told(), 1, "another file in its place: they are asked again")
+        attach("four")
+        self.assertEqual(self.told(), 0, "it was to be decided again already")
+        self.store.set_approval("k", 0, "as_written")
+        self.store.remove_file(self.store.get("k")["files"][0]["id"], actor="a/b")
+        self.assertEqual(self.store.get("k")["answers"][0]["decision"], "stale")
+        self.assertEqual(self.told(), 1, "the file taken away: they are asked again")
+        self.assertEqual([(e["actor"], e["detail"]["approvals_cleared"]) for e in self.store.task_events("k") if e["kind"] == "updated"],
+                         [("a/b", [1])] * 2)
+
     def test_another_file_asked_for_is_news(self):
         self.on()
         up = lambda label, accept=None: [{"text": "Send the file", "upload": True, "label": label, **({"accept": accept} if accept else {})}]      # noqa: E731

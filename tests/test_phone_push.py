@@ -700,6 +700,17 @@ class TellTests(PushCase):
             head, claims, signature = token.split(".")
             self.assertTrue(push.verify(push.public(key), (head + "." + claims).encode(), push.unb64(signature)))
 
+    def test_a_save_of_the_page_that_changed_nothing_does_not_hush_a_new_task(self):
+        """Tried again by itself, perhaps with nobody there (store.set_note): not something they did since."""
+        self.connect()
+        self.p.act("set", {"what": "all", "quiet": False})
+        self.card("k")
+        self.store.set_note("k", "", actor="founder", base="", sent=["Ring Sam"], once="cd" * 16, over=["ab" * 16])
+        self.assertEqual(self.told(), 1)
+        self.card("two")
+        self.store.set_note("two", "Ring Sam", actor="founder")
+        self.assertEqual(self.told(), 0)
+
     def test_a_phone_that_is_gone_leaves_the_file_and_the_others_are_told(self):
         self.connect(FCM + "a")
         b = self.connect(FCM + "b")

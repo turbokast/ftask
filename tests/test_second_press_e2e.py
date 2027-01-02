@@ -7,6 +7,7 @@ from ftask import auth
 from test_board_page_e2e import CardCase
 
 TITLE = "(document.querySelector('.card h3') || {}).textContent"
+NEXT = TITLE + ".includes('The next one')"
 TOAST = "(t => t.hidden ? '' : t.textContent)(document.getElementById('toast'))"
 CONN = "document.getElementById('conn').textContent"
 DIALOG = "!!document.getElementById('signin') && document.getElementById('signin').open"
@@ -31,6 +32,102 @@ class HurriedTests(CardCase):
         self.assertEqual([self.status(self.KEY), self.status("t/next")], ["done", "open"])
         self.press(self.button("Mark done"))                 # a press they mean works
         helpers.eventually(lambda: self.status("t/next") == "done")
+
+    def at(self, el):
+        return self.js("(() => { const e = %s; e.scrollIntoView({block: 'nearest'}); const r = e.getBoundingClientRect(); "
+                       "return [r.left + r.width / 2, r.top + r.height / 2]; })()" % el)
+
+    def click_twice(self, el, gap):
+        """Both presses at the same place on the screen, whatever is there by the second one."""
+        x, y = self.at(el)
+        for wait in (gap, 1):
+            for kind in ("mousePressed", "mouseReleased"):
+                self.tab.call("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", clickCount=1)
+            time.sleep(wait)
+
+    def test_a_double_click_closes_one_task(self):
+        self.two()
+        self.make(key="t/third", title="The third one", priority=300)
+        for size in ((1280, 900), (390, 844)):
+            for gap in (0.1, 0.2, 0.3):
+                with self.subTest(size=size, gap=gap):
+                    self.open(self.KEY, size=size)
+                    self.click_twice(self.button("Mark done"), gap)
+                    self.assertEqual([self.status(k) for k in (self.KEY, "t/next", "t/third")], ["done", "open", "open"])
+                    self.store.set_status(self.KEY, "open", actor="founder")
+
+    def test_nor_does_it_approve_a_text_or_pick_an_answer_on_the_next_one(self):
+        """Whatever button of the next card is under their finger: here the second press goes straight to it."""
+        self.two([{"text": "Approve this email", "value": "Hello Sam", "approve": True}, {"text": "When?", "choices": ["Friday", "Monday"]}])
+        for words in ("Approve as written", "Friday"):
+            with self.subTest(words):
+                self.open(self.KEY)
+                self.press(self.button("Mark done"))
+                self.until(self.tab, NEXT)
+                self.press(self.button(words))
+                time.sleep(1)
+                self.assertFalse(self.store.get("t/next")["answers"])
+                self.store.set_status(self.KEY, "open", actor="founder")
+        self.press(self.button("Friday"))                    # a press they mean works
+        helpers.eventually(lambda: self.store.get("t/next")["answers"])
+
+    def test_nor_does_a_second_press_of_reopen_or_move_to_to_do_bring_the_next_one_back(self):
+        self.two()
+        for view, words, status, more in (("done", "Reopen", "done", {}), ("waiting", "Move to To do", "waiting", {"waiting_on": "a reply"})):
+            with self.subTest(words):
+                for key in (self.KEY, "t/next"):
+                    self.store.set_status(key, status, actor="founder", **more)
+                self.open(self.KEY)
+                self.until(self.tab, "location.hash.includes('view=%s')" % view)
+                self.press(self.button(words))
+                self.until(self.tab, NEXT)
+                self.press(self.button(words))
+                time.sleep(1)
+                self.assertEqual([self.status(self.KEY), self.status("t/next")], ["open", status])
+                self.press(self.button(words))               # a press they mean works
+                helpers.eventually(lambda: self.status("t/next") == "open")
+
+    def test_a_press_on_a_card_they_went_to_themselves_works_at_once(self):
+        self.two()
+        self.open(self.KEY)
+        self.press("[...document.querySelectorAll('#pg-prev, #pg-next')].find(b => !b.disabled)")
+        self.until(self.tab, NEXT)
+        self.press(self.button("Mark done"))
+        helpers.eventually(lambda: self.status("t/next") == "done")
+        self.assertEqual(self.status(self.KEY), "open")
+
+    def test_a_press_on_a_card_they_went_to_after_a_done_works_at_once(self):
+        """The one that came by itself is not the one they press on: they went on from it."""
+        self.two()
+        self.make(key="t/third", title="The third one", priority=300)
+        self.open(self.KEY)
+        self.press(self.button("Mark done"))
+        self.until(self.tab, "!(%s).includes('The card')" % TITLE)
+        came, other, word = ("t/next", "t/third", "third") if self.js(NEXT) else ("t/third", "t/next", "next")
+        # in the page itself, so that both presses are well inside the 0.7 s
+        self.js("[...document.querySelectorAll('#pg-prev, #pg-next')].find(b => !b.disabled).click(); true")
+        self.until(self.tab, TITLE + ".includes('%s')" % word)
+        self.press(self.button("Mark done"))
+        helpers.eventually(lambda: self.status(other) == "done")
+        self.assertEqual(self.status(came), "open")
+
+    def test_a_second_press_after_go_to_the_next_task_closes_nothing(self):
+        """An agent closed the open task while they were writing: its card stays, with that button where the next one has Mark done."""
+        self.two()
+        for gap in (0, 0.2):
+            with self.subTest(gap):
+                self.open(self.KEY)
+                self.type_in(".chat textarea", "x")
+                self.store.set_status(self.KEY, "done", actor="agent")
+                self.until(self.tab, "!!%s" % self.button("Go to the next task"))
+                self.js("(c => { c.value = ''; c.dispatchEvent(new Event('input', {bubbles: true})); })(document.querySelector('.chat textarea')); true")
+                self.press(self.button("Go to the next task"))
+                self.until(self.tab, NEXT)
+                time.sleep(gap)
+                self.press(self.button("Mark done"))         # wherever the new card has it
+                time.sleep(1)
+                self.assertEqual(self.status("t/next"), "open")
+                self.store.set_status(self.KEY, "open", actor="founder")
 
     def test_undo_beside_done_opens_it_again(self):
         self.two()

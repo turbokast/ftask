@@ -50,7 +50,7 @@ Local first: one SQLite file, Python standard library only (no dependencies; on 
 ## 60-second quickstart
 
 ```sh
-pipx install ftask            # or: uv tool install ftask
+pipx install ftask            # or: uv tool install --python 3.13 ftask
 ftask passphrase              # in your own terminal: the passphrase (12+ characters) you sign in to the board with
 ftask serve                   # the board, at http://localhost:4747 (leave it running)
 ```
@@ -101,7 +101,7 @@ these examples is for sh: in PowerShell write the command on one line. More, als
 | Read your reply | `ftask notes --since 1d`, `ftask show KEY` |
 | Mark itself blocked on a third party | `--waiting-on "App store review"` |
 | Ask you a question you answer with one tap | `--step "Which day?" --choice "Sunday (recommended)" --choice "Monday"` |
-| Get a text approved word for word, then send only that | `--step "Approve this email" --value "..." --approve --to sam@example.com`, then `ftask approved KEY 1 --text-only` |
+| Get a text approved word for word, then send only that | `--step "Approve this email" --value "..." --approve --to sam@example.com`, then `ftask sending KEY 1 --text-only`, which also keeps other agents from sending it |
 | Answer a message you wrote on a task | `ftask reply KEY "text"` |
 | Say it is working on something you asked for, so no other agent starts it | `ftask take KEY --step "what it is doing"` |
 | Confirm it acted on what you did | `ftask handled KEY "what it did"`; `ftask unhandled` lists what nobody confirmed |
@@ -306,7 +306,8 @@ ftask service uninstall
 | Settings, pointer files, passphrase hash (always in `~/.config/ftask/`) | `~/.config/ftask/` (`$XDG_CONFIG_HOME`) | `~/Library/Application Support/ftask/` | `%APPDATA%\ftask\` |
 | Hooks | `~/.config/ftask/hooks/` | `~/Library/Application Support/ftask/hooks/` | `%APPDATA%\ftask\hooks\` |
 
-`FTASK_DB=/path/tasks.db` (or `--db`) points anywhere else. `ftask path` prints the database path; `ftask backup DEST` takes a
+`FTASK_DB=/path/tasks.db` (or `--db`) points anywhere else; a name that looks like it, such as `FTASK_DATABASE`, is refused
+rather than ignored. `ftask path` prints the database path; `ftask backup DEST` takes a
 consistent copy.
 
 ## Security
@@ -314,11 +315,9 @@ consistent copy.
 The board binds `127.0.0.1` by default, and `::1`, the other address of `localhost`. It shows tasks only after you sign in with
 your passphrase (stored as a scrypt hash in a `0600` file), and every change needs that session: the page keeps it in the browser and sends it in a header. A sign-in
 lasts until 24 hours pass without use, in every tab and over a restart of the board; **Sign out** in the menu ends it in every tab
-(close a file you opened in a tab of its own yourself). An
-HttpOnly, SameSite=Strict cookie with a separate, read-only token keeps links signed in: file downloads, the Ask page and
-plugin pages. Browsers send `localhost` cookies to every port, so a server of somebody else's on this machine that you visit
-could receive it and open those same links (your files and asks) until you sign out; it cannot read the task list or change
-anything. An approval or answer counts only for the text that was on your screen: if an agent changed the step meanwhile, the
+(close a file you opened in a tab of its own yourself). There is no sign-in cookie: browsers send `localhost` cookies to every port, so another
+program on this machine whose page you visit would receive it. Links (file downloads, the Ask page and plugin pages) are signed in by a service worker, a
+small script of the board that your browser keeps for the board's address and port alone. It adds a separate, read-only token to them. An approval or answer counts only for the text that was on your screen: if an agent changed the step meanwhile, the
 board refuses the click and shows you the new text, and a decision you already made is withdrawn when its text, link, recipient
 or subject changes. Form posts on the Ask page need a token the board hands only to the signed-in browser. Five wrong passphrases lock
 the address they came from, longer each time (up to an hour); one guesser on another address cannot lock you out (only a
@@ -332,9 +331,20 @@ create one is an ask you type on the Ask page. `--notify-cmd` and hooks run shel
 
 ### Known limits
 
-* An approval covers the step's words, link, recipient, subject and time, and ends when the agent replaces or removes a file on the task. An agent
+* Files, the Ask page and plugin pages need a browser with service workers, at `http://localhost`, `http://127.0.0.1` or an `https` address with a valid
+  certificate. In some private windows, and at a plain `http://` address of another computer, the board works but those links say that they cannot open.
+  Save a file with its *Download* button: the browser's own *Save link as* may save a sign-in page instead.
+* An approval covers the step's words, link, recipient, subject and time, and ends when the agent replaces or removes a file on the task, also when
+  another version under the same name is put on another step. An agent
   can still add a file after you decided and the approval stays (`ftask show` lists it in the history), because agents also attach things like the sent copy later.
+* A file you gave stays with its step when an agent sends the steps again and only a name in *another* step changes (*For Martin* above it becomes *For Marvin*),
+  and with several steps that say the same, names written below them are not looked at. Look at the files on a task again when its steps have changed.
 * A program running as your own user can read and change the database directly, as said above.
+* Streaming mode (*More*, or Alt+Shift+S) hides what looks like a secret, an address or a number, and a name after words such as "Call" or "Reply to",
+  then also where that task writes the same name again. The saved note is hidden whole. It cannot know every name (a project called "Jane Fraser" can be read): list the ones that must never show, one per line, in `~/.config/ftask/stream-hide.txt`. A picture or video is not loaded
+  until you hold Shift and click it. It is then shown in full, to your viewers too.
+* `ftask import` reads the whole download into memory. What it takes is limited, but a file made to be awkward can still use a few GB while it is
+  read: on Linux the import ends at 4 GB and says so, on macOS and Windows nothing ends it there. Import only a download you made yourself: its answers and approvals count as yours.
 * Keep the database in a folder only you can write to (the default one is). Somebody who can write there can replace the database.
 * **While the board is stopped, another user of the same computer can pretend to be it**, by running a program on its port. A board page
   that is open then, or that you open or reload, hands over your sign-in, or the false page asks for your passphrase. With either they can read your

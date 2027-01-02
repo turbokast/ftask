@@ -22,13 +22,14 @@ ftask done ID|KEY [--evidence TEXT]   # agent builds need --evidence
 ftask open|cancel ID|KEY           ftask wait ID|KEY --on TEXT      ftask note ID|KEY TEXT
 
 # the human's answers, approvals and messages
-ftask reply ID|KEY TEXT            # answer the human's message; shows in the task's thread
+ftask reply ID|KEY TEXT            # answer the human's message; shows in the task's thread (what looks like a key or token is refused, as in a note)
 ftask take ID|KEY [--step TEXT]    # say you are working on it, and on what; refused while another agent is
 ftask handled ID|KEY TEXT          # confirm you acted on a close or a message, and say what you did
 ftask unhandled [--since ..] [--older-than ..] [--json]   # closes and messages nobody has confirmed
 ftask approved ID|KEY [N] [--text-only] [--json]           # the approved text (exit 1 if refused or undecided)
 ftask ready [--json]               # approved texts across all tasks whose time has come, not yet used
-ftask used ID|KEY N [--note TEXT]  # you sent it: `ready` stops listing it
+ftask sending ID|KEY N [--text-only] [--claim CODE] [--release] [--minutes M] [--json]   # straight before you send: exit 0 it is yours, else do not send (stderr says why)
+ftask used ID|KEY N [--claim CODE] [--note TEXT]  # you sent it: `ready` stops listing it
 
 # files
 ftask attach ID|KEY PATH [--step N] [--label TEXT]   # copy a file in for the human (Download + full path in the UI)
@@ -58,10 +59,14 @@ ftask service install|uninstall|status [--allow-host NAME]... [--print] [--no-st
 ftask mcp          # the board as an MCP server on stdin/stdout, started by the client
 ftask snippet [--append FILE]      # CLAUDE.md / AGENTS.md instructions for agents
 ftask yours [--why TEXT --json JSON|- | --original]   # propose how the board looks and opens; the human decides
+ftask import FILE   # the download of an ftask Cloud board (ftask-export.zip), added to this board
 ftask backup [DEST]   ftask path   ftask --version
 ```
 
-**When an approval stops counting** (the text, link, recipient or a file changed, it may go out earlier than agreed, the step moved, or the task was
+An agent's text to approve, its recipient and its subject are refused when they hold a character that turns the reading order round or takes no room (U+202A to U+202E, U+2066 to U+2069,
+U+200B, U+2060, U+FEFF; in the recipient and the subject also U+200E, U+200F and U+061C), also when a task that was stored with one is sent again. What the human writes is never refused for it.
+
+**When an approval stops counting** (the text, link, recipient or a file changed (a text already marked used stays used: it was sent), it may go out earlier than agreed, the step moved, or the task was
 cancelled), `ftask show --json` has `{"decision": "stale", "was": ..., "at": ...}` in its place, with `"why"`: `time`, `cancelled`, `file` or `moved`; none when the text changed.
 If the human had approved a version of their own, that note keeps it as `words`, with `same` (the original is still the text they wrote it for). **It is
 not approved: never send it.** The board puts it back in the box when `same`, else shows it beside the new text, and asks again. `ftask approved` never prints it.
@@ -71,7 +76,7 @@ either `{"after": N}` (the newest event their page had read then) or `{"seq": N}
 approved for that very text and recipient after they were written, and then marked used, count as sent. Refused in streaming mode.
 
 `ftask --help` and `ftask <command> --help` have examples. Exit codes: 0 ok, 1 error, 2 usage/validation, 3 not found, 6 disk full, 7 wait: the chat moved to an ask, 124 wait timed out,
-4 ambiguous id, 5 database busy. Environment: `FTASK_DB` (database path), `FTASK_BY` (default actor label).
+4 ambiguous id, 5 database busy. Environment: `FTASK_DB` (database path; a wrong name such as `FTASK_DATABASE` is refused with exit 2), `FTASK_BY` (default actor label).
 
 Semantics worth knowing:
 
@@ -80,14 +85,14 @@ Semantics worth knowing:
   (`[{text, value?, link?}]`), `steps_done` (indices), `note` (the human's reply to the agent), `created_by`,
   `created_at`, `updated_at`, `done_at` (when closed: done or cancelled). Timestamps are UTC ISO-8601.
 * **Idempotent upsert**: `add --key K` updates the existing task in place. Only the fields you pass change. Ticked steps
-  and the note are kept unless the *number* of steps changes (then ticks reset). Re-adding identical data is a no-op
+  and the note are kept unless the *number* of steps changes (then ticks reset) or a step's text does (then its tick goes). Files go along with their step. The human's own file stays only while the step asks for the same thing: when a word (other than small ones like *the* or *please*), the value, the link, the options or the sort of file changes, or when several steps say the same and what stands above them no longer tells which is which, it is under *Files* on the task and the step asks again (its tick goes too). Re-adding identical data is a no-op
   (no event, no UI refresh). A done/cancelled task is left exactly as it is
   (fields, steps and files) unless you pass `--reopen`; only a `notice`, which is made already done, can still be corrected.
 * `--step` starts a step; the `--value` / `--link` after it attach to that step. Links must be `http(s)://`, `mailto:`, `tel:` or `sms:`, or a page of the board itself, such as `/x/ask`.
 * Any command accepts an id, a unique id prefix (3+ chars) or the key.
 * `--waiting-on` makes the task `waiting`; clearing it (JSON `"waiting_on": ""`) makes it `open` again.
 * **History**: every change appends an event (`created`, `updated`, `waiting`, `done`, `cancelled`, `reopened`, `note`,
-  `step`, `upload`, `answer`, `message`, `reply`, `handled`, `used`, `claimed`, `released`) with actor (`human` for the web UI; stored as `founder`), timestamp and detail. Agents read it with `ftask events`, or `ftask notes`.
+  `step`, `upload`, `answer`, `message`, `reply`, `handled`, `sending`, `used`, `claimed`, `released`) with actor (`human` for the web UI; stored as `founder`), timestamp and detail. Agents read it with `ftask events`, or `ftask notes`.
 
 ## MCP server
 
@@ -104,7 +109,8 @@ board. It speaks MCP 2026-07-28 and the earlier versions that start with `initia
 | `ftask_news` | what changed lately, and what nobody has confirmed | `ftask notes`, `ftask unhandled` |
 | `ftask_take` | say you are working on something, and on what | `ftask take` |
 | `ftask_reply`, `ftask_handled` | write in the thread; confirm you acted | the same |
-| `ftask_approved`, `ftask_used` | the approved text; record that it was used | the same |
+| `ftask_approved` | read the approved text | `ftask approved` |
+| `ftask_sending`, `ftask_used` | take the send, so that no other agent sends it too; record that it was used | the same |
 | `ftask_attach` | give the human a file | `ftask attach` |
 | `ftask_customise` | propose how the board looks and opens, and its saved lists; the human decides | `ftask yours` |
 | `ftask_close` | `finished` (you did it yourself) or `withdrawn`, with a message in the thread | `ftask done`, `ftask cancel` |
@@ -112,7 +118,7 @@ board. It speaks MCP 2026-07-28 and the earlier versions that start with `initia
 * **Waiting.** `ftask_wait` returns after 25 seconds unless told otherwise (`timeout_seconds`, up to an hour), because some
   clients give up on a tool call after 30 seconds and many after a minute. It then says `timed_out` and gives a cursor to pass as `since` next time, so
   nothing is missed. It sends progress messages to clients that ask for them. A wait does not hold up other calls.
-* **Differences from the CLI.** `key` is required. `ftask_approved` refuses a text already marked used. `notify_cmd` (a shell
+* **Differences from the CLI.** `key` is required. `ftask_approved` refuses a text already marked used, or that an agent is sending. `ftask_sending` also gives the text. `notify_cmd` (a shell
   command), agent-queue fields and agent builds are left to the CLI.
 * **The name on the board** is `FTASK_BY` from the client's settings, else the Claude Code or Codex session, else the folder and
   the client's name. `human` and `founder` are refused.
@@ -128,6 +134,8 @@ created_at, label, direction) and logged as events (`upload`, `attached`, `detac
   do it too: a step or the task may carry `"attach": "/path"` or a list). The UI shows a Download link (served as an
   attachment with its real type) and the full local path with a Copy button, for web forms that need the file picked from
   disk. Attaching the same name again replaces the earlier version in place (same path); identical content is a no-op.
+  With `--step` the file shows at that step, whatever kind it is (on an approve step above the text), also when it comes while
+  the page is open. In streaming mode the files of an approve step are not shown.
 * **Human to agent**: a step with `upload: true` (CLI: `--step ".." --upload --accept "video/*,.csv" --label "Screen
   recording"`) or a task with `upload` (the same flags before the first `--step`) asks for a file. Every open task also has
   a general Files section. The UI offers a file picker and drag-and-drop (several files, progress bar, Cancel, Remove). The
@@ -315,19 +323,21 @@ Security: it binds `127.0.0.1` by default, and `::1` on the same port, because `
 needs one (header `X-Ftask-Session`), started with the passphrase set by `ftask passphrase` (scrypt hash in a `0600` file;
 a sign-in ends after 24 hours without use, holds for every tab of that browser, and survives a restart: the board keeps SHA-256
 hashes of its sessions in `tasks.db.sessions-PORT.json` beside the database, `0600` (with the address before the port when `--host` is not this machine only). **Sign out** in the menu ends it in every tab of
-that browser, a new passphrase ends it everywhere). The HttpOnly, SameSite=Strict `ftask_session` cookie
-carries a DIFFERENT token that only opens links (`/api/files/N/...`, `/x/` pages, `/api/tasks/ID/go/N`): browsers send
-`localhost` cookies to every port, so another local server could receive it. With it alone nothing can be changed and the task
-list, tasks, events, budget and config answer 401; files and `/x/` pages can be read until you sign out or the session ends. Form posts on `/x/` pages (the Ask page,
-plugins) need the cookie plus a form token, an HMAC with a server secret that is never served; pages carry an empty
+that browser, a new passphrase ends it everywhere). There is no sign-in cookie: browsers send `localhost` cookies to every port, so another local server could
+receive one and use it. Links (`/api/files/N/...`, `/x/` pages, `/api/tasks/ID/go/N`) are opened by the browser itself, which cannot add the session
+header; the board's service worker (`/sw.js`) adds the header `X-Ftask-Link` to exactly those reads. It carries a DIFFERENT token, made from the session. With it alone
+nothing can be changed and the task list, tasks, events, budget and config answer 401. A service worker belongs to one address and port, so no other server
+gets the token. A link that arrives without it (a hard reload, a new browser) gets a small page that hands the worker this browser's sign-in and opens the link again, or
+sends you to the sign-in first. Service workers need `http://localhost`, `http://127.0.0.1` or `https` with a valid certificate. Form posts on `/x/` pages (the Ask page,
+plugins) are signed in by a form token, an HMAC with a server secret that is never served; pages carry an empty
 `_ftoken` field, and the board's one small script adds the token as the form is sent, so it is never in the page. It gets it from
-`GET /api/form-token`, which answers only to the session header. A browser that has the cookie but no session can read the page but shows "not signed in" when you send. Passphrase
+`GET /api/form-token`, which answers only to the session header. A browser that has the link token but no session can read the page but shows "not signed in" when you send. Passphrase
 attempts are limited per client address: after 5 wrong ones in 5 minutes that address is locked, twice as long each time
 it comes back (up to an hour; an address quiet for an hour after its lock starts over), and 100 failures from all addresses
 together pause sign-in for everyone. Programs on the same machine, and everything behind a local proxy such as
-`tailscale serve`, share one address, so they share one lock. Signing out with only the cookie clears the cookie in that
-browser and leaves the session alone; reads by cookie do not extend the session. Only a signed-in request is recorded as the human (stored actor
-`founder`); the CLI refuses `--by founder` and `--by human`. It also rejects foreign `Host` headers (DNS rebinding) unless
+`tailscale serve`, share one address, so they share one lock. The link token signs nobody out, and reads
+with it do not extend the session. Only a signed-in request is recorded as the human (stored actor
+`founder`), and what `ftask import` brings in with your passphrase; the CLI refuses `--by founder` and `--by human`. It also rejects foreign `Host` headers (DNS rebinding) unless
 named with `--allow-host`; on `--host 0.0.0.0` it also accepts IP addresses and this machine's own name, never another name.
 It requires a CSRF token + JSON content type + same-origin `Origin` on every POST, rate-limits
 passphrase attempts and sends a strict CSP. At most 128 connections are open at once (when it is full, idle ones and
@@ -337,15 +347,17 @@ those without the session header give way first), and a client that is not signe
 A link to a plugin page opened from anywhere, also another site, opens once the human is signed in. So `board_page` (GET) must never
 change anything: put every change in `board_post`, behind a form with the token.
 
-JSON API (used by the UI): `GET /api/version`, `GET /api/session`, `GET /api/csrf`, `GET /api/form-token` (session header only), `GET /api/tasks`, `GET /api/tasks/ID`,
+JSON API (used by the UI): `GET /api/version`, `GET /api/session` (with the session header also the link token), `GET /api/csrf`, `GET /api/form-token` (session header only), `GET /api/tasks`, `GET /api/tasks/ID`,
 `GET /api/tasks/ID/go/N` (opens step N's link), `GET /api/events`, `GET /api/config`, `GET /api/budget`,
 `GET /api/yours` and `POST /api/yours` (how the board looks and opens, and an agent's proposal), `GET /api/phone` and `POST /api/phone` (alerts on the phone),
 `GET /api/files/N/download`, `GET /api/files/N/view`, `POST /api/login`, `POST /api/logout`,
 `POST /api/tasks/ID/{step,answer,approve,note,status,copy,message,read}`, `POST /api/tasks/ID/to-ask` (moves the chat to an ask),
 `POST /api/tasks/ID/was-sent` (were these words of theirs approved and then used? Changes nothing), `GET /api/tasks/ID/activity` (who is on it),
-`POST /api/tasks/ID/upload?name=..&step=..` (raw body),
+`POST /api/tasks/ID/upload?name=..&step=..` (raw body) (when another step asks for the same file, also the `mark` that the page sends: the number alone is refused),
+with `message`, `to-ask` and an added `note` a client may send `"once"` (32 hexadecimal characters, new for each message): the same text sent again with it is stored once,
 `POST /api/files/N/remove`; `answer` and `approve` (except `clear`) need `"seen"`: the step's `text`, `value`, `link`, `to`, `subject`, `not_before`
-and `choices` as the page showed them, or `{"rev": ...}` from the masked step in streaming mode. A step that has changed since
+and `choices` as the page showed them, or `{"rev": ...}` from the masked step in streaming mode. `approve` also needs `"files"`, the ids of the agent's files
+the page showed, when the task has any: other files than those, or none named, are refused with 400. A step that has changed since
 answers 409 `StepChanged` and nothing is recorded; the Ask page lives under `/x/ask`. Agents create tasks through the CLI; over HTTP only an ask typed on the Ask page (`/x/ask`) creates one.
 
 ## Optional files
@@ -589,6 +601,24 @@ an ask that no agent has read, taken or answered 20 seconds after you sent it:
 * On Windows an agent installed as a `.cmd` file cannot be given a double quote or any of `& | < > ^ % !`: ftask then says so on the ask and starts nothing.
 * `minutes` (60) is how long one may run; two run at once (when the part of ftask that looks after one is killed outright, that one is not counted until you write on its ask again). Its output is in `agents/` beside the database.
 * Nothing on the board, in a task or in an agent's tools can switch this on or change the command.
+
+## From ftask Cloud to your own computer
+
+On the Cloud board's account page, open *Your data* and press *Download it all*. Then, on your own computer:
+
+```
+ftask import ~/Downloads/ftask-export.zip
+```
+
+It asks for your passphrase, in a terminal: the download holds your answers and approvals, so an agent cannot bring one in for you. (No passphrase yet? Run `ftask passphrase` first.) It can run while the board is open. Tasks, steps, answers, approvals, messages, history and files are added to your board, with their ids, keys and times; what is there already stays as it is. The same file twice
+adds nothing twice, so a later download brings only the tasks that are new (not what changed since in a task that came before). It is all or nothing: a damaged file adds nothing.
+Neither does one that is too big: `tasks.json` and `project-notes.json` may each be 268 MB unpacked, with 20 million brackets and commas (a board of 8,000 tasks with 80,000 events has less than half of that),
+and chats so long that the board would need many seconds to show them are refused too (one chat of 4,000 messages comes in). A very big one takes minutes. Stop it with Ctrl+C and nothing is added, or, in the last moment, all of it.
+Exit 3: done, but a file was not in the download, or is not as it was when it was stored; the names are printed. When it was an agent's file on a task where you had approved or refused a text that is not sent yet, that decision ends, as when an agent changes a file on a board: the step waits for you again,
+and the task's title is printed. A task that is done or cancelled stays so: reopen it before you decide again.
+
+What does not come along: project notes (they are in `project-notes.json` in the download), who is on the board, sign-ins and the agents' keys. A task whose key another task has here comes in without its key, and that is said. On a
+board of several people, what each of them answered stands in the task's note, and each message starts with its writer's name.
 
 ## Backup
 

@@ -3,13 +3,14 @@ In a real headless Chrome. Also whose a task is on air, where the page gets no k
 import json
 import pathlib
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 
 import helpers  # noqa: F401
 from ftask import ask, redact, store as st
-from test_approve_e2e import ApproveUiCase
+from test_approve_e2e import ApproveUiCase, OPENING
 from chromecase import CHROME
 
 NOTE, CHAT = "document.querySelector('.note textarea')", "document.querySelector('.chat textarea')"
@@ -38,6 +39,10 @@ class TypedWordsStayTests(ApproveUiCase):
     def close(self, status="done", key="t/mail", **kw):
         self.store.set_status(key, status, actor="agent", **kw)
         self.until(self.tab, "!!document.querySelector('.left-note')")
+
+    def stand_still(self):
+        """Buttons that something above them has just moved wait a moment; so does he."""
+        self.until(self.tab, "[...document.querySelectorAll('.approve-step .ap-actions button')].filter(b => b.offsetParent && b.textContent === 'Do not send').every(b => !b.disabled)")
 
     def press(self, label):
         self.js("[...document.querySelectorAll('.card .actions button')].find(b => b.offsetParent && b.textContent === %s).click(); true" % json.dumps(label))
@@ -1176,6 +1181,7 @@ class TypedWordsStayTests(ApproveUiCase):
         self.put("Newest", "t/poke")
         self.until(self.tab, self.BESIDE + ".length === 1")
         self.assertEqual(self.box(), ["Typing", ["My version."], []])
+        self.stand_still()
         self.click("Approve my changes")
         self.until(self.tab, "!!document.querySelector('.ap-state button')")
         self.assertEqual((self.decision()["decision"], self.decision()["text"]), ("changed", "Typing"))
@@ -1240,15 +1246,30 @@ class TypedWordsStayTests(ApproveUiCase):
         self.js("location.hash = '#view=todo&task=%s'; true" % self.other["id"])
         self.until(self.tab, TITLE + " === 'Second task'")
 
-    def come_back(self):
-        time.sleep(2.5)                                       # the list is read again meanwhile
+    def seen(self):
+        """The page has read all that happened so far: the task on the screen, changed last, shows its change."""
+        self.marks = getattr(self, "marks", 0) + 1
+        self.put("Second task", "t/two", why="Seen %d." % self.marks)
+        self.until(self.tab, "document.querySelector('.card').textContent.includes('Seen %d.')" % self.marks)
+
+    def come_back(self, saving=False):
+        """Back on the mail once the page has read what happened meanwhile. Come back before that and their edit holds the card as it was.
+        `saving`: a save is still on its way, and until it is answered the page reads nothing."""
+        if not saving:
+            self.seen()
         self.js("location.hash = '#view=todo&task=%s'; true" % self.task["id"])
         self.until(self.tab, TITLE + " === 'Approve the reply' && !!" + EDIT)
         time.sleep(.7)
+        self.notices_answered()
+
+    def notices_answered(self):
+        """A notice is hidden while the board is asked whether its words were sent, for 8 seconds at most."""
+        self.until(self.tab, "![...document.querySelectorAll('.card .step-gone')].some(x => x.hidden)")
 
     def reload_page(self):
         self.js("window.__old = true; location.reload(); true")
-        self.until(self.tab, "!window.__old && document.readyState === 'complete' && !!document.querySelector('.card')")
+        self.until(self.tab, "!window.__old && document.readyState === 'complete' && !!document.querySelector('.card')", timeout=OPENING)
+        self.notices_answered()
 
     def approves(self, words="Mine."):
         self.open_board()
@@ -1344,6 +1365,7 @@ class TypedWordsStayTests(ApproveUiCase):
                 if seen:
                     self.until(self.tab, self.BESIDE + ".length === 1")
                 self.js("document.activeElement.blur(); true")
+                self.stand_still()
                 self.click("Approve my changes")
                 time.sleep(3)
                 self.assertEqual(self.box(), ["Typing", ["My version."], []])
@@ -1461,6 +1483,7 @@ class TypedWordsStayTests(ApproveUiCase):
         self.js("window.__read(); true")
         self.until(self.tab, "!!window.__asked")              # it has read the next mail
         time.sleep(.7)
+        self.stand_still()
         self.click("Approve my changes")
         self.until(self.tab, "!!window.__answered")
         time.sleep(.7)
@@ -1706,13 +1729,12 @@ class TypedWordsStayTests(ApproveUiCase):
         self.until(self.tab, "!!window.__save")
         self.put("Approve the reply", "t/mail", steps=[{**a, "value": "Post A2"}, b])
         self.elsewhere()
-        self.come_back()
+        self.come_back(saving=True)
         self.js("window.__save(); true")
-        time.sleep(2)
         for again in (False, True):                           # True: after a reload
             if again:
                 self.reload_page()
-            self.assertEqual([self.boxes(), self.js(self.GONE)], [["Post A2", "Same words"], ["Same words"]])
+            self.settles(lambda: [self.boxes(), self.js(self.GONE)], [["Post A2", "Same words"], ["Same words"]])
 
     def test_no_notice_says_that_words_they_had_approved_were_not(self):
         self.approves()
@@ -1767,7 +1789,7 @@ class TypedWordsStayTests(ApproveUiCase):
                 self.until(self.tab, "!!window.__save")
                 self.put("Approve the reply", "t/mail", steps=after(a, b, a2))
                 self.elsewhere()
-                self.come_back()
+                self.come_back(saving=True)
                 self.js("window.__save(); true")
                 self.settles(lambda: [self.boxes(), self.js(self.GONE)], [want, ["Same words"]])
 
@@ -1779,6 +1801,7 @@ class TypedWordsStayTests(ApproveUiCase):
             self.write(self.BOX % i, "Same words", focus=False)
         self.put("Approve the reply", "t/mail", steps=[{**x, "to": "y@example.com"} for x in (a, b)])
         for i in (0, 1):
+            self.stand_still()
             self.js(self.CHANGES % (i, "my changes"))
             self.until(self.tab, "document.querySelectorAll('.approve-step')[%d].querySelector('.ap-moved').textContent.includes('Same words')" % i)
         self.until(self.tab, "[...document.querySelectorAll('.approve-step')[0].querySelectorAll('.ap-actions button')].some(b => !b.disabled && /written/.test(b.textContent))")
@@ -1980,13 +2003,12 @@ class TypedWordsStayTests(ApproveUiCase):
         self.until(self.tab, "!!window.__save")
         self.steps_are({**a, "value": "New"}, a, b)
         self.elsewhere()
-        self.come_back()
+        self.come_back(saving=True)
         self.js("window.__save(); true")
-        time.sleep(2.5)
         for again in (False, True):
             if again:
                 self.reload_page()
-            self.assertEqual([self.boxes(), self.js(self.GONE)], [["New", "Mine.", "Post B"], []])
+            self.settles(lambda: [self.boxes(), self.js(self.GONE)], [["New", "Mine.", "Post B"], []])
 
     def test_after_a_late_refusal_a_plain_step_above_does_not_double_the_words(self):
         for stays in (False, True):                           # True: they stay on the card
@@ -2002,14 +2024,13 @@ class TypedWordsStayTests(ApproveUiCase):
                 self.steps_are("Read first", a, b)
                 if not stays:
                     self.elsewhere()
-                    self.come_back()
+                    self.come_back(saving=True)
                 self.js("window.__save(); true")
-                time.sleep(2.5)
+                self.until(self.tab, "/Read first/.test(document.querySelector('.card .steps').textContent)")      # the boxes look right before the answer, too
                 for again in (False, True):
                     if again:
                         self.reload_page()
-                        time.sleep(2)
-                    self.assertEqual([self.boxes(), [x for x in self.js(self.GONE) if x]], [["Mine.", "Post B"], []])
+                    self.settles(lambda: [self.boxes(), [x for x in self.js(self.GONE) if x]], [["Mine.", "Post B"], []])
                     self.assertNotIn("replaced or removed", self.js("document.querySelector('.card').textContent"))
 
     def test_words_approved_before_a_new_link_are_known_as_such(self):
@@ -2063,7 +2084,7 @@ class TypedWordsStayTests(ApproveUiCase):
                 a, b = self.two_posts("Mine.")
                 self.steps_are(*after(a, b))
                 self.elsewhere()
-                self.come_back()
+                self.come_back(saving=True)
                 self.write(self.BOX % 0, "Mine, longer.", focus=False)
                 self.js("window.__save(); true")
                 time.sleep(2.5)
@@ -2084,14 +2105,14 @@ class TypedWordsStayTests(ApproveUiCase):
                     self.steps_are(*after(a, b))
                     if not stays:
                         self.elsewhere()
-                        self.come_back()
+                        self.come_back(saving=True)
                     self.js("window.__save(); true")
-                    time.sleep(2.5)
+                    if name == "plain":
+                        self.until(self.tab, "/Read first/.test(document.querySelector('.card .steps').textContent)")      # the boxes look right before the answer, too
                     for again in (False, True):
                         if again:
                             self.reload_page()
-                            time.sleep(1.5)
-                        self.assertEqual([self.boxes(), self.js(self.GONE), self.js(self.KEPT)], [["Post B" if x == "W2" and not other else x for x in want], [], []])
+                        self.settles(lambda: [self.boxes(), self.js(self.GONE), self.js(self.KEPT)], [["Post B" if x == "W2" and not other else x for x in want], [], []])
                         self.assertNotIn("replaced or removed", self.js("document.querySelector('.card').textContent"))
 
     def test_they_keep_their_place_when_the_card_is_drawn_again_for_a_moved_post(self):
@@ -2125,6 +2146,1147 @@ class TypedWordsStayTests(ApproveUiCase):
         self.notices(2)
         self.reload_page()
         self.notices(2)
+
+    def test_a_half_written_note_or_message_comes_along_with_a_post_that_moved(self):
+        for box in (".note textarea", ".chat textarea"):
+            with self.subTest(box):
+                a, b = self.two_posts("W1", "W2")
+                at = "document.querySelector('.card %s')" % box
+                self.write(at, "Half a thought", focus=False)
+                self.steps_are({**a, "value": "New"}, a, b)
+                self.js("window.__save(); true")
+                self.until(self.tab, "document.querySelectorAll('.approve-step').length === 3")
+                time.sleep(1)
+                self.assertEqual([self.boxes(), self.js(self.GONE), self.js(at + ".value")], [["New", "W1", "W2"], [], "Half a thought"])
+                self.write(at, "", focus=False)
+
+    def message_on_its_way_when_a_post_moved(self, fail=None):
+        """The card was drawn again with the message still in its box and Send ready, so a second press sent it twice."""
+        a, b = [{"text": "Approve this post", "approve": True, "value": v} for v in ("Post A", "Post B")]
+        self.steps_are(a, b)
+        self.open_board(ready="document.querySelectorAll('.approve-step').length === 2")
+        for i, w in enumerate(("W1", "W2")):
+            self.write(self.BOX % i, w, focus=False)
+        go, real = threading.Event(), self.store.add_message
+
+        def late(*x, **kw):
+            go.wait(20)
+            if fail:
+                raise st.ValidationError(fail)
+            return real(*x, **kw)
+        p = mock.patch.object(self.store, "add_message", late)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(go.set)
+        self.write(CHAT, "Ring her first")
+        # the page has read the change, and leaves the card alone while they are in the message box
+        self.steps_are({**a, "value": "New"}, a, b)
+        self.store.add_reply("t/mail", "There is a new post", actor="agent")
+        self.until(self.tab, "document.querySelector('.thread').textContent.includes('There is a new post')")
+        self.assertEqual(self.js("document.querySelectorAll('.approve-step').length"), 2)
+        self.stand_still()
+        self.js(self.SEND + ".click(); true")
+        self.js("document.activeElement.blur(); true")
+        self.js(self.CHANGES % (0, "my changes"))
+        # drawn again at once, their words at their posts; the message is not offered again
+        self.until(self.tab, "document.querySelectorAll('.approve-step').length === 3")
+        self.assertEqual([self.boxes(), self.js(CHAT + ".value"), self.js(self.SEND + ".disabled")], [["New", "W1", "W2"], "Ring her first", True])
+        self.press_send_again()
+        return go
+
+    SEND = "[...document.querySelectorAll('.chat button')].find(b => b.textContent.startsWith('Send'))"
+
+    def press_send_again(self):
+        self.js(self.SEND + ".click(); true")
+        self.js(CHAT + ".dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true})); true")
+        time.sleep(0.5)
+
+    def said(self):
+        return [m["text"] for m in self.store.get("t/mail")["thread"] if m["kind"] == "message"]
+
+    def test_a_message_on_its_way_is_not_offered_again_when_a_post_moved(self):
+        self.message_on_its_way_when_a_post_moved().set()
+        self.until(self.tab, "%s.value === '' && !%s.disabled" % (CHAT, self.SEND))
+        time.sleep(1)
+        self.assertEqual(self.said(), ["Ring her first"])
+        for again in (False, True):
+            if again:
+                self.reload_page()
+            self.assertEqual([self.boxes(), self.js(self.GONE), self.js(self.BESIDE)], [["New", "W1", "W2"], [], []])
+        self.write(CHAT, "And Sam", focus=False)               # the new card sends as any other
+        self.js(self.SEND + ".click(); true")
+        helpers.eventually(lambda: self.said() == ["Ring her first", "And Sam"])
+
+    def test_a_message_that_failed_after_a_post_moved_says_so_and_can_be_sent_again(self):
+        self.message_on_its_way_when_a_post_moved(fail="no room").set()
+        self.until(self.tab, "!%s.disabled" % self.SEND)
+        self.assertIn("Not sent: no room", self.js("document.querySelector('.chat .save-state').textContent"))
+        self.assertEqual([self.js(CHAT + ".value"), self.said()], ["Ring her first", []])
+        mock.patch.stopall()
+        self.js(self.SEND + ".click(); true")
+        helpers.eventually(lambda: self.said() == ["Ring her first"])
+
+    def test_they_leave_and_come_back_while_a_message_is_on_its_way(self):
+        self.open_board()
+        go, real = threading.Event(), self.store.add_message
+        self.addCleanup(go.set)
+        with mock.patch.object(self.store, "add_message", lambda *x, **kw: go.wait(20) and real(*x, **kw)):
+            self.write(CHAT, "Ring her first", focus=False)
+            self.js(self.SEND + ".click(); true")
+            self.elsewhere()
+            self.come_back(saving=True)
+            self.press_send_again()
+            go.set()
+            self.until(self.tab, "%s.value === '' && !%s.disabled" % (CHAT, self.SEND))
+            time.sleep(0.5)
+        self.assertEqual(self.said(), ["Ring her first"])
+
+    def test_what_they_write_on_while_the_message_goes_is_said_to_be_unsent(self):
+        go = self.message_on_its_way_when_a_post_moved()
+        self.write(CHAT, "Ring her first, then Sam", focus=False)
+        go.set()
+        self.until(self.tab, "!%s.disabled" % self.SEND)
+        self.assertEqual(self.js(CHAT + ".value"), ", then Sam")       # what was sent has left the box
+        self.assertRegex(self.js(self.STATE), "^(Sent to|Saved).*[.] What you typed since is not sent[.]$")
+        self.assertEqual(self.said(), ["Ring her first"])
+
+    STATE = "document.querySelector('.chat .save-state').textContent"
+
+    def test_the_line_never_stays_at_sending_when_they_emptied_the_box(self):
+        go = self.message_on_its_way_when_a_post_moved()
+        self.write(CHAT, "", focus=False)
+        self.assertEqual(self.js(self.STATE), "Sending\u2026")
+        go.set()
+        self.until(self.tab, "!%s.disabled" % self.SEND)
+        self.assertRegex(self.js(self.STATE), "^(Sent to|Saved)")
+        self.assertEqual(self.said(), ["Ring her first"])
+
+    def answer_lost(self, text="Yes", **kw):
+        """The board stores their message, but the page never hears it; and it does not read the list until told to."""
+        self.open_board(**kw)
+        self.js("""(() => { const f = window.fetch; window.__cut = 'after'; window.__hold = true;
+            window.fetch = async (u, o) => {
+              if (String(u).endsWith('/message') && window.__cut) { const how = window.__cut; window.__cut = ''; if (how === 'after') await f(u, o); throw new TypeError('Failed to fetch'); }
+              if (window.__hold && !(o && o.body) && !String(u).endsWith('/message')) throw new TypeError('Failed to fetch');
+              return f(u, o); }; return true; })()""")
+        self.write(CHAT, text, focus=False)
+        self.js(self.SEND + ".click(); true")
+        self.until(self.tab, self.STATE + ".startsWith('No answer from the board') && !%s.disabled" % self.SEND)
+
+    def test_a_message_whose_answer_was_lost_is_stored_once_when_sent_again(self):
+        self.answer_lost()
+        self.assertEqual(self.said(), ["Yes"])
+        self.write(CHAT, "Yes, but", focus=False)             # written on and taken back: still the same message
+        self.write(CHAT, "Yes", focus=False)
+        self.js(self.SEND + ".click(); true")
+        self.until(self.tab, "%s.value === '' && !%s.disabled" % (CHAT, self.SEND))
+        self.assertEqual(self.said(), ["Yes"])
+        self.js("window.__hold = false; true")
+        self.write(CHAT, "Yes", focus=False)                  # the same word to a later question is a message of its own
+        self.js(self.SEND + ".click(); true")
+        helpers.eventually(lambda: self.said() == ["Yes", "Yes"])
+
+    def test_a_message_whose_answer_was_lost_leaves_the_box_once_it_is_seen_to_have_arrived(self):
+        self.answer_lost()
+        self.js("window.__hold = false; true")
+        self.until(self.tab, "%s.value === '' && %s === 'Sent to the agent'" % (CHAT, self.STATE))
+        self.write(CHAT, "Yes", focus=False)
+        self.js(self.SEND + ".click(); true")
+        helpers.eventually(lambda: self.said() == ["Yes", "Yes"])
+
+    def test_the_same_words_after_an_emptied_box_are_a_new_message(self):
+        self.answer_lost()
+        self.write(CHAT, "", focus=False)
+        self.write(CHAT, "Yes", focus=False)
+        self.js(self.SEND + ".click(); true")
+        helpers.eventually(lambda: self.said() == ["Yes", "Yes"])
+
+    def test_a_message_that_never_reached_the_board_goes_when_sent_again_after_a_reload(self):
+        self.answer_lost("Ring her first")
+        self.reload_page()
+        self.until(self.tab, CHAT + ".value === ''")           # it had arrived: not offered again
+        self.assertEqual(self.said(), ["Ring her first"])
+        self.js("const g = window.fetch; window.fetch = async (u, o) => { if (String(u).endsWith('/message')) { window.fetch = g; throw new TypeError('Failed to fetch'); } return g(u, o); }; true")
+        self.write(CHAT, "And Sam", focus=False)
+        self.js(self.SEND + ".click(); true")
+        self.until(self.tab, self.STATE + ".startsWith('No answer from the board')")
+        self.reload_page()
+        self.assertEqual(self.js(CHAT + ".value"), "And Sam")
+        self.assertEqual(self.said(), ["Ring her first"])
+        self.js(self.SEND + ".click(); true")
+        helpers.eventually(lambda: self.said() == ["Ring her first", "And Sam"])
+
+    def test_a_new_message_with_the_same_words_is_not_taken_for_the_one_that_arrived(self):
+        self.answer_lost()
+        self.write(CHAT, "", focus=False)
+        self.assertNotIn("Press Send again", self.js(self.STATE))
+        self.js("window.__cut = 'before'; true")
+        self.write(CHAT, "Yes", focus=False)
+        self.js(self.SEND + ".click(); true")                 # this one never reaches the board
+        self.until(self.tab, self.STATE + ".includes('Press Send again') && !%s.disabled" % self.SEND)
+        self.js("window.__hold = false; true")
+        self.until(self.tab, "document.querySelector('.thread').textContent.includes('Yes')")
+        self.assertEqual((self.js(CHAT + ".value"), self.said()), ("Yes", ["Yes"]))
+        self.js(self.SEND + ".click(); true")
+        helpers.eventually(lambda: self.said() == ["Yes", "Yes"])
+
+    def test_on_air_too_the_box_empties_once_the_message_is_seen_to_have_arrived(self):
+        self.answer_lost(query="?stream=1", ready="!!document.querySelector('.approve-step')")
+        self.js("window.__hold = false; true")
+        self.until(self.tab, "%s.value === '' && %s === 'Sent to the agent'" % (CHAT, self.STATE))
+
+    def test_done_says_that_a_message_may_not_have_arrived(self):
+        self.answer_lost()
+        self.press("Mark done")
+        self.until(self.tab, "document.querySelector('.card .actions').textContent.includes('your message may not have arrived. Press Send again (it will not arrive twice)')")
+        self.assertEqual(self.store.get("t/mail")["status"], "open")
+
+    def test_a_fault_of_the_board_says_that_the_message_may_have_arrived(self):
+        self.open_board()
+        with mock.patch.object(self.store, "listeners", side_effect=st.DatabaseBusy("the database is busy")):      # after it was stored
+            self.write(CHAT, "Yes", focus=False)
+            self.js(self.SEND + ".click(); true")
+            self.until(self.tab, self.STATE + ".startsWith('The board had a fault (the database is busy)') || %s.value === ''" % CHAT)
+        if self.js(CHAT + ".value"):
+            self.js(self.SEND + ".click(); true")
+        self.until(self.tab, CHAT + ".value === ''")
+        self.assertEqual(self.said(), ["Yes"])
+
+    def test_words_typed_on_after_a_message_whose_answer_was_lost_do_not_send_it_again(self):
+        for reload in (False, True):
+            with self.subTest(reload=reload):
+                had = len(self.said())
+                self.answer_lost("Ring her first")
+                self.write(CHAT, "Ring her first and then Sam", focus=False)
+                if reload:
+                    self.reload_page()
+                else:
+                    self.js("window.__hold = false; true")
+                self.until(self.tab, CHAT + ".value === 'and then Sam'")
+                self.assertRegex(self.js(self.STATE), "not sent[.]$")
+                self.js(self.SEND + ".click(); true")
+                helpers.eventually(lambda: self.said()[had:] == ["Ring her first", "and then Sam"])
+
+    def test_other_words_that_are_refused_do_not_make_the_first_message_new(self):
+        self.answer_lost()
+        self.write(CHAT, "Yes, and more", focus=False)
+        with mock.patch.object(self.store, "add_message", side_effect=st.ValidationError("no room")):
+            self.js(self.SEND + ".click(); true")
+            self.until(self.tab, self.STATE + " === 'Not sent: no room'")
+        self.write(CHAT, "Yes", focus=False)
+        self.assertIn("Press Send again: it will not arrive twice", self.js(self.STATE))
+        self.js(self.SEND + ".click(); true")
+        self.until(self.tab, "%s.value === '' && !%s.disabled" % (CHAT, self.SEND))
+        self.assertEqual(self.said(), ["Yes"])
+
+    def test_words_that_moved_to_the_ask_are_not_offered_again_after_a_lost_answer(self):
+        for typed in (False, True):                           # True: a letter typed and taken back meanwhile
+            with self.subTest(typed=typed):
+                self.store.set_status("t/mail", "open", actor="founder")
+                self.store.add_message("t/mail", "Is it right", actor="founder")
+                self.open_board()
+                self.js("""(() => { const f = window.fetch; window.__n = {}; window.__hold = true; window.confirm = () => true;
+                    window.fetch = async (u, o) => { u = String(u);
+                      if (u.endsWith('/message') && !window.__n.m) { window.__n.m = 1; throw new TypeError('Failed to fetch'); }
+                      if (u.endsWith('/to-ask') && !window.__n.a) { window.__n.a = 1; await f(u, o); throw new TypeError('Failed to fetch'); }
+                      if (window.__hold && !(o && o.body)) throw new TypeError('Failed to fetch');
+                      return f(u, o); }; return true; })()""")
+                self.write(CHAT, "Yes", focus=False)
+                self.js(self.SEND + ".click(); true")
+                self.until(self.tab, self.STATE + ".startsWith('No answer') && !%s.disabled" % self.SEND)
+                self.js("document.querySelector('.to-ask button').click(); true")
+                self.until(self.tab, "document.querySelector('.to-ask').textContent.includes('Not moved')")
+                if typed:
+                    self.write(CHAT, "Yess", focus=False)
+                    self.write(CHAT, "Yes", focus=False)
+                self.js("window.__hold = false; true")
+                self.js("(b => b && b.click())(%s); true" % self.SEND)          # to the ask, where the message is; or the page had read of the move just before
+                self.until(self.tab, "location.pathname.startsWith('/x/ask/') || !!document.querySelector('.to-ask a')")
+                self.assertNotIn("did not send it", self.js("document.body.textContent"))
+                self.assertEqual([m["text"] for m in self.store.asks("ask/")[0]["thread"] if m["kind"] == "message"], ["Is it right", "Yes"])
+
+    def test_an_answer_that_breaks_off_is_a_lost_one(self):
+        self.open_board()
+        self.js("""(() => { const f = window.fetch; window.__hold = true; window.confirm = () => true;
+            window.fetch = async (u, o) => {
+              if (window.__hold && !(o && o.body)) throw new TypeError('Failed to fetch');
+              const r = await f(u, o);
+              if (!/(message|to-ask)$/.test(String(u)) || window[u]) return r;
+              window[u] = 1; return new Response('{"task": {"id"', { status: 200 }); }; return true; })()""")
+        self.write(CHAT, "Yes", focus=False)
+        self.js(self.SEND + ".click(); true")
+        self.until(self.tab, self.STATE + ".startsWith('No answer') && !%s.disabled" % self.SEND)
+        self.js(self.SEND + ".click(); true")
+        self.until(self.tab, "%s.value === '' && !%s.disabled" % (CHAT, self.SEND))
+        self.assertEqual(self.said(), ["Yes"])
+        self.write(CHAT, "And Sam", focus=False)
+        self.js("document.querySelector('.to-ask button').click(); true")
+        self.until(self.tab, "document.querySelector('.to-ask').textContent.includes('Press again: it moves only once.')")
+        self.assertEqual(self.js(CHAT + ".value"), "And Sam")
+        self.js("document.querySelector('.to-ask button').click(); true")
+        self.until(self.tab, "location.pathname.startsWith('/x/ask/')")
+        self.assertEqual([[m["text"] for m in a["thread"]] for a in self.store.asks("ask/")], [["Yes", "And Sam"]])
+
+    def test_a_message_that_arrived_is_not_offered_when_the_chat_was_moved_elsewhere(self):
+        self.answer_lost()
+        ask.from_task(self.store, "t/mail", "0123456789ab")
+        self.js("window.__hold = false; true")
+        self.until(self.tab, "!%s" % CHAT)
+        self.js("location.hash = '#task=%s'; true" % self.task["id"])
+        self.until(self.tab, "!!document.querySelector('.to-ask a')")
+        self.assertNotIn("did not send it", self.js("document.querySelector('.to-ask').textContent"))
+
+    def test_send_comes_back_when_the_board_never_answers(self):
+        self.open_board()
+        self.js("""(() => { const f = window.fetch, t = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = ms => { window.__ms = ms; return t(500); };
+            window.fetch = (u, o) => String(u).endsWith('/message') && !window.__n ? (window.__n = 1, new Promise((ok, no) => o.signal.addEventListener('abort', () => no(o.signal.reason)))) : f(u, o); return true; })()""")
+        self.write(CHAT, "Yes", focus=False)
+        self.js(self.SEND + ".click(); true")
+        self.until(self.tab, self.STATE + ".startsWith('No answer') && !%s.disabled" % self.SEND)
+        self.assertEqual(self.js("window.__ms"), 45000)
+        self.js(self.SEND + ".click(); true")
+        helpers.eventually(lambda: self.said() == ["Yes"])
+
+    def test_a_letter_taken_out_and_put_back_while_it_goes_is_the_same_message(self):
+        go = self.message_on_its_way_when_a_post_moved()
+        self.write(CHAT, "Ring her firs", focus=False)
+        self.write(CHAT, "Ring her first", focus=False)
+        go.set()
+        self.until(self.tab, "%s.value === '' && !%s.disabled" % (CHAT, self.SEND))
+        self.assertEqual(self.said(), ["Ring her first"])
+
+    def test_an_emptied_box_says_sent_once_the_message_shows(self):
+        self.answer_lost()
+        self.write(CHAT, "", focus=False)
+        self.js("window.__hold = false; true")
+        self.until(self.tab, self.STATE + " === 'Sent to the agent'")
+
+    def test_the_mark_survives_an_edit_a_visit_elsewhere_and_a_no(self):
+        self.answer_lost()
+        self.write(CHAT, "Yes, but", focus=False)
+        self.elsewhere()
+        time.sleep(1)
+        self.js("location.hash = '#view=todo&task=%s'; true" % self.task["id"])
+        self.until(self.tab, TITLE + " === 'Approve the reply' && !!" + CHAT)
+        self.assertEqual(self.js(CHAT + ".value"), "Yes, but")
+        self.write(CHAT, "Yes", focus=False)
+        with mock.patch.object(self.store, "add_message", side_effect=st.ValidationError("no room")):
+            self.js(self.SEND + ".click(); true")
+            self.until(self.tab, self.STATE + " === 'Not sent again (the first try may have arrived): no room'")
+        self.js(self.SEND + ".click(); true")
+        self.until(self.tab, "%s.value === '' && !%s.disabled" % (CHAT, self.SEND))
+        self.assertEqual(self.said(), ["Yes"])
+
+    def test_the_chat_moves_to_an_ask_with_a_message_whose_answer_was_lost_once(self):
+        self.answer_lost()
+        self.js("window.confirm = () => true; document.querySelector('.to-ask button').click(); true")
+        self.until(self.tab, "location.pathname.startsWith('/x/ask/')")
+        a, = self.store.asks("ask/")
+        self.assertEqual([m["text"] for m in a["thread"] if m["kind"] == "message"], ["Yes"])
+
+    def in_ask(self):
+        return [m["text"] for m in self.store.asks("ask/")[0]["thread"] if m["kind"] == "message"]
+
+    MOVE = "document.querySelector('.to-ask button')"
+
+    def test_words_that_moved_to_the_ask_are_not_offered_again_with_what_they_typed_since(self):
+        for reload, again in ((False, False), (True, False), (False, True)):         # again: they pressed Move a second time, with the longer text
+            with self.subTest(reload=reload, again=again):
+                self.store.set_status("t/mail", "open", actor="founder")
+                self.store.add_message("t/mail", "Is it right", actor="founder")
+                self.open_board()
+                self.js("""(() => { const f = window.fetch; window.__hold = true; window.confirm = () => true;
+                    window.fetch = async (u, o) => { const r = window.__hold && !(o && o.body) ? null : await f(u, o);
+                      if (!r || (String(u).endsWith('/to-ask') && !window.__n)) { window.__n = 1; throw new TypeError('Failed to fetch'); }
+                      return r; }; return true; })()""")
+                self.write(CHAT, "And Sam", focus=False)
+                self.js(self.MOVE + ".click(); true")
+                self.until(self.tab, "document.querySelector('.to-ask').textContent.includes('Press again')")
+                self.write(CHAT, "And Sam and Bob", focus=False)
+                if again:
+                    self.js(self.MOVE + ".click(); true")
+                    self.until(self.tab, "document.querySelector('.to-ask').textContent.includes('Not moved: ')")
+                self.js("window.__hold = false; true")
+                if reload:
+                    self.reload_page()
+                    self.js("location.hash = '#task=%s'; true" % self.task["id"])
+                self.until(self.tab, "!!document.querySelector('.to-ask a')")
+                self.assertIn("did not send it: \u201cand Bob\u201d", self.js("document.querySelector('.to-ask').textContent"))
+                self.assertEqual(self.in_ask()[-2:], ["Is it right", "And Sam"])
+                self.js("sessionStorage.clear(); true")
+
+    def test_a_move_that_landed_unheard_after_a_lost_message_offers_nothing_again(self):
+        self.answer_lost()
+        self.write(CHAT, "Yes but only on Monday", focus=False)
+        self.js("""(() => { const f = window.fetch; window.confirm = () => true;
+            window.fetch = async (u, o) => { const r = await f(u, o); if (String(u).endsWith('/to-ask')) throw new TypeError('Failed to fetch'); return r; }; return true; })()""")
+        self.js(self.MOVE + ".click(); true")
+        self.until(self.tab, "document.querySelector('.to-ask').textContent.includes('Press again')")
+        self.js("window.__hold = false; true")
+        self.until(self.tab, "!!document.querySelector('.to-ask a')")
+        self.assertNotIn("did not send it", self.js("document.querySelector('.to-ask').textContent"))
+        self.assertEqual(self.in_ask(), ["Yes", "Yes but only on Monday"])
+
+    def test_a_failed_move_after_a_lost_message_keeps_what_they_typed_since(self):
+        self.answer_lost()
+        self.write(CHAT, "Yes but only on Monday", focus=False)
+        self.js("""(() => { const f = window.fetch; window.confirm = () => true;
+            window.fetch = async (u, o) => { if (String(u).endsWith('/to-ask')) throw new TypeError('Failed to fetch'); return f(u, o); }; return true; })()""")
+        self.js(self.MOVE + ".click(); true")
+        self.until(self.tab, "document.querySelector('.to-ask').textContent.includes('Press again')")
+        self.js("window.__hold = false; true")
+        self.until(self.tab, "document.querySelector('.thread').textContent.includes('Yes')")
+        time.sleep(1)
+        self.assertIn("but only on Monday", self.js(CHAT + ".value"))
+        self.assertNotRegex(self.js(self.STATE), "^Sent to the agent$")
+
+    def test_the_move_comes_back_when_the_board_never_answers(self):
+        self.store.add_message("t/mail", "Is it right", actor="founder")
+        self.open_board()
+        self.js("""(() => { const f = window.fetch, t = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = ms => t(500); window.confirm = () => true;
+            window.fetch = (u, o) => String(u).endsWith('/to-ask') && !window.__n ? (window.__n = 1, new Promise((ok, no) => o.signal && o.signal.addEventListener('abort', () => no(o.signal.reason)))) : f(u, o); return true; })()""")
+        self.write(CHAT, "And Sam", focus=False)
+        self.js(self.MOVE + ".click(); true")
+        self.until(self.tab, "document.querySelector('.to-ask').textContent.includes('Press again') && !%s.readOnly" % CHAT)
+        self.js(self.MOVE + ".click(); true")
+        self.until(self.tab, "location.pathname.startsWith('/x/ask/')")
+        self.assertEqual(self.in_ask(), ["Is it right", "And Sam"])
+
+    def test_a_refused_move_keeps_the_words_when_they_left_and_came_back(self):
+        self.store.add_message("t/mail", "Is it right", actor="founder")
+        self.open_board()
+        self.js("window.confirm = () => true; true")
+        go = threading.Event()
+        self.addCleanup(go.set)
+
+        def no(*a, **kw):
+            go.wait(20)
+            raise st.ValidationError("no room")
+        with mock.patch.object(ask, "from_task", no):
+            self.write(CHAT, "And Sam", focus=False)
+            self.js(self.MOVE + ".click(); true")
+            self.until(self.tab, CHAT + ".readOnly")
+            self.elsewhere()
+            self.come_back(saving=True)
+            self.assertTrue(self.js(CHAT + ".readOnly"))
+            go.set()
+            self.until(self.tab, "document.querySelector('.to-ask').textContent.includes('Not moved: no room') && !%s.readOnly" % CHAT)
+        self.write(CHAT, "And Sam and ring Bob", focus=False)
+        self.reload_page()
+        self.assertEqual(self.js(CHAT + ".value"), "And Sam and ring Bob")
+        self.assertIn("it is not sent", self.js(self.STATE))
+
+    def test_a_card_they_came_back_to_says_that_the_words_of_a_refused_move_are_not_sent(self):
+        self.store.add_message("t/mail", "Is it right", actor="founder")
+        self.open_board()
+        go = threading.Event()
+        self.addCleanup(go.set)
+
+        def no(*a, **kw):
+            go.wait(20)
+            raise st.ValidationError("no room")
+        with mock.patch.object(ask, "from_task", no):
+            self.write(CHAT, "And Sam", focus=False)
+            self.js("window.confirm = () => true; %s.click(); true" % self.MOVE)
+            self.until(self.tab, CHAT + ".readOnly")
+            self.elsewhere()
+            self.come_back(saving=True)
+            go.set()
+            self.until(self.tab, "document.querySelector('.to-ask').textContent.includes('Not moved: no room') && !%s.readOnly" % CHAT)
+        self.assertEqual(self.js("[%s, %s._unsure()]" % (self.STATE, CHAT)), ["You typed this earlier; it is not sent.", False])
+
+    def test_an_older_message_that_shows_does_not_vouch_for_the_newest(self):
+        self.answer_lost()
+        self.js("window.__cut = 'before'; true")
+        self.write(CHAT, "Ring Bob", focus=False)
+        self.js(self.SEND + ".click(); true")
+        self.until(self.tab, "!%s.disabled && %s.includes('Press Send again')" % (self.SEND, self.STATE))
+        self.write(CHAT, "Ring Bob at nine", focus=False)
+        self.js("window.__hold = false; true")
+        self.until(self.tab, "document.querySelector('.thread').textContent.includes('Yes')")
+        time.sleep(1)
+        self.assertEqual(self.js(CHAT + ".value"), "Ring Bob at nine")
+        self.assertTrue(self.js(self.STATE).startswith("No answer from the board"))
+
+    def test_two_lost_answers_in_a_row_do_not_make_the_first_message_new(self):
+        self.answer_lost()
+        self.js("window.__cut = 'after'; true")
+        self.write(CHAT, "Yes, and more", focus=False)
+        self.js(self.SEND + ".click(); true")
+        self.until(self.tab, "!%s.disabled && %s.includes('Press Send again')" % (self.SEND, self.STATE))
+        self.write(CHAT, "Yes", focus=False)
+        self.js(self.SEND + ".click(); true")
+        self.until(self.tab, "%s.value === '' && !%s.disabled" % (CHAT, self.SEND))
+        self.assertEqual(self.said(), ["Yes", "Yes, and more"])
+
+    def test_the_longer_of_two_lost_messages_that_arrived_leaves_the_box(self):
+        for reload in (False, True):
+            with self.subTest(reload=reload):
+                had = len(self.said())
+                self.open_board()
+                self.js("""(() => { const f = window.fetch; window.__cut = 'before'; window.__hold = true;
+                    window.fetch = async (u, o) => {
+                      if (String(u).endsWith('/message') && window.__cut) { const how = window.__cut; window.__cut = ''; if (how === 'after') await f(u, o); throw new TypeError('Failed to fetch'); }
+                      if (window.__hold && !(o && o.body)) throw new TypeError('Failed to fetch');
+                      return f(u, o); }; return true; })()""")
+                for words, cut in (("Yes", "after"), ("Yes, and more", "")):
+                    self.write(CHAT, words, focus=False)
+                    self.js(self.SEND + ".click(); true")
+                    self.until(self.tab, "!%s.disabled && %s.includes('Press Send again')" % (self.SEND, self.STATE))
+                    self.js("window.__cut = %r; true" % cut)
+                if reload:
+                    self.reload_page()
+                self.js("window.__hold = false; true")
+                self.until(self.tab, CHAT + ".value === ''")
+                self.assertEqual(self.said()[had:], ["Yes, and more"])
+
+    def test_a_lost_message_does_not_come_back_with_a_card_drawn_again(self):
+        for more, left in (("", ""), (" and Bob", "and Bob")):
+            with self.subTest(more=more):
+                self.steps_are({"text": "An old step"})
+                had = len(self.said())
+                self.answer_lost(ready="!!" + CHAT)
+                self.write(CHAT, "Yes" + more, focus=False)
+                self.js("document.activeElement.blur(); true")
+                self.steps_are({"text": "A new step"})
+                self.js("window.__hold = false; true")
+                self.until(self.tab, "document.querySelector('.card .steps').textContent.includes('A new step')")
+                time.sleep(1)
+                self.assertEqual(self.js(CHAT + ".value"), left)
+                self.assertEqual(self.said()[had:], ["Yes"])
+                self.write(CHAT, "", focus=False)
+
+    def test_a_new_text_over_a_refused_one_stays_whole(self):
+        self.answer_lost()
+        self.write(CHAT, "Yes, and more", focus=False)
+        go = threading.Event()
+        self.addCleanup(go.set)
+
+        def no(*x, **kw):
+            go.wait(20)
+            raise st.ValidationError("no room")
+        with mock.patch.object(self.store, "add_message", no):
+            self.js(self.SEND + ".click(); true")
+            self.write(CHAT, "", focus=False)
+            self.write(CHAT, "Yesterday was fine", focus=False)
+            go.set()
+            self.until(self.tab, self.STATE + ".startsWith('Not sent')")
+        self.js("window.__hold = false; true")
+        self.until(self.tab, "document.querySelector('.thread').textContent.includes('Yes')")
+        time.sleep(1)
+        self.assertEqual(self.js(CHAT + ".value"), "Yesterday was fine")
+
+    def test_half_a_word_or_number_never_leaves_the_box(self):
+        for sent, whole in (("Yes", "Yesterday was fine"), ("Pay 10", "Pay 10.50"), ("Ask Sam", "Ask Sam's wife"), ("Pay 10", "Pay 10 000"), ("Pay 10", "Pay 10%"), ("Pay 10", "Pay 10 0"), ("Pay 10", "Pay 10."), ("At 10", "At 10:"),
+                            ("See example.com", "See example.com/?id=5"), ("Use C", "Use C++ here"), ("Ok \U0001f44d", "Ok \U0001f44d\U0001f3fd"), ("Cafe", "Cafe\u0301 at noon")):
+            with self.subTest(whole):
+                self.answer_lost(sent)
+                self.write(CHAT, whole, focus=False)
+                self.js("window.__hold = false; true")
+                self.until(self.tab, self.STATE + ".startsWith('Sent to the agent')")
+                self.assertEqual(self.js(CHAT + ".value"), whole)
+                self.write(CHAT, "", focus=False)
+
+    def test_words_they_changed_after_a_lost_message_stay_whole(self):
+        self.answer_lost("Ring her first")
+        self.write(CHAT, "Ring him first", focus=False)
+        self.js("window.__hold = false; true")
+        self.until(self.tab, self.STATE + ".startsWith('Sent to the agent')")
+        self.assertEqual(self.js(CHAT + ".value"), "Ring him first")
+
+    def test_the_cursor_stays_at_its_letter_when_the_sent_words_go(self):
+        self.answer_lost("Ring her first")
+        self.write(CHAT, "Ring her first and then Sam", focus=False)
+        self.js("(c => { c.focus(); c.setSelectionRange(18, 18); return true; })(%s)" % CHAT)
+        self.js("window.__hold = false; true")
+        self.until(self.tab, CHAT + ".value === 'and then Sam'")
+        self.assertEqual(self.js("[%s.selectionStart, %s.selectionEnd]" % (CHAT, CHAT)), [3, 3])
+
+    def test_the_word_a_phones_keyboard_still_holds_is_not_doubled(self):
+        self.answer_lost()
+        self.js("(c => { c.focus(); c.setSelectionRange(99, 99); return true; })(%s)" % CHAT)
+        self.tab.call("Input.insertText", text=" and ")
+        self.tab.call("Input.imeSetComposition", text="mo", selectionStart=2, selectionEnd=2)
+        self.js("window.__hold = false; true")
+        self.until(self.tab, "document.querySelector('.thread').textContent.includes('Yes')")
+        time.sleep(1)
+        self.assertEqual(self.js(CHAT + ".value"), "Yes and mo")
+        self.tab.call("Input.imeSetComposition", text="more", selectionStart=4, selectionEnd=4)
+        self.tab.call("Input.insertText", text="more")
+        self.until(self.tab, CHAT + ".value === 'and more'")
+        self.assertRegex(self.js(self.STATE), "not sent[.]$")
+
+    def typing_when_it_lands(self, first, word):
+        """They send "Yes", type `first`, and are in the middle of `word` on a phone's keyboard when the board has stored the message."""
+        self.open_board()
+        go, real = threading.Event(), self.store.add_message
+        self.addCleanup(go.set)
+        with mock.patch.object(self.store, "add_message", lambda *x, **kw: go.wait(20) and real(*x, **kw)):
+            self.write(CHAT, "Yes")
+            self.js(self.SEND + ".click(); true")
+            self.js("(c => { c.focus(); c.setSelectionRange(99, 99); return true; })(%s)" % CHAT)
+            self.tab.call("Input.insertText", text=first)
+            self.tab.call("Input.imeSetComposition", text=word, selectionStart=len(word), selectionEnd=len(word))
+            go.set()
+            self.until(self.tab, "!%s.disabled" % self.SEND)
+        self.assertEqual(self.js(CHAT + ".value"), "Yes" + first + word)
+
+    def test_a_word_still_being_typed_when_the_message_lands_is_not_doubled(self):
+        self.typing_when_it_lands(" and ", "mo")
+        self.tab.call("Input.imeSetComposition", text="more", selectionStart=4, selectionEnd=4)
+        self.tab.call("Input.insertText", text="more")
+        self.until(self.tab, CHAT + ".value === 'and more'")
+        self.js(self.SEND + ".click(); true")
+        helpers.eventually(lambda: self.said() == ["Yes", "and more"])
+
+    def test_send_tapped_in_the_middle_of_a_word_does_not_send_the_message_before_it_again(self):
+        self.typing_when_it_lands(" ", "thanks")
+        time.sleep(1)
+        self.js("(b => { b.focus(); b.click(); return true; })(%s)" % self.SEND)      # the word ends and Send is pressed in one go
+        helpers.eventually(lambda: self.said() == ["Yes", "thanks"])
+
+    def test_move_tapped_in_the_middle_of_a_word_takes_along_only_what_was_not_sent(self):
+        self.typing_when_it_lands(" ", "thanks")
+        time.sleep(1)
+        self.js("window.confirm = () => true; (b => { b.focus(); b.click(); return true; })(%s)" % self.MOVE)
+        self.until(self.tab, "location.pathname.startsWith('/x/ask/')")
+        self.assertEqual(self.in_ask(), ["Yes", "thanks"])
+
+    def test_send_comes_back_when_the_board_restarted_and_then_hangs(self):
+        self.open_board()
+        self.js("""(() => { const f = window.fetch, t = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = ms => t(500);
+            window.fetch = (u, o) => String(u).endsWith('/message') ? Promise.resolve(new Response('{}', { status: 403 }))
+              : String(u) === '/api/csrf' ? new Promise((ok, no) => o.signal && o.signal.addEventListener('abort', () => no(o.signal.reason))) : f(u, o); return true; })()""")
+        self.write(CHAT, "Yes", focus=False)
+        self.js(self.SEND + ".click(); true")
+        self.until(self.tab, self.STATE + ".startsWith('No answer') && !%s.disabled" % self.SEND)
+
+    def test_the_45_seconds_are_for_the_whole_press(self):
+        self.open_board()
+        self.js("""(() => { const f = window.fetch; window.__ms = []; AbortSignal.timeout = ms => { window.__ms.push(ms); return new AbortController().signal; };
+            window.fetch = async (u, o) => { u = String(u); if (!u.endsWith('/message') && u !== '/api/csrf') return f(u, o);
+              await new Promise(r => setTimeout(r, 300)); return u === '/api/csrf' || window.__n ? f(u, o) : (window.__n = 1, new Response('{}', { status: 403 })); }; return true; })()""")
+        self.write(CHAT, "Yes", focus=False)
+        self.js(self.SEND + ".click(); true")
+        helpers.eventually(lambda: self.said() == ["Yes"])
+        first, csrf, second = self.js("window.__ms")
+        self.assertEqual(first, 45000)
+        self.assertLessEqual(csrf, 44800)
+        self.assertLessEqual(second, csrf - 200)
+
+    def test_a_note_that_never_gets_an_answer_does_not_hold_the_card_for_ever(self):
+        self.open_board()
+        self.js("""(() => { const f = window.fetch, t = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = ms => { window.__ms = ms; return t(500); };
+            window.fetch = (u, o) => String(u).endsWith('/note') && !window.__n ? (window.__n = 1, new Promise((ok, no) => o.signal && o.signal.addEventListener('abort', () => no(o.signal.reason)))) : f(u, o); return true; })()""")
+        self.write(NOTE, "Only on Monday")
+        self.js("document.activeElement.blur(); true")
+        self.until(self.tab, "window.__ms === 45000")
+        time.sleep(1)
+        self.press("Mark done")
+        helpers.eventually(lambda: self.store.get("t/mail")["note"].count("Only on Monday") == 1)
+
+    def test_a_note_that_was_stored_and_never_answered_is_not_stored_twice(self):
+        for query in ("", "?stream=1"):
+            for then in ("Only on Monday", "Only on Friday"):
+                with self.subTest(query=query, then=then):
+                    self.store.set_note("t/mail", "", actor="founder")
+                    self.open_board(query=query, ready="!!" + NOTE)
+                    self.js("""(() => { const f = window.fetch, t = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = ms => t(1500);
+                        window.fetch = async (u, o) => { if (window.__n === 1 && !(o && o.body)) throw new TypeError('Failed to fetch');      // no list: that would show it as stored
+                          if (!String(u).endsWith('/note') || window.__n) return f(u, o);
+                          window.__n = 1; await f(u, { ...o, signal: undefined });
+                          return new Promise((ok, no) => o.signal.aborted ? no(o.signal.reason) : o.signal.addEventListener('abort', () => no(o.signal.reason))); }; return true; })()""")
+                    self.write(NOTE, "Only on Monday")
+                    self.js("document.activeElement.blur(); true")
+                    self.until(self.tab, "document.querySelector('.note .save-state').textContent.startsWith('Not saved')")
+                    self.assertIn("answer was lost", self.js("document.querySelector('.note .save-state').textContent"))
+                    self.js("window.__n = 2; true")
+                    self.write(NOTE, then)
+                    self.js("document.activeElement.blur(); true")
+                    self.until(self.tab, "document.querySelector('.note .save-state').textContent.startsWith('Saved') || document.querySelector('.note .save-state').textContent.startsWith('Added')")
+                    self.assertEqual(self.store.get("t/mail")["note"], then)
+                    self.js("sessionStorage.clear(); true")
+
+    NSTATE = "document.querySelector('.note .save-state').textContent"
+
+    def note_answers_lost(self, *which, ready="!!" + NOTE, hold=True, **kw):
+        """The saves of the note with these numbers (from 1) are stored, but the page never hears it; it reads no list while window.__hold."""
+        self.open_board(ready=ready, **kw)
+        self.js("""(() => { const f = window.fetch, lost = %s; window.__n = 0; window.__hold = %s; window.__bodies = [];
+            window.fetch = async (u, o) => {
+              if (String(u).endsWith('/note')) { const n = ++window.__n; window.__bodies.push(JSON.parse(o.body).note); if (window.__late) await window.__late; const mine = (window.__turn || Promise.resolve()).then(() => f(u, o)); window.__turn = mine; const r = await mine; if (lost.includes(n)) throw new TypeError('Failed to fetch'); return r; }
+              if (window.__hold && !(o && o.body)) throw new TypeError('Failed to fetch');
+              return f(u, o); }; return true; })()""" % (json.dumps(which), json.dumps(hold)))
+
+    def leave_note(self, words):
+        self.write(NOTE, words)
+        self.js("document.activeElement.blur(); true")
+
+    def stored(self):
+        return self.store.get("t/mail")["note"]
+
+    def test_a_note_reworded_after_the_card_was_drawn_again_is_stored_once(self):
+        self.note_answers_lost(1)
+        self.leave_note("Only on Monday")
+        self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+        self.write(NOTE, "Only on Fri", focus=False)
+        self.steps_are({"text": "A new step"})
+        self.js("window.__hold = false; true")
+        self.until(self.tab, "document.querySelector('.card .steps').textContent.includes('A new step')")
+        self.assertEqual(self.js(NOTE + ".value"), "Only on Fri")
+        self.leave_note("Only on Friday")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        self.assertEqual(self.stored(), "Only on Friday")
+
+    def test_two_saves_of_a_note_at_the_same_time_leave_one_note(self):
+        self.note_answers_lost(2)
+        self.js("window.__late = new Promise(r => { window.__go = r; }); true")
+        self.leave_note("Ring Sam")
+        self.leave_note("Ring Sam today")
+        self.js("window.__go(); true")
+        helpers.eventually(lambda: self.stored() == "Ring Sam today")
+        self.until(self.tab, "/^(Not saved, or|Unsaved)/.test(%s)" % self.NSTATE)      # whichever answer the page takes in last
+        self.leave_note("Ring Sam tomorrow")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        self.assertEqual(self.stored(), "Ring Sam tomorrow")
+
+    def test_a_note_they_take_back_after_a_lost_answer_is_taken_back(self):
+        for was in ("", "Old"):
+            for hold in (True, False):
+                with self.subTest(was=was, hold=hold):
+                    self.store.set_note("t/mail", was, actor="founder")
+                    self.note_answers_lost(1)
+                    self.leave_note("Only on Monday")
+                    self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+                    self.js("%s.focus(); window.__hold = %s; true" % (NOTE, json.dumps(hold)))
+                    self.leave_note(was)
+                    helpers.eventually(lambda: self.stored() == was)
+                    self.js("window.__hold = false; true")
+                    time.sleep(3)
+                    self.assertEqual([self.js(NOTE + ".value"), self.stored()], [was, was])
+
+    def test_a_line_their_phone_took_out_last_stays_out_after_a_lost_answer(self):
+        for phone, want in ((("P\nQ", "P"), "P\nx"), ((), "P\nQ\nx")):      # the page itself took it out last: typed again it is there
+            with self.subTest(phone=phone):
+                self.store.set_note("t/mail", "P\nQ", actor="founder")
+                self.note_answers_lost(1, ready="!!" + NOTE + " && " + NOTE + ".value === 'P\\nQ'")
+                self.leave_note("P")
+                self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+                for note in phone:
+                    self.store.set_note("t/mail", note, actor="founder")
+                self.leave_note("P\nQ\nx")
+                self.until(self.tab, self.NSTATE + " === 'Saved'")
+                self.assertEqual(self.stored(), want)
+                self.js("window.__hold = false; sessionStorage.clear(); true")
+                self.until(self.tab, NOTE + ".value === " + json.dumps(want))
+
+    def test_a_note_whose_answer_was_lost_is_called_saved_once_it_is_seen(self):
+        self.note_answers_lost(1)
+        self.leave_note("Only on Monday")
+        self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+        self.js("window.__hold = false; true")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        self.assertEqual(self.js("window.__n"), 1)
+
+    def test_the_box_follows_the_note_again_after_a_taken_back_note_whose_answer_was_lost_too(self):
+        self.note_answers_lost(1, 2)
+        for words in ("Only on Monday", ""):
+            self.leave_note(words)
+            self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+        self.assertEqual(self.stored(), "")
+        self.js("window.__hold = false; true")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        self.store.set_note("t/mail", "Agent says hi", actor="agent")
+        self.until(self.tab, NOTE + ".value === 'Agent says hi'")
+
+    def test_on_air_the_two_requests_of_one_note_share_the_45_seconds(self):
+        self.note_answers_lost(1, query="?stream=1", hold=False)
+        self.leave_note("Only on Monday")
+        self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+        self.js("""window.__ms = []; AbortSignal.timeout = ms => { window.__ms.push(ms); return new AbortController().signal; };
+            window.__late = new Promise(r => setTimeout(r, 400)); true""")
+        self.leave_note("Only on Friday")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        first, second = self.js("window.__ms")
+        self.assertEqual(first, 45000)
+        self.assertLessEqual(second, 44700)
+        self.assertEqual(self.stored(), "Only on Friday")
+
+    def test_on_air_a_fault_of_the_board_after_the_note_was_stored_does_not_store_it_twice(self):
+        self.open_board(query="?stream=1", ready="!!" + NOTE)
+        real = self.store.set_note
+
+        def fault(*a, **kw):
+            real(*a, **kw)
+            raise st.DatabaseBusy("the database is busy")
+        with mock.patch.object(self.store, "set_note", fault):
+            self.leave_note("Only on Monday")
+            self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+        self.leave_note("Only on Friday")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        self.assertEqual(self.stored(), "Only on Friday")
+
+    # ---------- a note belongs to the task, not to the card it was typed on (skre9x) ----------
+    IN_TAB = "sessionStorage.getItem('ftask_drafts')"
+
+    def to_task(self, key, title):
+        self.js("location.hash = '#task=%s'; true" % key)
+        self.until(self.tab, TITLE + " === %s && !!%s" % (json.dumps(title), NOTE))
+
+    def again_after(self, ms):
+        """A save without an answer is tried again by itself after `ms`, not after 12 s (NOTE_AGAIN)."""
+        self.js("(() => { const f = window.setTimeout; window.setTimeout = (fn, t, ...a) => f(fn, t === 12000 ? %d : t, ...a); return true; })()" % ms)
+
+    def there_and_back(self):
+        self.to_task("t/two", "Second task")
+        self.to_task("t/mail", "Approve the reply")
+
+    def busy_board(self):
+        return mock.patch.object(self.store, "set_note", side_effect=st.DatabaseBusy("database is busy"))
+
+    def test_a_note_that_did_not_get_through_is_there_again_and_saved(self):
+        for way in ("another task", "reload"):
+            for words, was in (("Only on Monday", ""), ("", "Old words")):
+                with self.subTest(way=way, words=words):
+                    self.store.set_note("t/mail", was, actor="founder")
+                    self.open_board(ready="!!" + NOTE)
+                    with self.busy_board():
+                        self.leave_note(words)
+                        self.until(self.tab, self.NSTATE + ".startsWith('Not saved')")
+                        if way == "reload":
+                            self.reload_page()
+                            self.until(self.tab, "!!" + NOTE)
+                        else:
+                            self.there_and_back()
+                        self.assertEqual(self.js(NOTE + ".value"), words)
+                    if way == "another task":
+                        self.there_and_back()
+                    else:
+                        self.reload_page()
+                    helpers.eventually(lambda: self.stored() == words)
+                    self.until(self.tab, self.IN_TAB + " === null")
+
+    def test_they_are_told_when_a_note_does_not_get_through_after_they_left_and_it_is_tried_again(self):
+        self.open_board(ready="!!" + NOTE)
+        self.again_after(1500)
+        with self.busy_board():
+            self.write(NOTE, "Only on Monday")
+            self.to_task("t/two", "Second task")
+            self.until(self.tab, "/Approve the reply.*not saved yet/.test(document.getElementById('toast').textContent)")
+        helpers.eventually(lambda: self.stored() == "Only on Monday")      # they did not go back to it
+        self.until(self.tab, "/Approve the reply.*is saved now/.test(document.getElementById('toast').textContent)")
+        self.until(self.tab, self.IN_TAB + " === null")
+        self.assertEqual(self.js("[%s, %s.value]" % (TITLE, NOTE)), ["Second task", ""])
+
+    def test_after_a_lost_answer_and_another_task_the_next_words_take_the_place_of_the_old_ones(self):
+        for then in ("Only on Friday", ""):
+            with self.subTest(then=then):
+                self.store.set_note("t/mail", "", actor="founder")
+                self.note_answers_lost(1, hold=False)
+                self.again_after(600000)
+                self.write(NOTE, "Only on Monday")
+                self.to_task("t/two", "Second task")
+                helpers.eventually(lambda: self.stored() == "Only on Monday")
+                self.to_task("t/mail", "Approve the reply")
+                self.leave_note(then)
+                self.until(self.tab, self.NSTATE + " === 'Saved' || !%s" % self.NSTATE)
+                helpers.eventually(lambda: self.stored() == then)
+                time.sleep(1)
+                self.assertEqual([self.stored(), self.js(NOTE + ".value"), self.js(self.IN_TAB)], [then, then, None])
+
+    def test_two_saves_that_would_finish_out_of_order_leave_the_last_one(self):
+        self.open_board(ready="!!" + NOTE)
+        self.js("""(() => { const f = window.fetch; window.__n = 0; window.fetch = async (u, o) => {
+            if (String(u).endsWith('/note') && ++window.__n === 1) await new Promise(r => setTimeout(r, 1500));
+            return f(u, o); }; return true; })()""")
+        self.leave_note("Ring Sam")
+        self.leave_note("Ring Ann")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        time.sleep(2)
+        self.assertEqual([self.stored(), self.js(NOTE + ".value")], ["Ring Ann", "Ring Ann"])
+
+    def test_words_typed_in_the_card_opened_again_while_the_first_save_runs(self):
+        self.open_board(ready="!!" + NOTE)
+        self.js("""(() => { const f = window.fetch; window.__n = 0; window.fetch = async (u, o) => {
+            if (String(u).endsWith('/note') && ++window.__n === 1) await new Promise(r => { window.__go = r; });
+            return f(u, o); }; return true; })()""")
+        self.leave_note("Ring Sam")
+        self.there_and_back()
+        self.assertEqual(self.js(NOTE + ".value"), "Ring Sam")
+        self.write(NOTE, "Ring Sam and Ann")
+        self.js("window.__go(); true")
+        helpers.eventually(lambda: self.stored() == "Ring Sam")
+        self.assertEqual(self.js(NOTE + ".value"), "Ring Sam and Ann")
+        self.js("document.activeElement.blur(); true")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        self.assertEqual([self.stored(), self.js(self.IN_TAB)], ["Ring Sam and Ann", None])
+
+    def test_a_note_that_had_arrived_does_not_come_back_over_what_another_device_wrote(self):
+        for now in ("", "Ring Ann"):
+            with self.subTest(now=now):
+                self.store.set_note("t/mail", "", actor="founder")
+                self.note_answers_lost(1, hold=False)
+                self.again_after(600000)
+                self.write(NOTE, "Ring Sam")
+                self.to_task("t/two", "Second task")
+                helpers.eventually(lambda: self.stored() == "Ring Sam")
+                self.store.set_note("t/mail", now, actor="founder", base="Ring Sam")
+                time.sleep(3)
+                self.to_task("t/mail", "Approve the reply")
+                self.until(self.tab, NOTE + ".value === " + json.dumps(now))
+                self.assertEqual([self.stored(), self.js(self.IN_TAB)], [now, None])
+
+    def test_an_agents_note_written_meanwhile_stays_with_his_kept_words(self):
+        self.open_board(ready="!!" + NOTE)
+        with self.busy_board():
+            self.leave_note("Only on Monday")
+            self.until(self.tab, self.NSTATE + ".startsWith('Not saved')")
+            self.to_task("t/two", "Second task")
+        self.store.set_note("t/mail", "The invoice came", actor="agent")
+        self.to_task("t/mail", "Approve the reply")
+        helpers.eventually(lambda: "Only on Monday" in self.stored())
+        self.assertTrue(self.stored().startswith("Only on Monday\n") and self.stored().endswith("The invoice came"), self.stored())
+
+    def test_words_they_took_back_do_not_return_when_the_first_save_arrives_late(self):
+        self.open_board(ready="!!" + NOTE)
+        self.again_after(600000)
+        self.js("""(() => { const f = window.fetch; let n = 0; window.fetch = (u, o) => {
+            if (String(u).endsWith('/note') && ++n === 1) { window.__late = () => f(u, { ...o, signal: undefined }).then(() => { window.__came = true; }); return Promise.reject(new TypeError('Failed to fetch')); }
+            return f(u, o); }; return true; })()""")
+        self.leave_note("Ring Sam")
+        self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+        self.leave_note("")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        self.js("window.__late(); true")
+        self.until(self.tab, "window.__came === true")
+        time.sleep(1)
+        self.assertEqual([self.stored(), self.js(NOTE + ".value")], ["", ""])
+
+    def test_many_wordings_without_an_answer_leave_only_the_last(self):
+        self.note_answers_lost(1)
+        self.again_after(600000)
+        self.leave_note("Wording 1")
+        self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+        self.js("window.__f0 = window.fetch; window.fetch = () => Promise.reject(new TypeError('Failed to fetch')); true")
+        for i in range(2, 10):
+            self.leave_note("Wording %d" % i)
+            self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+        self.js("window.fetch = window.__f0; true")
+        self.leave_note("Wording 10")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        self.assertEqual(self.stored(), "Wording 10")
+
+    def test_many_long_wordings_without_an_answer_still_fit_in_one_request(self):
+        self.open_board(ready="!!" + NOTE)
+        self.js("(() => { const f = window.fetch; window.__down = true; window.fetch = (u, o) => window.__down && String(u).endsWith('/note') ? Promise.reject(new TypeError('Failed to fetch')) : f(u, o); return true; })()")
+        for i in range(20):
+            self.write(NOTE, "\u6c49" * 19000 + str(i))
+            self.js(NOTE + "._save().then(() => { window.__tried = %d }); true" % i)
+            self.until(self.tab, "window.__tried === %d" % i)
+        self.js("window.__down = false; true")
+        self.write(NOTE, "short words")
+        self.js(NOTE + ".blur(); true")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        self.assertEqual(self.stored(), "short words")
+
+    def test_it_is_tried_again_also_with_the_cursor_in_the_box_and_after_streaming_mode(self):
+        self.open_board(ready="!!" + NOTE)
+        self.again_after(700)
+        with self.busy_board():
+            self.write(NOTE, "Ring Sam")
+            self.js("%s.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true })); true" % NOTE)
+            self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        self.assertEqual([self.stored(), self.js("document.activeElement === " + NOTE)], ["Ring Sam", True])
+        with self.busy_board():
+            self.leave_note("Ring Ann")
+            self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+            self.to_task("t/two", "Second task")
+            self.js("window.confirm = () => true; document.getElementById('stream-toggle').click(); true")
+            self.until(self.tab, "document.documentElement.hasAttribute('data-stream') && !!" + NOTE)
+        time.sleep(2)
+        self.assertEqual(self.stored(), "Ring Sam")
+        self.js("document.getElementById('stream-toggle').click(); true")
+        helpers.eventually(lambda: self.stored() == "Ring Ann")
+
+    def test_words_like_a_password_do_not_make_it_forget_what_was_sent_before(self):
+        for air in ("", "?stream=1"):
+            with self.subTest(air=air):
+                self.store.set_note("t/mail", "", actor="founder")
+                self.note_answers_lost(1, query=air)
+                self.again_after(600000)
+                self.leave_note("Ring Sam")
+                self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+                self.write(NOTE, "use " + "sk_" + "live_" + "4eC39HqLyjWDarjtT1zdp7dc4eC39Hq")
+                self.assertNotIn("4eC39", self.js(self.IN_TAB))
+                with self.busy_board():
+                    self.reload_page()
+                    self.until(self.tab, NOTE + ".value === 'Ring Sam' || " + self.NSTATE + " === 'Saved'")
+                    self.until(self.tab, "!%s.disabled" % NOTE)
+                    self.leave_note("Ring Ann")
+                self.leave_note("Ring Ann")
+                self.until(self.tab, self.NSTATE + " === 'Saved'")
+                self.assertEqual(self.stored(), "Ring Ann")
+
+    AIR = {"query": "?stream=1", "hold": False}
+
+    def air_there_and_back(self):
+        ids = [self.store.get(k)["id"] for k in ("t/two", "t/mail")]
+        for i in ids:
+            self.js("location.hash = '#view=todo&task=%s'; true" % i)
+            self.until(self.tab, "(document.querySelector('.card') || {dataset: {}}).dataset.id === '%s' && !!%s" % (i, NOTE))
+
+    def test_on_air_emptying_the_box_takes_a_note_back_whose_answer_was_lost(self):
+        for was in ("", "Old words"):
+            for away in (False, True):
+                with self.subTest(was=was, away=away):
+                    self.store.set_note("t/mail", was, actor="founder")
+                    self.note_answers_lost(1, **self.AIR)
+                    self.again_after(600000)
+                    self.leave_note("Only on Monday")
+                    self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+                    helpers.eventually(lambda: "Only on Monday" in self.stored())
+                    if away:
+                        self.js("window.__f0 = window.fetch; window.fetch = (u, o) => String(u).endsWith('/note') ? Promise.reject(new TypeError('Failed to fetch')) : window.__f0(u, o); true")
+                        self.air_there_and_back()
+                        self.assertEqual(self.js(NOTE + ".value"), "Only on Monday")
+                        self.js("window.fetch = window.__f0; true")
+                    self.leave_note("")
+                    helpers.eventually(lambda: self.stored() == was)
+                    self.until(self.tab, self.NSTATE + " === 'Saved'")
+                    self.assertIsNone(self.js(self.IN_TAB))
+
+    def test_on_air_words_whose_answer_was_lost_go_also_when_something_stands_below_them(self):
+        for then, want in (("", "Old words\nLater"), ("Ring Ann", "Old words\nRing Ann\nLater")):
+            with self.subTest(then=then):
+                self.store.set_note("t/mail", "Old words", actor="founder")
+                self.note_answers_lost(1, **self.AIR)
+                self.again_after(600000)
+                self.leave_note("Ring Sam")
+                self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+                helpers.eventually(lambda: "Ring Sam" in self.stored())
+                self.store.set_note("t/mail", "Later", actor="founder", append=True)      # on their phone
+                self.leave_note(then)
+                self.until(self.tab, self.NSTATE + " === 'Saved'")
+                self.assertEqual(self.stored(), want)
+
+    def test_on_air_a_note_emptied_while_it_is_being_saved_is_taken_back(self):
+        for leave_first in (True, False):
+            with self.subTest(leave_first=leave_first):
+                self.store.set_note("t/mail", "Old words", actor="founder")
+                self.open_board(query="?stream=1", ready="!!" + NOTE)
+                self.js("""(() => { const f = window.fetch; let n = 0; window.fetch = async (u, o) => {
+                    if (String(u).endsWith('/note') && ++n === 1) await new Promise(r => { window.__go = r; });
+                    return f(u, o); }; return true; })()""")
+                self.leave_note("Ring Sam")
+                self.air_there_and_back()
+                self.assertEqual(self.js(NOTE + ".value"), "Ring Sam")
+                self.write(NOTE, "")
+                if leave_first:
+                    self.js("document.activeElement.blur(); true")
+                self.js("window.__go(); true")
+                if not leave_first:
+                    helpers.eventually(lambda: "Ring Sam" in self.stored())
+                    self.js("document.activeElement.blur(); true")
+                self.until(self.tab, self.NSTATE + " === 'Saved' && " + self.IN_TAB + " === null")
+                helpers.eventually(lambda: self.stored() == "Old words")
+
+    def test_on_air_the_line_turns_to_saved_by_itself_and_the_note_is_there_once(self):
+        self.note_answers_lost(1, **self.AIR)
+        self.again_after(1500)
+        self.leave_note("Only on Monday")
+        self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+        self.until(self.tab, self.NSTATE + " === 'Saved'")
+        self.assertEqual([self.stored(), self.js(NOTE + ".value"), self.js(self.IN_TAB)], ["Only on Monday", "", None])
+
+    def test_on_air_a_kept_note_is_added_once_after_another_task_and_a_reload(self):
+        for way in (self.air_there_and_back, self.reload_page):
+            for then in ("Only on Monday", "Only on Friday"):
+                with self.subTest(way=way.__name__, then=then):
+                    self.store.set_note("t/mail", "Old words", actor="founder")
+                    self.note_answers_lost(1, **self.AIR)
+                    self.again_after(600000)
+                    self.leave_note("Only on Monday")
+                    self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+                    with self.busy_board():
+                        way()
+                        self.until(self.tab, self.NSTATE + ".startsWith('Not saved, or')")
+                        self.assertEqual(self.js(NOTE + ".value"), "Only on Monday")
+                    self.leave_note(then)
+                    helpers.eventually(lambda: self.stored() == "Old words\n" + then)
+                    self.until(self.tab, self.IN_TAB + " === null")
+                    time.sleep(1)
+                    self.assertEqual(self.stored(), "Old words\n" + then)
+
+    def test_a_save_that_waits_its_turn_never_goes_out_in_the_other_mode(self):
+        self.open_board(ready="!!" + NOTE)
+        self.js("""(() => { const f = window.fetch; window.__modes = []; window.fetch = async (u, o) => {
+            if (String(u).endsWith('/note')) { window.__modes.push([o.headers['X-Ftask-Stream'], JSON.parse(o.body).note]); if (window.__modes.length === 1) await new Promise(r => { window.__go = r; }); }
+            return f(u, o); }; return true; })()""")
+        self.leave_note("Ring Sam")
+        self.write(NOTE, "Ring Sam and Ann")
+        self.js("document.getElementById('stream-toggle').click(); true")
+        self.until(self.tab, "document.documentElement.hasAttribute('data-stream')")
+        self.js("window.__go(); true")
+        helpers.eventually(lambda: self.stored() == "Ring Sam")
+        time.sleep(1)
+        self.assertEqual(self.js("window.__modes"), [["0", "Ring Sam"]])
+        self.js("window.confirm = () => true; document.getElementById('stream-toggle').click(); true")
+        helpers.eventually(lambda: self.stored() == "Ring Sam and Ann")
+
+    def test_a_note_refused_while_signed_out_goes_after_they_sign_in_and_asks_nothing_meanwhile(self):
+        self.open_board(ready="!!" + NOTE)
+        self.again_after(500)
+        self.js("""(() => { const f = window.fetch; window.__out = true; window.fetch = (u, o) => window.__out && String(u) !== '/api/login' ? Promise.resolve(new Response('{}', { status: 401 })) : f(u, o); return true; })()""")
+        self.leave_note("Ring Sam")
+        self.until(self.tab, "document.getElementById('signin').open")
+        self.js("document.getElementById('signin-cancel').click(); true")
+        self.until(self.tab, self.NSTATE + ".startsWith('Not saved')")
+        time.sleep(2)
+        self.assertFalse(self.js("document.getElementById('signin').open"), "it asks to sign in by itself")
+        self.js("window.__out = false; window.dispatchEvent(new StorageEvent('storage', { key: 'ftask_session', newValue: 'x' })); true")      # they signed in, in another tab
+        helpers.eventually(lambda: self.stored() == "Ring Sam")
+
+    def test_words_go_with_a_moved_post_also_when_another_edited_one_changed_or_went(self):
+        for name, after, boxes in (("changed", lambda a, b: [{**a, "value": "New"}, a, {**b, "value": "Post B2"}], ["New", "W1", "Post B2"]),
+                                   ("went", lambda a, b: [{**a, "value": "New"}, a], ["New", "W1"])):
+            with self.subTest(name):
+                a, b = self.two_posts("W1", "W2")
+                self.steps_are(*after(a, b))
+                self.js("window.__save(); true")
+                self.until(self.tab, self.BOX % 1 + " && " + self.BOX % 0 + ".value === 'New'")
+                self.until(self.tab, self.GONE + ".length === 1")
+                for again in (False, True):
+                    if again:
+                        self.reload_page()
+                        time.sleep(1.5)
+                    self.assertEqual([self.boxes(), self.js(self.GONE), self.js(self.BESIDE)], [boxes, ["W2"], []])
+
+    def test_the_focus_never_goes_from_one_notice_to_the_dismiss_of_another(self):
+        a, b = self.two_posts("W1")
+        self.js("window.__save(); true")                      # not this one: two notices first
+        self.until(self.tab, "!!document.querySelector('.ap-state button')")
+        self.store.set_approval("t/mail", 0, "clear", actor="founder")
+        c, d = [{**a, "value": v} for v in ("Post C", "Post D")]
+        self.steps_are(c, d, a, b)
+        self.reload_page()
+        self.js("sessionStorage.clear(); true")
+        self.reload_page()
+        for i, w in enumerate(("One", "Two", "W1")):
+            self.write(self.BOX % i, w, focus=False)
+        self.steps_become(a, b)
+        self.until(self.tab, self.GONE + ".length === 2")
+        self.js("window.__save = null; true")
+        self.js(self.HOLD % "approve")
+        self.until(self.tab, "[...document.querySelectorAll('.approve-step')[0].querySelectorAll('button')].some(x => !x.disabled && /my changes/.test(x.textContent))")
+        self.js(self.CHANGES % (0, "my changes"))
+        self.until(self.tab, "!!window.__save")
+        self.js("document.querySelectorAll('.card .step-gone button')[1].focus(); true")
+        self.steps_are({**a, "value": "New"}, a, b)
+        self.js("window.__save(); true")
+        self.until(self.tab, "document.querySelectorAll('.approve-step').length === 3")
+        time.sleep(1)
+        self.assertEqual([self.boxes()[:2], sorted(self.js(self.GONE)), self.js("document.activeElement.tagName")], [["New", "W1"], ["One", "Two"], "H3"])
 
     def test_undo_while_they_go_away_and_come_back(self):
         self.third()

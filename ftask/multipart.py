@@ -166,13 +166,14 @@ def display_name(h: dict) -> str:
     return "".join(c for c in raw if c.isprintable() and c not in '<>"')[:80].strip()
 
 
-def parse(read, length: int, boundary: str, check_token, limits: Limits | None = None, refused: list | None = None) -> tuple[dict, list[UploadedFile], int]:
+def parse(read, length: int, boundary: str, check_token, limits: Limits | None = None, refused: list | None = None, sized: bool = False) -> tuple[dict, list[UploadedFile], int]:
     """Read a whole multipart body. `read(n)` is the socket's read; `length` the Content-Length; `check_token(value)` says
     whether the first field's value is the right form token. Returns (text fields as {name: [values]}, files, bytes left unread
     after the closing boundary). Raises UploadRefused. With `refused` (a list), a file over a limit or of the wrong type is
-    dropped and described in that list, and the rest of the form is still returned."""
+    dropped and described in that list, and the rest of the form is still returned. `sized`: `check_token` itself refuses a body over
+    the limit, once it knows who is asking."""
     lim, lenient = limits or Limits(), refused is not None
-    if length < 0 or length > (lenient_body(lim) if lenient else lim.body):
+    if length < 0 or not sized and length > (lenient_body(lim) if lenient else lim.body):
         raise UploadRefused(413, "That is too large for one form.")
     s = _Stream(read, length)
     s.buf += b"\r\n"                       # so that the first boundary matches like every other one

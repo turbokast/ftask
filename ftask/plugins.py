@@ -20,17 +20,21 @@ A plugin may also define
 
 to answer a form POST to /x/<mount><sub> (an ordinary application/x-www-form-urlencoded browser form; the plugin's page runs no script of its own). The
 board does the safety work first, so the plugin never sees a request that failed it: the Host check, a same-origin
-Origin or Referer, the human's signed-in session cookie, and a per-session token that the page must carry in a hidden
+Origin or Referer, and the human's sign-in as a per-session token that the page must carry in a hidden
 field. A plugin writes that field as `<input type="hidden" name="_ftoken" value="__FTASK_FORM_TOKEN__">`; the board
 serves it empty and adds one small script that puts the token in what the signed-in tab sends, never in the page (from /api/form-token, which answers only to
-the session header, so the cookie alone, which other local servers can receive, never gets a token). The body is at most MAX_FORM_BYTES. Return
+the session header, so the read-only link token never gets one). The body is at most MAX_FORM_BYTES. Return
 (303, "/x/<mount>/...") to send the browser to a page (post, redirect, get: a reload never posts twice), or any other
 status with a whole HTML page. A plugin without board_post answers 405 and behaves exactly as before.
+
+A GET must never change anything: a link from anywhere opens the page signed in (the board's link worker, links.py, adds the read-only
+token to every navigation), and the worker's requests always look same-origin, so Referer and Sec-Fetch-Site say nothing on a GET.
+Other sites cannot read or frame the page, and a POST has its form token.
 
 A plugin may ask for pictures: `FILE_POSTS = ("/save",)` lists the sub-paths whose form may be a
 multipart/form-data post, and for those the board calls `board_post(sub, form, files)` with a third argument, a list of
 `multipart.UploadedFile(field, kind, data)` (kind is jpeg, png, webp or gif, taken from the file's own first bytes). Every
-gate above still applies first (Host, same-origin Origin or Referer, session cookie, form token, no streaming mode), and the
+gate above still applies first (Host, same-origin Origin or Referer, form token, no streaming mode), and the
 token must be the FIRST field of the form, so a request without it is refused before any file is read. Limits, firm and
 enforced while reading (ftask/multipart.py): at most 6 files a post, 8 MB each, 24 MB in all, only those four picture
 types, text fields 512 KB together. File names and the browser's own file types are never used. A sub-path not in FILE_POSTS
@@ -44,7 +48,9 @@ the text fields and the good pictures arrive as usual, and `refused` lists each 
 to answer a GET with a picture instead of a page: (status, content type, bytes, download file name) where the content type is
 one of FILE_CTYPES (pictures, CSS, fonts, and text/html for a whole built page), or None for "not a file, use board_page". It is
 served only to the signed-in session, never in streaming mode, with nosniff and no-store. A picture is a download
-(Content-Disposition: attachment) unless the query has `inline=1`; CSS, fonts and HTML are inline. HTML is served with
+(Content-Disposition: attachment) unless the query has `inline=1`; CSS, fonts and HTML are inline. Do not use the `download`
+attribute on a link: browsers fetch such a link past the board's link worker, so it would arrive not signed in. The board takes it off
+your board_page pages, but cannot in a built HTML file. HTML is served with
 FILE_HTML_CSP (no script, ever) and `X-Robots-Tag: noindex`; every other file with `default-src 'none'; sandbox`. Plugin pages are never shown
 in streaming mode (they usually list other people's names and numbers), and a plugin that fails to import or raises
 gives a short error page, never a traceback. When a .py file of the plugin's top-level package changes on disk, its

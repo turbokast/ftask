@@ -214,13 +214,13 @@ class UploadHttpTests(TempDbCase):
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(lambda: (self.srv.shutdown(), self.srv.server_close()))
         self.session = self.srv.app.sessions.create()
-        self.cookie = self.srv.app.sessions.cookie_for(self.session)
+        self.link = self.srv.app.sessions.link_for(self.session)
         self.addCleanup(lambda: [plugins.sys.modules.pop(n, None) for n in ("ftdemo_up_plugin", "ftdemo_plain_plugin")])
 
-    def req(self, method, path, body=None, headers=None, cookie=True):
+    def req(self, method, path, body=None, headers=None, link=True):
         h = {"Host": f"localhost:{self.port}"}
-        if cookie:
-            h["Cookie"] = f"ftask_session={self.cookie}"
+        if link:
+            h["X-Ftask-Link"] = self.link
         h.update(headers or {})
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         c.request(method, path, body=body, headers=h)
@@ -231,11 +231,11 @@ class UploadHttpTests(TempDbCase):
         return out
 
     def token(self, mount="updemo", session=None):
-        st, body, _ = self.req("GET", "/api/form-token", headers={"X-Ftask-Session": session or self.session}, cookie=False)
+        st, body, _ = self.req("GET", "/api/form-token", headers={"X-Ftask-Session": session or self.session}, link=False)
         self.assertEqual(st, 200, body)
         return json.loads(body)["token"]
 
-    def up(self, parts=None, token=True, origin=True, path="/x/updemo/save", extra=None, cookie=True, body=None, ctype=None):
+    def up(self, parts=None, token=True, origin=True, path="/x/updemo/save", extra=None, link=False, body=None, ctype=None):
         parts = list(parts if parts is not None else [("a", "hi")])
         if token is True:
             parts = [("_ftoken", self.token())] + parts
@@ -245,16 +245,11 @@ class UploadHttpTests(TempDbCase):
         if origin:
             h["Origin"] = f"http://localhost:{self.port}"
         h.update(extra or {})
-        st, data, hdr = self.req("POST", path, body if body is not None else multipart(parts), h, cookie=cookie)
+        st, data, hdr = self.req("POST", path, body if body is not None else multipart(parts), h, link=link)
         return st, data.decode("utf-8", "replace"), hdr
 
     def plugin(self):
         return __import__("ftdemo_up_plugin")
-
-    def test_a_planted_cookie_of_the_same_name_does_not_block_a_form_with_files(self):
-        planted = {"Cookie": f"ftask_session=junk; ftask_session={self.cookie}"}
-        self.assertEqual(self.up([("pics", ("a.jpg", JPEG, "image/jpeg"))], cookie=False, extra=planted)[0], 200)
-        self.assertEqual(self.up(token="WRONG", cookie=False, extra=planted)[0], 403)
 
     def test_a_good_upload_reaches_the_plugin_with_its_files(self):
         st, body, hdr = self.up([("a", "hello é"), ("pics", ("../../etc/passwd.jpg", JPEG, "image/jpeg")), ("pics", ("b.webp", WEBP, "image/webp"))])
@@ -283,12 +278,12 @@ class UploadHttpTests(TempDbCase):
         self.assertEqual(self.up(pic, token=tok, extra={"Origin": "null"})[0], 403)
         self.assertEqual(self.up(pic, token=tok, extra={"Sec-Fetch-Site": "cross-site"})[0], 403)
         self.assertEqual(self.up(pic, token=tok, extra={"Host": "evil.example"})[0], 403)
-        self.assertEqual(self.up(pic, token=tok, cookie=False)[0], 401)
-        self.assertEqual(self.up(pic, token=tok, cookie=False, extra={"X-Ftask-Session": self.session})[0], 401)
-        self.assertEqual(self.up(pic, token=tok, extra={"Cookie": f"ftask_session={self.cookie}; ftask_stream=1"})[0], 403)
+        self.assertEqual(self.up(pic, token=False, extra={"X-Ftask-Session": self.session, "X-Ftask-Link": self.link})[0], 403)      # the form's token is the sign-in
+        self.assertEqual(self.up(pic, token=tok, extra={"Cookie": "ftask_stream=1"})[0], 403)
         other = self.srv.app.sessions.create()
         foreign = self.token(session=other)
-        self.assertEqual(self.up(pic, token=foreign)[0], 403)                                   # another session's token
+        self.srv.app.sessions.revoke(other)
+        self.assertEqual(self.up(pic, token=foreign)[0], 403)                                   # the token of a session that has ended
         self.assertEqual(self.up(pic, token=tok, origin=False, extra={"Referer": f"http://localhost:{self.port}/x/updemo"})[0], 200)
         self.assertEqual(len(self.plugin().SEEN), 1)                                            # only the one good request got through
 
@@ -311,8 +306,8 @@ class UploadHttpTests(TempDbCase):
         self.assertEqual((st, "JPEG, PNG, WebP or GIF" in text), (415, True))
         st, text, _ = self.up([("pics", ("a.svg", b"<svg onload=alert(1)/>", "image/svg+xml"))])
         self.assertEqual(st, 415)
-        st, text, _ = self.up(body=b"x" * (mp.MAX_TEXT_BYTES + mp.MAX_TOTAL_BYTES + mp.MAX_PART_HEADER_OVERHEAD + 10))
-        self.assertEqual(st, 413)
+        st, text, _ = self.up([("a", "x" * (mp.MAX_TEXT_BYTES + mp.MAX_TOTAL_BYTES + mp.MAX_PART_HEADER_OVERHEAD + 10))])
+        self.assertEqual((st, "24 MB in all" in text), (413, True))
         self.assertEqual(self.plugin().SEEN, [])
         self.assertEqual(self.req("GET", "/")[0], 200)
         self.assertEqual(self.up(pics(6))[0], 200)
@@ -364,8 +359,8 @@ class UploadHttpTests(TempDbCase):
         self.assertIn("sandbox", hdr["Content-Security-Policy"])
         st, data, hdr = self.req("GET", "/x/updemo/pic.png?inline=1")
         self.assertTrue(hdr["Content-Disposition"].startswith("inline"))
-        self.assertEqual(self.req("GET", "/x/updemo/pic.png", cookie=False)[0], 401)
-        self.assertEqual(self.req("GET", "/x/updemo/pic.png", headers={"Cookie": f"ftask_session={self.cookie}; ftask_stream=1"})[0], 403)
+        self.assertEqual(self.req("GET", "/x/updemo/pic.png", link=False)[0], 401)
+        self.assertEqual(self.req("GET", "/x/updemo/pic.png", headers={"Cookie": "ftask_stream=1"})[0], 403)
         st, data, hdr = self.req("GET", "/x/updemo/evil")                                         # a plugin may not hand out script as a file
         self.assertEqual(st, 502)
         self.assertNotIn(b"alert(1)", data)
@@ -378,8 +373,8 @@ class UploadHttpTests(TempDbCase):
         self.assertIn("noindex", hdr["X-Robots-Tag"])
         self.assertEqual(hdr["Cache-Control"], "no-store")
         self.assertNotIn("Content-Disposition", hdr)
-        self.assertEqual(self.req("GET", "/x/updemo/page.html", cookie=False)[0], 401)
-        self.assertEqual(self.req("GET", "/x/updemo/page.html", headers={"Cookie": f"ftask_session={self.cookie}; ftask_stream=1"})[0], 403)
+        self.assertEqual(self.req("GET", "/x/updemo/page.html", link=False)[0], 401)
+        self.assertEqual(self.req("GET", "/x/updemo/page.html", headers={"Cookie": "ftask_stream=1"})[0], 403)
         st, data, hdr = self.req("GET", "/x/updemo/s.css")
         self.assertEqual((st, hdr["Content-Type"]), (200, "text/css"))
         self.assertTrue(hdr["Content-Disposition"].startswith("inline"))

@@ -97,6 +97,14 @@ class CliServiceTests(TempDbCase):
                        "--allow-host", "box.example.ts.net", "--allow-host", "other.lan", env=self.isolated, check=0)
         self.assertIn("--allow-host box.example.ts.net --allow-host other.lan", p.stdout)
 
+    def test_a_python_without_scrypt_replaces_nothing(self):
+        unit = self.home / "Library/LaunchAgents/ftask.serve.plist"
+        with mock.patch.dict(os.environ, self.isolated), mock.patch.object(service.auth.hashlib, "scrypt", None), \
+                mock.patch.object(service, "_run", side_effect=AssertionError("touched the service")):
+            with self.assertRaisesRegex(service.FtaskError, "without scrypt"):
+                service.install("launchd", "127.0.0.1", 4999, False, True)
+        self.assertFalse(unit.exists())
+
     def test_install_no_start_launchd(self):
         self.ftask("service", "install", "--manager", "launchd", "--no-start", env=self.isolated, check=0)
         plist = self.home / "Library/LaunchAgents/ftask.serve.plist"
@@ -215,7 +223,7 @@ class CliServiceTests(TempDbCase):
     def test_on_windows_a_refused_install_starts_the_old_board_again(self):
         port, did = int(self.port(taken="::1")), []
         with mock.patch.object(service, "_need_windows"), mock.patch.object(service, "_stop_background", lambda: did.append("stop") or True), \
-                mock.patch.object(service, "_start_background", lambda: did.append("start")), mock.patch.object(service, "_in_the_way", lambda *a: "[::1]:%d" % port), \
+                mock.patch.object(service, "_start_background", lambda: did.append("start")), mock.patch.object(service, "background_argv", lambda: ["ftask"]), mock.patch.object(service, "_in_the_way", lambda *a: "[::1]:%d" % port), \
                 mock.patch.object(service, "_write_json", side_effect=AssertionError), mock.patch.object(service, "_run_entry", side_effect=AssertionError), \
                 self.assertRaisesRegex(service.FtaskError, "already listens"):
             service._install_windows("127.0.0.1", port, False, True, ())

@@ -4,7 +4,6 @@ import http.server
 import json
 import os
 import shutil
-import socket
 import subprocess
 import tempfile
 import threading
@@ -20,14 +19,6 @@ import wsclient
 CHROME = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
 if os.name == "nt" and not CHROME:
     CHROME = next((p for p in (os.path.join(os.environ.get(v, ""), r"Google\Chrome\Application\chrome.exe") for v in ("ProgramFiles", "ProgramFiles(x86)")) if os.path.isfile(p)), None)
-
-
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
 
 
 class Tab:
@@ -60,24 +51,23 @@ class Tab:
 class ChromeCase(TempDbCase):
     def setUp(self):
         super().setUp()
-        self.port = free_port()
-        assert self.port not in (9222, 9223)
         # Chrome's own downloads go to the temporary folder and stay there when it is stopped early: give it one inside the
         # test's folder, which is deleted with it. TMPDIR is for Linux and macOS, TEMP and TMP for Windows.
         chrome_tmp = self.tmp / "ct"
         chrome_tmp.mkdir()
         self.proc = subprocess.Popen(
             [CHROME, "--headless=new", "--no-first-run", "--disable-gpu", "--no-sandbox", f"--user-data-dir={self.tmp / 'chrome'}",
-             f"--remote-debugging-port={self.port}", "--remote-debugging-address=127.0.0.1", "about:blank"],
+             "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             env=dict(os.environ, **{k: str(chrome_tmp) for k in ("TMPDIR", "TEMP", "TMP")}), **osdep.own_group())
         self.addCleanup(self.stop_chrome)
         deadline = time.time() + 30
         while time.time() < deadline:
-            try:
+            try:                                              # Chrome picks the port and writes it down: one picked here could be taken by another test before Chrome had it
+                self.port = int((self.tmp / "chrome" / "DevToolsActivePort").read_text().split()[0])
                 urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/version", timeout=1).read()
                 break
-            except OSError:
+            except (OSError, ValueError, IndexError):
                 time.sleep(0.2)
         else:
             self.fail("headless Chrome did not start")
@@ -108,10 +98,20 @@ class ChromeCase(TempDbCase):
         time.sleep(0.7)
         self.assertEqual(read(), want)
 
+    def reload_tab(self, tab, before=""):
+        """Reload, and come back only when the new page is there: location.reload() returns at once, and the page before still answers for a while."""
+        self.ev(tab, before + "window.__old = true; location.reload(); true")
+        self.until(tab, "!window.__old && document.readyState === 'complete'")
+
     def until(self, tab, expr, timeout=15):
         end = time.time() + timeout
         while time.time() < end:
-            v = self.ev(tab, expr)
+            try:
+                v = self.ev(tab, expr)
+            except (RuntimeError, AssertionError) as e:
+                if "navigated or closed" not in str(e) and "properties of null" not in str(e):
+                    raise
+                v = None                # asked while it was going to the next page, or before all of it was there
             if v:
                 return v
             time.sleep(0.15)

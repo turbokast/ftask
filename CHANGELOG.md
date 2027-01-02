@@ -1,5 +1,112 @@
 # Changelog
 
+## 0.9.0 - 2027-01-02
+
+* **A download of an ftask Cloud board opens here.** `ftask import ftask-export.zip` adds its tasks, steps, answers, messages, history and files to your board, once you have given your passphrase. What is on your board already is not changed, and the same file twice adds nothing twice. When anything in the file is
+  damaged, nothing is added. Project notes stay in the download, and on a board of several people each message starts with its writer's name.
+  When an agent's file is missing in the download or not as it was, your decision about a text on that task that was not sent yet is to be made again.
+* **A key or token in an agent's reply is refused,** by the same check that a note had already. So is one in `ftask handled`, and in what the tools `ftask_reply`, `ftask_handled` and `ftask_close` say. Nothing is stored, and the agent is told what to do instead.
+  It goes by what a key looks like: a short password, or a token inside a link, is not recognised, and a long id, a full commit, a file's hash or a long file name with a digit in it can be refused too. The first 8 characters, or a shorter name, will do.
+* **So is one in what a task waits for, and in why it was put off:** `ftask wait --on`, `ftask agent defer --reason`, and `--waiting-on` and `--defer-reason` of `ftask add`. Nothing is changed then.
+  And an agent with a long name with digits in it can give evidence or a reason again: that name looked like a key itself. It is cut short in the note now; the history has it whole.
+* **A file name with a date in it is no longer taken for a password.** A message, note or answer with a name such as `2026-12-31-weekly-sales-report-summary.md`, or the full path of that file, was refused with *This looks like a password, key or token*.
+  A name of plain lower-case words and dates joined by dashes is let through now, and so is its path when the folders are plain lower-case words too (`/Users` on a Mac counts). Anything else, and it is checked as before.
+* **On a Mac, ftask says so when its Python cannot keep a passphrase.** `uv tool install ftask` may take the Python 3.9 that comes with Apple's developer tools. That one has no scrypt, so `ftask passphrase` ended in a traceback, and a board started with it
+  let nobody in. `ftask passphrase`, `ftask serve` and `ftask service install` now say what to run instead (`uv tool install --force --python 3.13 ftask`), and a board that runs already is left running.
+* **The board starts without waiting for a name from the network.** With `--host 0.0.0.0` it asked for the computer's full name first: on the Mac we tried that took 40 seconds, and `ftask service install` gives up after 30. That name is let in as soon as it is known now.
+* **Waking an agent in tmux knows a Python program on a Mac,** where the running program is called *Python*, with a capital.
+* **A new board says how to connect an agent.** Until the first task has come, *To do* shows *Connect your first agent*: pick yours, copy its line, and see what to say to it. Before, a new board only said *All clear*.
+* **Next goes on from a *Done for you* card.** Opening one moved it to the end of the list behind your back, so *Next* and `j` did nothing there, and *Open first* could leave you stuck on it. It keeps its place at the top while it is open.
+* **A search says where the task is.** Beside *No matches* a wide window said *All clear. Nothing needs you right now*, also with tasks open. It says *No matches* now, and when the words are in *Waiting*, or in a finished task the board still lists, it says that, with a button to go there.
+* **The message after *Mark done* stands over the list, not over the card,** in a window that shows both. There it could cover the note box, or the buttons of a short card.
+* *Saved. Nothing is listening yet* under your message goes once the agent has answered.
+* `ftask add --json`: `"by"` in the JSON is who did it, as `--by` is. Before, the history named another agent, and a note said that no `--by` was given. `--by` and `FTASK_BY` come before it.
+* **One agent sends an approved text.** Two agents can hear of the same approval, and both could send it. An agent now takes the send first, with `ftask sending` or the tool `ftask_sending`, which also give the text: the first one gets it, every other one is refused and told
+  who has it, also one under the same name or key. If the first one goes quiet, another may take it after 10 minutes (`--minutes`), and is told to look first whether it went out. That holds too when you change or approve the text again meanwhile, or when an agent puts the steps in another order, and with the claim's code (`--claim`) `ftask used` does not mark your new words as sent when the agent took the old ones.
+  The tool `ftask_approved` refuses while an agent is sending; the command `ftask approved` still prints the text. ftask sends nothing itself: an agent that does not ask first is not stopped.
+* **A hook that runs too long is ended with everything it started.** When its time was up and the hook itself stopped, a program it had started that takes no notice of the first signal ran on for ever (Linux and macOS).
+* **A folder called `founder-tasks` is left alone.** Builds from before the first release kept their board there, and ftask still opened it when it had no board of its own. No released version ever made that folder. The board is in the
+  `ftask` folder only.
+* **The open task says *Due today* on the right day.** It went by the date in UTC, the list by yours, so for part of the day, further west or east, the two did not agree. Both go by the day where you are now, also on a board that stays open past midnight (a task with words you have not sent yet follows once they are sent).
+* **A double-click on *Mark done* does nothing to the next task.** The next task comes by itself, with its buttons where your finger still is. A second press within 0.7 seconds could approve a text or pick an answer there.
+  Now it does nothing, whatever button of the new card it lands on, also after *Cancel*, *Reopen*, *Move to To do* and *Go to the next task*. A task you go to yourself takes your press at once.
+* **A file stays with its step.** When an agent put a step in above, took one out or changed their order, the files that were there already stayed at the old number, so yours showed at another step and `ftask files` named that one.
+  They go along with their step now, the agent's own files too. The agent's own also when it put one wrong letter in a long word of the step right (not in a word with a capital: that can be a name). A step that differs only in small words (*the*, *please*) keeps its file and does not ask for it again, but your file never goes to a step that asks for something else. When its step has gone, or cannot be told for sure, it is under *Files* on the task, and `ftask show` says where it went.
+* **Your file never goes to a step with another name in it.** One letter's difference in a long word counted as a typing slip, so a file you gave for Martin's invoice could move to a step for Marvin's. Now it is under *Files*, and the card asks.
+  The same when a word is added or left out (*signed*, *not signed*), when only the value, the link, the options or the sort of file changes (invoice INV-2041, then INV-2042), and when several steps say the same and the names above them change. A tick on such a step goes too. A file still on its way to a step whose value, link, options or sort of file changed is refused.
+* **A file that comes back to a step shows at once.** When an agent put its file on a new step after the old one had gone, a board that was open went on showing it under *Files*. `ftask attach` says where it is now, and `ftask show` has it in the history.
+* **A file goes to the step you chose it for.** When an agent put a step in above while your file was on its way, the file landed on the step that now had the old number. It goes to the step you pressed now, wherever that is.
+  When that step has gone or says something else, the file is refused, and the card says so: attach it again where it belongs.
+  When several steps say the same (*For Martin*, a file, *For Marvin*, a file), only the steps around them say which is which. So there the file is refused when any step of the task changes before it has arrived.
+* **Buttons that moved wait.** Whatever an agent changes above them while you have the task open (a longer step, one more, no file asked for any more), the approve buttons and the options of a question wait 1.5 seconds when they stand
+  somewhere else than before. What moves nothing costs no wait.
+* **Streaming mode hides the whole saved note.** The card said *Saved note (hidden on stream)*, but below it stood the note itself, with only what looks private masked. No word of it is on the page now, nor sent
+  to it, until you switch streaming mode off. What you type on air is still added to the note.
+* **A hidden character in a text to approve is refused.** An agent could put a character in it that turns the reading order round or takes no room (U+202A to U+202E, U+2066 to U+2069, U+200B, U+2060, U+FEFF), so
+  that you read something else than what is stored. That is refused now, in the recipient and the subject also the direction marks (U+200E, U+200F, U+061C), and the agent is told which character and where. Joined emoji and Persian stay,
+  your own words are never refused for it, and tasks stored earlier still open.
+* **A tick goes when the step says something else.** When an agent rewords a step you had ticked, the tick goes, also when only the name of the file it asks for changes. A new link or value keeps it, except on a step that asks for a file.
+* *Not before* on an approve step, and the time of a decision, show the year when it is not this one.
+* The address that opens a step's link takes the whole id only. With the short ids of the command line, somebody with just the link cookie could find links by trying letters.
+* **A file on an approve step is shown.** A file that an agent put on the very step you approve (`ftask attach --step N`) did not show anywhere on the card, although your approval counted it as seen.
+  It now shows at that step, above the text. A file that comes to any step while you have the task open shows at once too, or under *Files* when its step is not on your screen yet, and the options of a
+  question, and the approve buttons, wait 1.5 seconds when a file moves them, also one that you upload yourself on a step above. A picture or video keeps its place on the card from the start, so that one that loads late moves no button. A question that also asks for a file now has its own place to put it.
+* **A box you are in already keeps the keyboard.** A card that has just opened puts the keyboard on its title a moment later. Whoever was in a box or on an option by then was taken out of it, and what they typed, or their
+  Enter, went nowhere, and the card jumped to its top.
+* **Enter held down on an option answers once.** With the keyboard, an option has the focus again after each save, so a held Enter switched the answer on and off and could leave it empty. In the box for your own answer it sent the same answer many times. A click elsewhere while
+  an answer is being saved no longer brings the focus back to the option, and when an agent makes a pick-any question a pick-one question, the focus goes to the title and not to an option.
+* The page that connects a phone (`examples/phone-page`, ftask.dev): a network that has used up its 30 tries in an hour is now refused before the
+  rest of the database work, not after it, and the addresses of one IPv6 network (a /64) count together. If you serve the page yourself, deploy it again. Boards need nothing.
+* **The alert on your phone also comes when a changed file ends your approval.** When an agent replaces or removes a file on a task after you approved a text there, the
+  text is to be approved again. The board said so, but the phone was not told. `ftask show` now says it in the history too.
+* **A changed file is always said before you approve.** When an agent changed the files on a task you had open, the line that says so could disappear when the card was drawn again, when the step
+  moved, or after Undo. It now stays until you decide or reload the page, also when the agent adds, takes away or rewords steps, and the buttons wait 1.5 seconds, as they do after a changed text.
+  Files you decided on on another device are not called changed. After Undo with the keyboard a long text no longer scrolls back to its top. With the keyboard on a button when the text changes, the focus goes to the line that says so. Another version of a file, put on
+  another step under the same name, now ends your approval too. On a closed task it is refused, as replacing the file there already was: give a signed or sent copy a name of its own.
+* **A session that ends no longer frees the tasks of another one with the same name.** When two agents went by one name and one of them ran `ftask run end`, the claims of the other
+  were released too, and a third agent could start on work still being done. Now only its own claims are released, and those under its name that have no session id or whose session
+  has ended.
+* **A message is not sent twice when the board's answer to it is lost.** On a bad line the board could have stored your message while the page said "Not sent", and a second Send stored it again. The page now says
+  that it does not know, a second Send stores the message only once, and the box empties by itself when the message turns up above. Moving the chat to Ask takes it along once too. A new message with the same words is still a new message.
+  A message, or a move to Ask, that has had no answer for 45 seconds can be sent again too, also when the board restarted meanwhile.
+  This holds for several messages in a row whose answers were lost, and for what you type after one: only the new words stay in the box, the cursor stays where it was, and a word that your phone's
+  keyboard is still busy with is not doubled. A note that gets no answer no longer holds the card. "Yesterday" and "Pay 10.50" stay whole after a lost "Yes" or "Pay 10".
+* **A note is stored once, as you last left it, also on a bad line.** A note whose answer was lost is tried again by itself after a moment, also when you have gone on to another task, and the line says *Saved* once the board has it.
+  Words you took back after a lost answer do not stay in the note or come back later, in streaming mode too, and several wordings in a row leave only the last. The question "You typed this, and the note was changed" is
+  gone: the board now knows which saves it has had. "Pay 10." and "Pay 10 0", half typed after a lost "Pay 10", stay whole.
+  Taking back words that never reached the board does not remove the same words written on another device, and many long wordings in a row on a bad line no longer make the note too large to save.
+  A line you take out and then put back while no answer comes stays in, unless another device was the last to take it out.
+  Once you have emptied a note, what you write in it is yours, also when an agent once wrote the same.
+* While a message is being sent, a card that is drawn again says "Sending…" and does not offer Send again. When the message fails, that card says so.
+* When an agent added a post above the ones you were editing and your approval was refused for it, your words went to a notice instead of the box of their own post if you also had a half-written note or message.
+  They now go with their post, unless you are typing in one of those boxes at that moment; then they are shown beside the text, as before. The keyboard focus no longer jumps from one notice to the Dismiss button of another.
+* When two steps have the same words and the agent swapped them, a tick no longer shows on the wrong one while you are typing on that task.
+* An agent that first reads a chat after you moved it to Ask is now noted as having read it, so it cannot close the ask over your next message. A message it had not read when the chat moved now keeps the ask open until it is read.
+* In streaming mode, a name that is hidden in one place on a task is hidden wherever the task writes it the same way. Names such as McDonald and O'Brien are hidden whole. Before, "Jane Fraser" could still be read in the title
+  while it was hidden in the steps. "Call Jane Fraser" as a title is now enough to hide the name, whatever the project is called.
+* When you go on air with a project chosen, its name no longer stays in the heading and the address.
+* In streaming mode, names with accents are hidden whole, a person's name known only from the project is hidden in the title too, and the page shows no project name while the list loads. A task with very many
+  names no longer holds the board up.
+* In streaming mode, a picture or video is not loaded until you hold Shift and click it. Before, a strongly blurred copy was on the screen.
+* **Another program on your computer can no longer open your files and asks with your sign-in.** A cookie kept the board's links signed in, and browsers send a
+  `localhost` cookie to every port. A page of another program on your computer, opened in the same browser, could use it to read files, the Ask page and plugin pages. It could never read
+  the task list or change anything. That cookie is gone: a service worker, which your browser keeps for the board's address and port alone, signs these links in now, and a copied old cookie opens nothing.
+* You stay signed in over this update. Reload a board tab that was open during it, or its *Download* buttons do nothing.
+* Files, the Ask page and plugin pages need a browser with service workers, at `localhost` or an `https` address. Where they cannot open, the page says why.
+* If you made a page of your own: a link with the `download` attribute now opens in a new tab. Pictures are still downloaded; a page or a picture with `inline=1` is shown.
+  In a built HTML file (`board_file`) take the attribute off yourself: such a link no longer works there.
+* To save a file, press *Download*. The browser's own *Save link as* may save a sign-in page instead.
+* A message or form that arrives only in part, because the connection dropped, is refused. Before, the part that arrived could be saved.
+* **Streaming mode no longer stays on by mistake.** When the browser could not read whether the mode was on, the board hid everything, as it should, but the mode could then stay on after a
+  reload. Now it is on only until a page can read the setting again, and the Ask page and your own pages are hidden meanwhile too. Before, they were not.
+* **Streaming mode that you switch on stays on, also when the browser cannot save it.** After off and on again it could go off by itself within seconds.
+  Switching another board on the same computer off no longer takes the board's own tab off air either. The Ask page and your own pages may show everything after that until you reload the board.
+* On the Ask page, a file opens in a tab of its own, so a missing file does not replace the page.
+* **A wrong name for `FTASK_DB` is refused.** With `FTASK_DATABASE`, `FTASK_DB_PATH` or the like set, ftask used your usual board without a word, so a test meant for
+  another database landed there. It stops now, writes nothing and names the right setting.
+* In a wide window, only the list and the open task scroll. Hidden labels in a long task had made the whole page longer than the window.
+* **Python 3.9 and 3.10: a time with a part of a second of any length is read,** such as `2026-12-08T09:00:00.5Z`. It was refused.
+
 ## 0.8.0 - 2026-12-27
 
 * **Alerts on your phone need no app now.** Turn on *Alerts on my phone*, scan the code with the phone's camera, press *Turn on alerts* on the page that opens and

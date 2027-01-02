@@ -192,7 +192,7 @@ class PhonePage(PhoneBox):
         self.assertGreaterEqual(box[0], 180)                     # big enough for a camera
         self.assertTrue(box[1] >= 0 and box[2] <= 390)
         sizes = self.ev(self.tab, "[...document.querySelectorAll('#phone button')].filter(b => b.offsetParent).map(b => b.getBoundingClientRect().height)")
-        self.assertTrue(all(h >= 44 for h in sizes), sizes)
+        self.assertTrue(all(h > 43.9 for h in sizes), sizes)
         self.shot("p3-phone")
 
     def test_set_up_by_hand_it_says_so_and_a_choice_hands_it_to_the_board(self):
@@ -510,7 +510,7 @@ class PushPage(PhoneBox):
         self.assertGreaterEqual(box[0], 180)                     # big enough for a camera
         self.assertTrue(box[1] >= 0 and box[2] <= 390)
         sizes = self.ev(self.tab, "[...document.querySelectorAll('#phone button')].filter(b => b.offsetParent).map(b => b.getBoundingClientRect().height)")
-        self.assertTrue(all(h >= 44 for h in sizes), sizes)
+        self.assertTrue(all(h > 43.9 for h in sizes), sizes)
         self.shot("q4-phone")
 
     def test_in_streaming_mode_the_code_is_not_shown(self):

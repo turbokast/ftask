@@ -155,7 +155,7 @@ def record_owners(conn, rows) -> None:
     # unattended runs (settings' unattended_actors) end when their run ends: never the owner,
     # so a human reply keeps going to the interactive session that last worked the task (or the responder when none)
     tids = sorted({r["task_id"] for r in rows if r["actor"] not in (FOUNDER, "backfill")
-                   and not str(r["actor"] or "").startswith(unattended()) and r["kind"] not in ("used", "released", "seen")})
+                   and not str(r["actor"] or "").startswith(unattended()) and r["kind"] not in ("used", "sending", "released", "seen")})
     ctx = owner_context(conn.db_path) if tids else {}
     if not ctx:
         return

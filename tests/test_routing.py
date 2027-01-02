@@ -373,7 +373,7 @@ class StarterTests(RoutingCase):
     """The program is a small script here; what it was given is what it writes down. The per-user folders are this test's own."""
     def setUp(self):
         super().setUp()
-        self.setenv(HOME=str(self.tmp), **config_env(self.tmp / "config", self.tmp / "data"), FTASK_IN_HOOK="1")     # nothing starts by itself behind a test
+        self.setenv(**{"HOME": str(self.tmp), **config_env(self.tmp / "config", self.tmp / "data")}, FTASK_IN_HOOK="1")     # nothing starts by itself behind a test
         self.cfg = paths.config_dir() / "settings.json"
         self.cfg.parent.mkdir(parents=True)
         self.db = paths.real_db_path()
@@ -621,7 +621,8 @@ class StarterTests(RoutingCase):
         self.setenv(FTASK_START_AFTER="0")
         p = subprocess.Popen([sys.executable, FTASK, "--db", str(self.db), "_start-agent", t["id"], "--seq", str(t["thread"][0]["seq"])], stdout=subprocess.DEVNULL)
         until = time.monotonic() + 25
-        while not self.running() and time.monotonic() < until:
+        lock = self.db.parent / "agents" / (t["id"] + ".lock")       # which agent runs is written here a moment after it starts
+        while not (self.running() and (WINDOWS or lock.stat().st_size)) and time.monotonic() < until:
             time.sleep(0.05)
         self.assertTrue(self.running())
         self.s.add_message(t["id"], "and now?")

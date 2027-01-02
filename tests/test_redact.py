@@ -1,6 +1,7 @@
 """Unit tests for the streaming-mode redaction function (ftask/redact.py)."""
 import os
 import tempfile
+import time
 import unittest
 
 from helpers import ROOT  # noqa: F401  (puts the repo on sys.path)
@@ -204,6 +205,100 @@ class Redact(unittest.TestCase):
         self.assertNotIn(SK, repr(r))
         self.assertNotIn("example.com/", repr(r).replace("a.example.com", ""))
         self.assertEqual(t["steps"][0]["value"], SK, "the input is never modified")
+
+    def test_outreach_task_masks_the_name_in_the_title_and_project_too(self):
+        # on a task the redactor judges to be about a person (is_outreach), a name after a cue is masked in the body;
+        # the title and project (the most visible lines of the card on air) must mask it the same way, or it leaks
+        # there while it is hidden in the steps below it. Uses a cue the name-redactor recognises ("Call"/"Reply to").
+        t = {"id": "t1", "key": "o/p/k", "project": "Outreach", "title": "Call Jane Fraser about the renewal",
+             "created_by": "p/claude", "steps": [{"text": "Reply to Jane Fraser"}], "answers": {}, "steps_done": [], "files": []}
+        self.assertTrue(R.is_outreach(t))
+        r = redact_task(t)
+        self.assertNotIn("Jane Fraser", r["title"])
+        self.assertNotIn("Jane Fraser", r["steps"][0]["text"])      # the body is masked; the title now matches it
+
+    def test_a_title_that_names_a_person_makes_the_task_about_them(self):
+        t = {"id": "t3", "key": "o/p/k", "project": "Books", "title": "Call Jane Fraser", "created_by": "p/claude",
+             "steps": [{"text": "Call Jane Fraser after lunch"}], "answers": {}, "steps_done": [], "files": []}
+        self.assertNotIn("Fraser", repr(redact_task(t)))
+        for plain in ("Call the bank", "Ask Google Play Support", "Ask: Make the page wider", "Upload the new cover"):
+            self.assertEqual(redact_task(dict(t, title=plain, steps=[]))["title"], plain)
+        self.assertNotIn("Fraser", redact_task(dict(t, title="Ask: Call Jane Fraser"))["title"])
+
+    def test_a_name_hidden_in_one_place_is_hidden_everywhere_on_the_task(self):
+        def on_air(**kw):
+            return repr(redact_task({"id": "t4", "key": "k", "project": "Outreach", "title": "T", "created_by": "a", "steps": [], "answers": {}, "files": [], **kw}))
+        steps = [{"text": "Reply to Jane Fraser"}]
+        for title in ("Jane Fraser renewal", "Renewal for Jane Fraser", "Email Jane Fraser", "Send Jane Fraser the email"):
+            self.assertNotIn("Fraser", on_air(title=title, steps=steps))
+        self.assertNotIn("Fraser", on_air(project="Books", title="Call Jane Fraser Monday", why="Jane Fraser wants the cover.", waiting_on="Jane Fraser",
+                                          steps=[{"text": "Send Jane Fraser the file", "choices": ["Jane Fraser", "Nobody"]}],
+                                          thread=[{"by": "a", "text": "Jane Fraser rang"}],
+                                          events=[{"task_id": "t4", "kind": "created", "detail": {"title": "Jane Fraser"}}]))
+        self.assertIn("Frasers", on_air(title="Reply to Fraser", why="The Frasers"))       # whole words only
+
+        for name in ("Jane McDonald", "Fiona MacLeod", "Jane O'Brien", "Jane O’Brien", "Anna Smith-Jones"):
+            got = on_air(title="Renewal for " + name, why=name.upper() + " asked", steps=[{"text": "Reply to " + name}])
+            for part in name.replace("’", "'").split() + [name.upper()]:
+                self.assertNotIn(part, got.replace("’", "'"))
+        self.assertNotIn("Fraser", on_air(title="Call Jane Fraser Renewal", why="Jane Fraser asked"))
+        self.assertNotIn("Fraser", on_air(title="Renewal for Jane Fraser", steps=[{"text": "Reply to Jane Fraser Ltd"}]))
+        self.assertIn("they will", on_air(title="Reply to Will", why="they will pay"))
+        self.assertIn("Update the page", on_air(title="Contact: Update footer", why="Update the page"))
+
+    def test_many_names_and_endless_runs_do_not_hold_the_board_up(self):
+        def seconds(why):
+            began = time.process_time()
+            redact_task({"id": "t6", "key": "k", "project": "Outreach", "title": "T", "created_by": "a", "steps": [{"text": "x", "value": why}], "why": why, "answers": {}, "files": []})
+            return time.process_time() - began
+        names = " ".join("Call Q%s Z%s." % (("".join(chr(97 + int(d)) for d in str(i)),) * 2) for i in range(8000))
+        self.assertLess(seconds(names), 3)                    # 5.6 with one pattern of all names
+        self.assertNotIn("Qhjjj", repr(redact_task({"id": "t7", "key": "k", "project": "Outreach", "title": "Zhjjj, Qhjjj Zhjjj", "created_by": "a", "steps": [{"text": names}], "answers": {}, "files": []})["title"]))
+        for run in ("Thanks" + "\n" * 20000 + "x", "Call " + "Aa-" * 20000):
+            began = time.process_time()
+            R._names_in(run)
+            self.assertLess(time.process_time() - began, 1)
+
+    def test_names_with_accents_or_other_spaces_and_a_name_known_from_the_project(self):
+        base = {"id": "t8", "key": "k", "project": "Books", "title": "T", "created_by": "a", "steps": [], "answers": {}, "files": []}
+        for name in ("José García", "Siobhán Walsh", "Zoë Smith", "Łukasz Nowak"):
+            got = repr(redact_task(dict(base, title="Call " + name, steps=[{"text": name + " rang"}])))
+            for part in name.split():
+                self.assertNotIn(part[1:], got)
+        got = repr(redact_task(dict(base, title="Call Jane Fraser", why="Jane  Fraser and Jane\nFraser, jane_fraser_cv.pdf")))
+        self.assertNotIn("fraser", got.lower())
+        self.assertNotIn("Fraser", repr(redact_task(dict(base, project="Dr Jane Fraser", title="Jane Fraser website", steps=[{"text": "Jane Fraser page"}]))))
+
+    def test_names_that_begin_alike_are_no_slower(self):
+        t = {"id": "t9", "key": "k", "project": "Outreach", "title": "T", "created_by": "a", "answers": {}, "files": [],
+             "steps": [{"text": "x", "value": " ".join("Call Jane B" + "b" * i for i in range(1, 600))}], "thread": [{"by": "a", "text": "%d " % i + "Jane " * 4000} for i in range(50)]}
+        began = time.process_time()
+        redact_task(t)
+        self.assertLess(time.process_time() - began, 6)          # it was 33
+
+    def test_ordinary_words_after_a_cue_are_no_names(self):
+        for title in ("Contact Form is broken", "Call Centre rota", "Invite Testers", "Meet App Store deadline", "Ask Why it failed", "Thanks If it works", "Met Office forecast", "Contact Details", "Ask Reddit"):
+            self.assertEqual(redact_task({"id": "t5", "key": "k", "project": "Contact Form", "title": title, "created_by": "a", "steps": [], "answers": {}, "files": []})["title"], title)
+        self.assertEqual(R.on_air_project("Contact Form"), "Contact Form")
+
+    def test_a_project_reads_the_same_on_every_task_and_in_the_list_of_projects(self):
+        # the page filters by comparing the two: a name masked in one place only would leak there and empty the filter
+        for project in ("Lead: Jane Fraser", "Call Jane Fraser", "Books"):
+            tasks = [{"id": str(i), "key": "k", "project": project, "title": title, "created_by": "a", "steps": [], "answers": {}, "files": []}
+                     for i, title in enumerate(("Pay the bill", "Reply to the client"))]
+            r = R.mask_payload({"tasks": tasks, "counts": {project: {"open": 2}}, "older": {"done": {project: {"done": 1}}}})
+            self.assertEqual({t["project"] for t in r["tasks"]}, set(r["counts"]))
+            self.assertEqual(set(r["counts"]), set(r["older"]["done"]))
+            self.assertNotIn("Fraser", repr(r))
+
+    def test_ordinary_task_title_still_reads_on_air(self):
+        # a task that is not about a person keeps its title and project readable (patterns only, never plain words)
+        t = {"id": "t2", "key": "b/p/k", "project": "Books", "title": "Upload the new cover",
+             "created_by": "p/claude", "steps": [], "answers": {}, "steps_done": [], "files": []}
+        self.assertFalse(R.is_outreach(t))
+        r = redact_task(t)
+        self.assertEqual(r["title"], "Upload the new cover")
+        self.assertEqual(r["project"], "Books")
 
 
 if __name__ == "__main__":

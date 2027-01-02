@@ -1,8 +1,11 @@
 """With a keyboard: the answer, the decision and the message leave the focus where they were, not at the top of the page (real headless Chrome)."""
+import time
 import unittest
+from unittest import mock
 
 import helpers  # noqa: F401
 from chromecase import CHROME
+from ftask import server
 from test_approve_e2e import ApproveUiCase
 
 AT = "(e => e === document.body ? 'body' : e.className + '|' + e.textContent.trim())(document.activeElement)"
@@ -12,6 +15,11 @@ AT = "(e => e === document.body ? 'body' : e.className + '|' + e.textContent.tri
 class KeyboardFocusTests(ApproveUiCase):
     def make(self, **kw):
         return super().make(**{"steps": [{"text": "Which day?", "choices": ["Mon", "Tue"]}, self.step()], **kw})
+
+    def open_board(self, *a, **kw):
+        super().open_board(*a, **kw)
+        if kw.get("task", True):
+            self.until(self.tab, "document.activeElement.matches('#detail-body h3')")      # a page that opens a task puts them on its title a moment later: no key before that
 
     def key(self, key, text=""):
         code = {" ": "Space"}.get(key, key)
@@ -39,7 +47,115 @@ class KeyboardFocusTests(ApproveUiCase):
         self.assertEqual(self.js(AT), "choice|Tue")
         self.assertEqual(self.store.get("t/mail")["answers"][0], ["Tue"])
 
-    def test_a_decision_leaves_the_focus_on_what_it_says_and_undo_on_the_question(self):
+    def attach(self, step):
+        f = self.tmp / "dates.pdf"
+        f.write_text("the dates")
+        self.store.attach_path("t/mail", str(f), step_index=step, by="a")
+
+    def hold_enter(self):
+        for n in range(12):
+            self.tab.call("Input.dispatchKeyEvent", type="keyDown", key="Enter", code="Enter", windowsVirtualKeyCode=13, text="\r", autoRepeat=n > 0)
+            time.sleep(.08)
+        self.tab.call("Input.dispatchKeyEvent", type="keyUp", key="Enter", code="Enter", windowsVirtualKeyCode=13)
+
+    def test_enter_held_down_answers_once(self):
+        for multi in (False, True):
+            with self.subTest(multi=multi):
+                self.make(key="t/held%d" % multi, steps=[{"text": "Which day?", "choices": ["Mon", "Tue"], "multi": multi}])
+                self.open_board(task="t/held%d" % multi, ready="!!document.querySelector('.choice')")
+                self.tab_to("Tue")
+                self.hold_enter()
+                self.settled()
+                self.assertEqual(self.store.get("t/held%d" % multi)["answers"].get(0), ["Tue"])
+                self.assertEqual(len([e for e in self.store.events() if e["task_key"] == "t/held%d" % multi and e["kind"] == "answer"]), 1)
+                self.assertEqual(self.js(AT), "choice|Tue")
+                self.key("Enter", "\r")                       # let go and pressed again: that is an answer taken back
+                self.until(self.tab, "!document.querySelector('.choice[aria-pressed=true]')")
+                self.settled()
+                self.assertFalse(self.store.get("t/held%d" % multi)["answers"].get(0))
+
+    def test_enter_held_down_in_their_own_answer_sends_it_once(self):
+        sent = []
+        self.slow_answers(lambda: (sent.append(1), time.sleep(.8)))
+        self.open_board()
+        self.js("document.querySelector('.q-own input').focus(); true")
+        self.tab.call("Input.insertText", text="Friday")
+        self.hold_enter()
+        self.settled()
+        self.assertEqual(self.store.get("t/mail")["answers"][0], ["Friday"])
+        self.assertEqual(len(sent), 1)
+
+    def test_pick_any_that_becomes_pick_one_never_puts_the_focus_on_an_option(self):
+        ask = {"text": "Which day?", "choices": ["Mon", "Tue"]}
+        self.make(steps=[{**ask, "multi": True}, self.step()])
+        self.open_board()
+        self.tab_to("Tue")
+        self.key("Enter", "\r")
+        self.settled()
+        self.assertEqual(self.js(AT), "choice|Tue")
+        self.make(steps=[ask, self.step()])
+        self.until(self.tab, "document.querySelector('.q-hint').textContent.startsWith('Pick one')", timeout=20)
+        self.settled()
+        self.assertTrue(self.js(AT).startswith("title|"), self.js(AT))
+
+    def slow_answers(self, wait):
+        post = server.Handler.do_POST
+
+        def slow(h):
+            if h.path.endswith("/answer"):
+                wait()
+            return post(h)
+        p = mock.patch.object(server.Handler, "do_POST", slow)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def click_beside(self):                                 # an empty place in the side bar: nothing there takes the focus
+        self.until(self.tab, "!!document.querySelector('[data-busy]')")
+        x, y = self.js("(r => [r.x + 2, r.y + 2])(document.getElementById('chips-h').getBoundingClientRect())")
+        for kind in ("mousePressed", "mouseReleased"):
+            self.tab.call("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", clickCount=1)
+
+    def test_a_click_elsewhere_while_it_is_saved_keeps_the_focus_away(self):
+        self.slow_answers(lambda: time.sleep(.8))
+        self.open_board()
+        self.tab.call("Emulation.setDeviceMetricsOverride", width=1280, height=800, deviceScaleFactor=1, mobile=False)      # wide enough for the side bar
+        self.tab_to("Tue")
+        self.key("Enter", "\r")
+        self.click_beside()
+        self.settled()
+        self.assertEqual(self.store.get("t/mail")["answers"][0], ["Tue"])
+        self.assertEqual(self.js(AT), "body")
+
+    def test_an_answer_given_just_after_a_file_came_leaves_the_focus_on_the_option(self):
+        self.open_board()
+        self.tab_to("Tue")
+        self.attach(0)
+        self.until(self.tab, "!!document.querySelector('.steps .frow')")
+        self.key("Enter", "\r")
+        self.until(self.tab, "!!document.querySelector('.choice[aria-pressed=true]')")
+        self.settled()
+        self.assertEqual(self.js(AT), "choice|Tue")
+        self.assertEqual(self.store.get("t/mail")["answers"][0], ["Tue"])
+
+    def test_a_file_that_comes_with_another_change_leaves_the_focus_on_the_option(self):
+        self.open_board()
+        self.tab_to("Tue")
+        self.key("Enter", "\r")
+        self.settled()
+        self.attach(0)
+        self.make(why="Read this first")
+        self.until(self.tab, "document.querySelector('.card').textContent.includes('Read this first') && !!document.querySelector('.steps .frow')")
+        self.settled()
+        self.assertEqual(self.js(AT), "choice|Tue")
+        self.until(self.tab, "[...document.querySelectorAll('.choice')].every(b => !b.disabled)")
+
+    def test_a_file_that_comes_with_the_keyboard_on_an_approve_button_puts_the_focus_on_the_line_that_says_so(self):
+        self.open_board()
+        self.tab_to("Approve as written")
+        self.attach(1)
+        self.until(self.tab, AT + ".startsWith('ap-state err|The agent changed the files')")
+
+    def test_a_decision_leaves_the_focus_on_what_it_says_and_undo_on_the_hint_under_the_buttons(self):
         self.open_board()
         self.tab_to("Approve as written")
         self.key("Enter", "\r")
@@ -52,9 +168,9 @@ class KeyboardFocusTests(ApproveUiCase):
         self.key("Tab")
         self.assertEqual(self.js("document.activeElement.textContent"), "Undo")
         self.key("Enter", "\r")
-        self.until(self.tab, AT + " === 'q-text|Approve this email to Sam'")
+        self.until(self.tab, AT + ".startsWith('ap-hint|')")
         self.settled()
-        self.assertEqual(self.js(AT), "q-text|Approve this email to Sam")
+        self.assertTrue(self.js(AT).startswith("ap-hint|"))
 
     def test_a_sent_message_leaves_the_focus_in_the_message_box(self):
         self.open_board()
@@ -114,7 +230,7 @@ class KeyboardFocusTests(ApproveUiCase):
         self.until(self.tab, "document.body.textContent.includes('Another one')", timeout=20)
         self.assertEqual(self.js("document.activeElement.textContent"), "Undo")
 
-    def test_after_undo_on_a_long_text_the_question_is_in_sight(self):
+    def test_after_undo_on_a_long_text_the_buttons_stay_in_sight(self):
         self.make(steps=[{"text": "Which day?", "choices": ["Mon", "Tue"]}, self.step(value="A paragraph of the text.\n\n" * 60)])
         self.open_board()
         self.tab_to("Approve as written")
@@ -123,9 +239,10 @@ class KeyboardFocusTests(ApproveUiCase):
         self.settled()
         self.key("Tab")
         self.key("Enter", "\r")
-        self.until(self.tab, AT + ".startsWith('q-text|')")
+        self.until(self.tab, AT + ".startsWith('ap-hint|')")
         self.settled()
-        self.assertTrue(self.js("(r => r.top >= 0 && r.bottom <= innerHeight)(document.activeElement.getBoundingClientRect())"))
+        for el in ("document.activeElement", "[...document.querySelectorAll('li.approve-step button')].find(b => b.textContent === 'Approve as written')"):
+            self.assertTrue(self.js("(r => r.top >= 0 && r.bottom <= innerHeight)(%s.getBoundingClientRect())" % el), el)
 
     def test_undo_this_leaves_the_focus_on_the_task(self):
         self.store.upsert(

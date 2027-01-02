@@ -71,7 +71,7 @@ class RoutingPages(_First):
         tab, _ = self.open("#view=todo")
         self.assertEqual(self.ev(tab, "location.pathname"), "/")
         tab.call("Page.navigate", url=f"http://localhost:{self.srv.server_address[1]}/")
-        self.until(tab, "location.pathname === '/x/ask'")
+        self.until(tab, "location.pathname === '/x/ask' && document.readyState === 'complete' && !!document.querySelector('nav a')")
         self.ev(tab, "[...document.querySelectorAll('nav a')].find(a => a.textContent.includes('To do')).click(); true")
         self.until(tab, "location.pathname === '/' && !!document.querySelector('.row, .card')")
 

@@ -4,13 +4,17 @@ Skipped when Chrome is not installed."""
 import hashlib
 import json
 import threading
+import time
 import unittest
+from unittest import mock
 
 import helpers  # noqa: F401
 from ftask import server
 from chromecase import CHROME, ChromeCase
 
 TEXT = "Hi Sam,\n\nWe can start on Monday 14 December.\n\nBest wishes,\nAlex"
+
+OPENING = 45        # seconds for a whole page to open: on a busy computer 15 were not enough
 
 
 def sha(text):
@@ -48,7 +52,11 @@ class ApproveUiCase(ChromeCase):
         self.tab.call("Page.enable")
         self.tab.call("Page.addScriptToEvaluateOnNewDocument", source=f"localStorage.setItem('ftask_session', {json.dumps(self.session)});")
         self.tab.call("Page.navigate", url=f"http://localhost:{self.bport}/{query}")
-        self.until(self.tab, "document.readyState==='complete' && " + ready)
+        try:
+            self.until(self.tab, "document.readyState==='complete' && " + ready, timeout=OPENING)
+        except AssertionError as e:                           # seen once in many runs, and nothing said what was there instead
+            there = self.js("[document.readyState, location.hash, ((document.body || {}).innerText || '').slice(0, 600)]")
+            raise AssertionError("%s\nThe page that opened: %s" % (e, there)) from None
 
     def js(self, expr):
         return self.ev(self.tab, expr)
@@ -207,12 +215,404 @@ class StateTests(ApproveUiCase):
         self.store.attach_path("t/mail", str(f), by="a")
         self.until(self.tab, "document.querySelector('li.approve-step .ap-state').textContent.startsWith('The agent changed the files')")
         self.assertEqual(self.store.get("t/mail")["answers"], {})
+        self.assertTrue(self.js("document.querySelector('li.approve-step .btn.primary').disabled"), "they cannot have looked yet")
+        self.until(self.tab, "!document.querySelector('li.approve-step .btn.primary').disabled")
         self.click("Approve as written")                       # they looked, and it goes through
         self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
         f.write_text("a third")
         self.store.attach_path("t/mail", str(f), by="a")
         self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'pending'")
         self.assertIn("changed or removed a file", self.js("document.querySelector('li.approve-step .banner').textContent"))
+
+    def test_a_swapped_file_is_said_also_when_the_card_is_drawn_again_and_the_buttons_wait(self):
+        f = self.tmp / "invoice.pdf"
+        f.write_text("first")
+        self.store.attach_path("t/mail", str(f), by="a")
+        self.open_board()
+        said = "document.querySelector('li.approve-step .ap-state').textContent.startsWith('The agent changed the files')"
+        main = "document.querySelector('li.approve-step .btn.primary')"
+        self.js("window.early = null; new MutationObserver(() => { if (early === null && " + said + ") early = " + main + ".disabled; })"
+                ".observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true }); 1")
+        f.write_text("another")
+        self.store.attach_path("t/mail", str(f), by="a")
+        self.make(why="Something else to read as well")
+        self.until(self.tab, "document.body.textContent.includes('Something else to read as well') && " + said)
+        self.assertIs(self.js("early"), True)
+        self.until(self.tab, "!" + main + ".disabled")
+        self.assertTrue(self.js(said), "it stays until they decide")
+        self.click("Approve as written")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+        self.assertEqual(self.decision()["decision"], "as_written")
+
+    def test_a_swapped_file_is_said_also_when_the_step_moves_and_after_undo(self):
+        f = self.tmp / "invoice.pdf"
+        f.write_text("first")
+        self.store.attach_path("t/mail", str(f), by="a")
+        self.open_board()
+        said = "document.querySelector('li.approve-step .ap-state').textContent.startsWith('The agent changed the files')"
+        main = "document.querySelector('li.approve-step .btn.primary')"
+        f.write_text("another")
+        self.store.attach_path("t/mail", str(f), by="a")
+        self.until(self.tab, said)
+        self.make(steps=["Read the brief", "And the invoice", self.step()])
+        self.until(self.tab, "document.body.textContent.includes('And the invoice')")
+        self.until(self.tab, said)
+        self.until(self.tab, "!" + main + ".disabled")
+        self.click("Do not send")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+        self.click("Undo")                                     # nothing changed since they decided
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'pending'")
+        self.assertFalse(self.js(said))
+        self.click("Do not send")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+        f = self.tmp / "terms.pdf"                             # an extra file: the decision stands, and Undo asks again with it in sight
+        f.write_text("extra")
+        new = self.store.attach_path("t/mail", str(f), by="a")["file"]["id"]
+        self.until(self.tab, f"!!document.querySelector('a[href*=\"/files/{new}\"]')")
+        self.click("Undo")
+        self.until(self.tab, said)
+        self.assertTrue(self.js(main + ".disabled"))
+        self.until(self.tab, "!" + main + ".disabled")
+
+    SAID = "The agent changed the files on this task"
+
+    def states(self):
+        return self.js("[...document.querySelectorAll('li.approve-step .ap-state')].map(x => x.textContent)")
+
+    def on_steps(self, n):
+        self.until(self.tab, "document.querySelectorAll('li.approve-step').length === %d" % n)
+
+    def swapped(self, words):
+        """The board is open; the agent puts another version of the file there, and the page says so."""
+        f = self.tmp / "invoice.pdf"
+        f.write_text(words)
+        self.store.attach_path("t/mail", str(f), by="a")
+        self.until(self.tab, "document.querySelector('li.approve-step .ap-state').textContent.startsWith('%s')" % self.SAID)
+        self.until(self.tab, "!document.querySelector('li.approve-step .btn.primary').disabled")
+
+    def first_file(self):
+        f = self.tmp / "invoice.pdf"
+        f.write_text("first")
+        self.store.attach_path("t/mail", str(f), by="a")
+
+    def test_files_they_decided_on_are_not_called_changed_when_the_text_changes_or_a_step_is_added(self):
+        self.first_file()
+        self.open_board()
+        self.swapped("another")
+        self.click("Approve as written")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+        self.make(steps=["Read the brief", self.step(), self.step(value="A second email")])
+        self.on_steps(2)
+        self.assertEqual([x.startswith(self.SAID) for x in self.states()], [False, False])
+        self.make(steps=["Read the brief", self.step(value=TEXT + " More."), self.step(value="A second email")])
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'pending'")
+        self.assertEqual([x.startswith(self.SAID) for x in self.states()], [False, False])
+
+    def test_files_they_have_not_decided_on_are_still_called_changed_when_the_text_changes_too(self):
+        self.first_file()
+        self.open_board()
+        self.make(steps=["Read the brief", self.step(), self.step(value="A second email")])
+        self.on_steps(2)
+        self.swapped("another")
+        self.until(self.tab, "!document.querySelectorAll('li.approve-step')[1].querySelector('.btn.primary').disabled")      # it moved too, and waits
+        self.js("document.querySelectorAll('li.approve-step')[1].querySelector('.btn.primary').click()")
+        self.until(self.tab, "document.querySelectorAll('li.approve-step')[1].dataset.mode === 'decided'")
+        self.make(steps=["Read the brief", self.step(value=TEXT + " More."), self.step(value="A second email")])
+        self.until(self.tab, "document.querySelector('li.approve-step textarea').value.endsWith(' More.')")
+        self.assertEqual([x.startswith(self.SAID) for x in self.states()], [True, False])
+
+    def test_a_step_they_have_not_decided_on_keeps_the_warning_however_the_steps_change(self):
+        a, b, new = self.step(), self.step(value="A second email"), self.step(value="A second email, reworded")
+        more = self.step(value="A second email, and more")
+        for name, decided, updates, want in (
+                ("goes and comes back", 0, ([a], [a, b]), [False, True]),
+                ("goes and comes back reworded", 0, ([a], [a, new]), [False, True]),
+                ("now says the same as a decided one", 1, ([b, b],), [True, False]),
+                ("reworded as the decided one above it goes", 0, ([new],), [True]),
+                ("back reworded after another took its place", 0, ([a, new], [a, new, more]), [False, True, True]),
+                ("back reworded after it went and another came", 0, ([a], [a, new], [a, new, more]), [False, True, True]),
+                ("back reworded as the decided one is reworded too", 0, ([a], [self.step(value=TEXT + " More."), more]), [True, True]),
+                ("gone, and then the decided one is reworded", 0, ([a], [self.step(value=TEXT + " More.")]), [True])):      # or it is the other one, back
+            with self.subTest(name):
+                key = "t/" + name.replace(" ", "-")
+                put = lambda steps: self.store.upsert({"project": "P", "title": name, "key": key, "steps": ["Read the brief", *steps]}, "a")      # noqa: E731
+                put([a, b])
+                f = self.tmp / "invoice.pdf"
+                f.write_text("first")
+                self.store.attach_path(key, str(f), by="a")
+                self.open_board(ready="document.querySelectorAll('li.approve-step').length === 2", task=key)
+                f.write_text("another")
+                self.store.attach_path(key, str(f), by="a")
+                self.until(self.tab, "[...document.querySelectorAll('li.approve-step .ap-state')].every(x => x.textContent.startsWith('%s'))" % self.SAID)
+                self.until(self.tab, "!document.querySelector('li.approve-step .btn.primary').disabled")
+                self.js("[...document.querySelectorAll('li.approve-step')][%d].querySelector('.btn.primary').click()" % decided)
+                self.until(self.tab, "[...document.querySelectorAll('li.approve-step')][%d].dataset.mode === 'decided'" % decided)
+                for steps in updates:
+                    put(steps)
+                    texts = json.dumps([x["value"] for x in steps])
+                    self.until(self.tab, "JSON.stringify([...document.querySelectorAll('li.approve-step textarea')].map(x => x.value)) === JSON.stringify(%s)" % texts)
+                self.assertEqual([x.startswith(self.SAID) for x in self.states()], want)
+
+    def test_of_two_steps_that_say_the_same_each_is_decided_on_its_own(self):
+        self.first_file()
+        self.open_board()
+        self.make(steps=["Read the brief", self.step(), self.step()])
+        self.on_steps(2)
+        self.swapped("another")
+        self.assertEqual([x.startswith(self.SAID) for x in self.states()], [True, True])
+        self.click("Do not send")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+        self.until(self.tab, "!document.querySelectorAll('li.approve-step')[1].querySelector('.btn.primary').disabled")
+        self.assertEqual([x.startswith(self.SAID) for x in self.states()], [False, True])
+
+    def test_of_two_steps_that_say_the_same_the_open_one_keeps_the_warning_when_they_move_or_the_other_goes(self):
+        for name, steps, want, press in (("a step comes above them", ["Read the brief", "And the invoice", self.step(), self.step()], [False, True], "Do not send"),
+                                         ("one of them goes", ["Read the brief", self.step()], [True], "Do not send"),
+                                         ("the step above them goes", [self.step(), self.step()], [True, True], "Approve as written"),
+                                         ("the step above them moves below", [self.step(), self.step(), "Read the brief"], [True, True], "Do not send"),
+                                         ("one of them goes, the other approved", ["Read the brief", self.step()], [True], "Approve as written")):
+            with self.subTest(name):
+                self.first_file()
+                self.make(steps=["Read the brief", self.step(), self.step()])
+                self.open_board(ready="document.querySelectorAll('li.approve-step').length === 2")
+                self.swapped("another " + name)
+                self.click(press)
+                self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+                self.make(steps=steps)
+                kinds = json.dumps([isinstance(s, dict) for s in steps])
+                self.until(self.tab, "JSON.stringify([...document.querySelectorAll('.steps > li')].map(x => x.matches('.approve-step'))) === JSON.stringify(%s)" % kinds)
+                pending = self.js("[...document.querySelectorAll('li.approve-step')].map(x => x.dataset.mode === 'pending')")
+                self.assertEqual([x.startswith(self.SAID) for x in self.states()], [w and p for w, p in zip(want, pending)])
+                if not any(pending):                           # the page cannot tell which of the two went: after Undo it says so rather than not
+                    self.click("Undo")
+                    self.until(self.tab, "document.querySelector('li.approve-step .ap-state').textContent.startsWith('%s')" % self.SAID)
+
+    def test_the_warning_goes_only_with_a_decision_on_that_step(self):
+        """The agent changes a file with the first steps on the screen; then steps (a list) and presses (place, button) follow."""
+        yes, no = "Approve as written", "Do not send"
+        for name, first, moves, want in (
+                ("the open one of two alike steps is reworded", "A A", ((0, no), "A A1"), [False, True]),
+                ("the same, the other one decided", "A A", ((1, yes), "A1 A"), [True, False]),
+                ("one of two alike steps goes, and a reworded one comes", "A A", ((0, no), "A", "A A1"), [False, True]),
+                ("back reworded as a decided one goes", "A X B", ((0, yes), (1, yes), "A X", "A B1"), [False, True]),
+                ("its old words again, and then others", "A", ("B", (0, yes), "A", "A2"), [True]),
+                ("one new step cannot stand for two", "A B", ("A1", (0, yes), "A1 B1"), [False, True]),
+                ("two alike steps go and one returns", "C A A", ((1, no), "C", "C A"), [True, True]),
+                ("two go and one comes, one of them decided", "A B", ((0, yes), "A1", (0, yes), "A1 B1"), [False, True]),
+                ("one goes that was gone before, and a decided one is reworded", "A B", ((0, yes), "A", "A1", (0, yes), "A1 B1"), [False, True]),
+                ("three alike steps, more and moved", "A B A", ((2, yes), "A A B A"), [True, True, True, True]),
+                ("a decided one says the same as others now", "A B C", ((2, yes), "C C"), [True, True]),
+                ("a copy of the open one comes above it", "A E", ((0, yes), "E A E"), [True, False, True]),
+                ("reworded twice, decided, and a new step", "A", ("A1", "A2", (0, yes), "A2 New"), [False, False])):
+            with self.subTest(name):
+                key = "t/" + name.replace(" ", "-").replace(",", "")
+                texts = "[...document.querySelectorAll('li.approve-step textarea')].map(x => x.value).join(' ')"
+                put = lambda words: self.store.upsert({"project": "P", "title": name, "key": key,      # noqa: E731
+                                                       "steps": ["Read the brief", *[self.step(value=w) for w in words.split()]]}, "a")
+                put(first)
+                f = self.tmp / "invoice.pdf"
+                f.write_text("first")
+                self.store.attach_path(key, str(f), by="a")
+                self.open_board(ready=texts + " === '%s'" % first, task=key)
+                f.write_text("another")
+                self.store.attach_path(key, str(f), by="a")
+                self.until(self.tab, "[...document.querySelectorAll('li.approve-step .ap-state')].every(x => x.textContent.startsWith('%s'))" % self.SAID)
+                for m in moves:
+                    if isinstance(m, str):
+                        put(m)
+                        self.until(self.tab, texts + " === '%s'" % m)
+                        continue
+                    b = "[...document.querySelectorAll('li.approve-step')[%d].querySelectorAll('button')].find(b => b.textContent === '%s')" % m
+                    self.until(self.tab, "!!%s && !%s.disabled" % (b, b))
+                    self.js(b + ".click(); 1")
+                    self.until(self.tab, "document.querySelectorAll('li.approve-step')[%d].dataset.mode === 'decided'" % m[0])
+                self.assertEqual([x.startswith(self.SAID) for x in self.states()], want)
+
+    def test_files_they_approved_on_another_device_are_not_called_changed_when_the_text_changes(self):
+        self.first_file()
+        self.open_board()
+        self.swapped("another")
+        self.store.set_approval("t/mail", 1, "as_written", actor="founder")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+        self.make(steps=["Read the brief", self.step(value=TEXT + " More.")])
+        self.until(self.tab, "document.querySelector('li.approve-step textarea').value.endsWith(' More.')")
+        self.assertFalse(self.states()[0].startswith(self.SAID))
+
+    def test_a_file_added_after_they_approved_on_another_device_is_said_after_undo(self):
+        self.first_file()
+        self.open_board()
+        self.js("location.hash = ''; 1")                       # away from the task: its card is not drawn
+        self.until(self.tab, "document.querySelectorAll('li.approve-step').length === 0")
+        self.store.set_approval("t/mail", 1, "as_written", actor="founder")
+        time.sleep(0.05)                                       # the file is younger than the approval
+        f = self.tmp / "terms.pdf"
+        f.write_text("one more")
+        self.store.attach_path("t/mail", str(f), by="a")
+        self.js("location.hash = 'task=t/mail'; 1")
+        self.until(self.tab, "document.querySelector('li.approve-step')?.dataset.mode === 'decided' && document.body.textContent.includes('terms.pdf')")
+        self.click("Undo")
+        self.until(self.tab, "document.querySelector('li.approve-step .ap-state').textContent.startsWith('%s')" % self.SAID)
+
+    def test_a_second_change_after_the_approval_ended_is_said_too(self):
+        self.first_file()
+        self.store.set_approval("t/mail", 1, "as_written", actor="founder")
+        self.open_board()
+        f = self.tmp / "invoice.pdf"
+        f.write_text("another")
+        self.store.attach_path("t/mail", str(f), by="a")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'pending'")
+        self.assertIn("changed or removed a file", self.js("document.querySelector('li.approve-step .banner').textContent"))
+        self.assertEqual(self.states(), [""])                  # the banner has said it
+        self.swapped("a third")
+        self.make(steps=["Read the brief", self.step(value=TEXT + " More.")])
+        self.until(self.tab, "document.querySelector('li.approve-step textarea').value.endsWith(' More.')")
+        self.assertTrue(self.states()[0].startswith(self.SAID), "also once the text is reworded")
+
+    def test_with_the_keyboard_on_a_button_a_changed_file_moves_them_to_the_line_that_says_so(self):
+        self.first_file()
+        self.open_board()
+        self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+        self.js("document.querySelector('li.approve-step .btn.primary').focus({ focusVisible: true }); 1")
+        self.assertTrue(self.js("document.activeElement.matches('.btn.primary:focus-visible')"))
+        self.swapped("another")
+        self.assertTrue(self.js("document.activeElement === document.querySelector('li.approve-step .ap-state')"))
+
+    ON_LINE = "document.activeElement === document.querySelector('li.approve-step .ap-state')"
+
+    def test_with_the_keyboard_on_a_button_a_changed_text_moves_them_to_the_line_that_says_so(self):
+        self.open_board()
+        self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+        self.js("document.querySelector('li.approve-step .btn.primary').focus({ focusVisible: true }); 1")
+        self.make(steps=["Read the brief", self.step(value=TEXT + " More.")])
+        self.until(self.tab, "document.querySelector('li.approve-step textarea').value.endsWith(' More.')")
+        self.assertIn("The agent changed this after you opened it", self.js("document.activeElement.textContent"))
+
+    def test_on_the_line_the_page_does_not_scroll_when_the_card_is_drawn_again(self):
+        self.make(steps=["Read the brief", self.step(value="\n\n".join(["A line of the email."] * 120))])
+        self.first_file()
+        self.open_board()
+        self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+        self.js("document.querySelector('li.approve-step .btn.primary').focus({ focusVisible: true }); 1")
+        self.swapped("another")
+        self.assertTrue(self.js(self.ON_LINE))
+        top = "[scrollY, ...[...document.querySelectorAll('*')].filter(x => x.scrollTop).map(x => x.scrollTop)].join()"
+        self.js("scrollTo(0, 0); document.querySelectorAll('*').forEach(x => { if (x.scrollTop && !x.matches('textarea')) x.scrollTop = 0; }); 1")
+        before = self.js(top)
+        self.make(steps=["Read the brief", self.step(value="\n\n".join(["A line of the email."] * 120))], why="Something else to read as well")
+        self.until(self.tab, "document.body.textContent.includes('Something else to read as well')")
+        self.assertTrue(self.js(self.ON_LINE))
+        self.assertEqual(self.js(top), before)
+
+    def test_with_the_keyboard_on_approve_my_changes_a_changed_file_moves_them_to_the_line_too(self):
+        self.first_file()
+        self.open_board()
+        self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+        self.type_text("my own words")
+        self.js("document.querySelector('li.approve-step .btn.primary').focus({ focusVisible: true }); 1")
+        self.swapped("another")
+        self.assertTrue(self.js(self.ON_LINE))
+        self.assertEqual(self.js("document.querySelector('li.approve-step textarea').value"), "my own words")
+
+    def test_with_the_mouse_a_changed_file_does_not_move_the_focus(self):
+        self.first_file()
+        self.open_board()
+        self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+        self.js("document.querySelector('li.approve-step .btn.primary').focus({ focusVisible: false }); 1")
+        self.swapped("another")
+        self.assertFalse(self.js(self.ON_LINE))
+
+    def test_with_the_keyboard_on_a_button_a_text_changed_after_they_decided_keeps_the_focus_in_the_step(self):
+        self.open_board()
+        self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+        self.click("Approve as written")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+        for text, button in ((TEXT + " More.", "Undo"), (TEXT + " Yet more.", "Approve as written")):
+            with self.subTest(button):
+                self.until(self.tab, "[...document.querySelectorAll('li.approve-step button')].some(b => b.textContent === '%s' && !b.disabled)" % button)
+                self.js("[...document.querySelectorAll('li.approve-step button')].find(b => b.textContent === '%s').focus({ focusVisible: true }); 1" % button)
+                self.make(steps=["Read the brief", self.step(value=text)])
+                self.until(self.tab, "document.querySelector('li.approve-step textarea').value.endsWith(%s)" % json.dumps(text[-10:]))
+                self.assertIn("changed after you approved it", self.js("document.activeElement.textContent"))
+                self.assertTrue(self.js("document.activeElement.matches('li.approve-step .banner')"))
+        self.make(steps=["Read the brief", self.step(value=text)], why="Something else to read as well")
+        self.until(self.tab, "document.body.textContent.includes('Something else to read as well')")
+        self.assertTrue(self.js("document.activeElement.matches('li.approve-step .banner')"), "the card was drawn again")
+
+    def test_a_button_that_goes_under_the_keyboard_leaves_the_focus_on_the_line_that_says_why(self):
+        self.first_file()
+        self.open_board()
+        self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+        on = lambda label: self.js("[...document.querySelectorAll('li.approve-step button')].find(b => b.textContent === '%s').focus({ focusVisible: true }); 1" % label)      # noqa: E731
+        mode = lambda m: self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === '%s'" % m)      # noqa: E731
+        at = lambda css: self.assertTrue(self.js("document.activeElement.matches('li.approve-step %s')" % css), self.js("document.activeElement.outerHTML.slice(0, 200)"))      # noqa: E731
+        on("Approve as written")
+        self.store.set_approval("t/mail", 1, "as_written", actor="founder")      # on another device
+        mode("decided")
+        at(".ap-state")
+        on("Undo")
+        self.store.set_approval("t/mail", 1, "clear", actor="founder")
+        mode("pending")
+        at(".ap-hint")
+        self.store.set_approval("t/mail", 1, "as_written", actor="founder")
+        mode("decided")
+        on("Undo")
+        f = self.tmp / "invoice.pdf"
+        f.write_text("another")
+        self.store.attach_path("t/mail", str(f), by="a")
+        mode("pending")
+        at(".banner")
+
+    def test_the_page_does_not_scroll_to_a_text_that_changed_after_they_decided(self):
+        long = "\n\n".join(["A line of the email."] * 120)
+        self.make(steps=["Read the brief", self.step(value=long), self.step(value="Two")])
+        self.store.set_approval("t/mail", 2, "as_written", actor="founder")
+        self.open_board(ready="document.querySelectorAll('li.approve-step').length === 2")
+        self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+        self.js("document.querySelectorAll('li.approve-step textarea')[1].focus({ preventScroll: true }); 1")
+        top = "[scrollY, ...[...document.querySelectorAll('*')].filter(x => x.scrollTop).map(x => x.scrollTop)].join()"
+        before = self.js(top)
+        self.make(steps=["Read the brief", self.step(value=long), self.step(value="Two more")])
+        self.until(self.tab, "document.querySelectorAll('li.approve-step textarea')[1].value === 'Two more'")
+        self.assertTrue(self.js("document.activeElement.matches('li.approve-step .banner')"))
+        self.assertEqual(self.js(top), before)
+
+    def test_files_they_declined_with_on_another_device_are_not_called_changed_after_undo(self):
+        self.first_file()
+        self.open_board()
+        self.swapped("another")
+        self.store.set_approval("t/mail", 1, "refused", actor="founder")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+        self.click("Undo")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'pending'")
+        self.assertFalse(self.states()[0].startswith(self.SAID))
+
+    def test_undo_with_a_key_does_not_scroll_away_from_the_buttons_of_a_long_text(self):
+        self.make(steps=["Read the brief", self.step(value="\n\n".join(["A line of the email."] * 120))])
+        self.store.set_approval("t/mail", 1, "as_written", actor="founder")
+        self.open_board()
+        self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+        undo = "[...document.querySelectorAll('li.approve-step button')].find(b => b.textContent === 'Undo')"
+        self.until(self.tab, "!!" + undo)
+        top = "Math.round(document.querySelector('li.approve-step').getBoundingClientRect().top)"
+        self.js("(b => { b.scrollIntoView({ block: 'center' }); b.focus({ focusVisible: true, preventScroll: true }); })(%s); 1" % undo)
+        before = self.js(top)
+        self.assertLess(before, -500, "the step starts far above")
+        self.js(undo + ".click(); 1")
+        self.until(self.tab, "document.activeElement.matches('li.approve-step .ap-hint')")
+        self.assertLess(abs(self.js(top) - before), 300)
+
+    def test_a_question_that_is_reworded_under_them_does_not_hold_the_card(self):
+        q = {"project": "Studio", "title": "Q", "key": "t/q"}
+        ask = lambda text, *more: self.store.upsert(dict(q, steps=[{"text": text, "choices": ["Yes", "No"]}, *more]), actor="agent")      # noqa: E731
+        ask("Send it?")
+        self.open_board(task="t/q", ready="document.querySelectorAll('.choice').length === 2")
+        self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+        self.js("document.querySelector('.q-own input').focus(); 1")
+        ask("Send it now?")
+        self.js("document.querySelector('.choice').click(); 1")
+        self.until(self.tab, "document.querySelector('.q-text').textContent === 'Send it now?'")
+        ask("Send it now?", "And one more thing")
+        self.until(self.tab, "document.body.textContent.includes('And one more thing')")
 
     def test_the_agent_changing_the_text_shows_approve_again(self):
         self.store.set_approval("t/mail", 1, "as_written", actor="founder")
@@ -315,6 +715,20 @@ class ChangedMeanwhileTests(ApproveUiCase):
         self.assertEqual(self.store.get("t/mail")["answers"], {})
 
     GONE = "[...document.querySelectorAll('.step-gone')].map(e => e.textContent).join('|')"
+
+    def test_a_press_with_a_key_on_a_step_that_changed_or_went_leaves_the_focus_on_the_card(self):
+        for name, steps, css in (("reworded", ["Read the brief", self.step(value=self.NEW)], "li.approve-step .ap-moved"), ("gone", ["Read the brief"], ":is(h3, .step-gone)")):
+            with self.subTest(name):
+                self.make()
+                self.open_board()
+                self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+                self.make(steps=steps)
+                self.js("(b => { b.focus({ focusVisible: true }); b.click(); })(document.querySelector('li.approve-step .btn.primary')); 1")
+                self.until(self.tab, "document.activeElement.matches('%s')" % css)
+                if name == "gone":                             # which of the two: the list that came first; the notice does not hold the card either
+                    self.js("(x => { x.tabIndex = -1; x.focus(); })(document.querySelector('.step-gone')); 1")
+                self.make(steps=[*steps, "And one more thing"])
+                self.until(self.tab, "document.body.textContent.includes('And one more thing')")
 
     def test_an_edit_for_a_removed_step_is_shown_and_the_card_moves_on(self):
         self.open_board()
@@ -1030,6 +1444,498 @@ class ChangedMeanwhileTests(ApproveUiCase):
         self.js("document.querySelector('.choice').click(); true")
         self.until(self.tab, "!!document.querySelector('.ap-moved')")
         self.assertEqual(self.store.get(tid)["answers"], {})
+
+
+class StepFileTests(ApproveUiCase):
+    """A file an agent put on one step (`ftask attach --step N`) is on the screen at that step, whatever kind of step it is, also when
+    it came while the page was open: on an approve step their approval goes with the files on the task."""
+
+    def put(self, words, step, key="t/mail", name="quote.pdf"):
+        f = self.tmp / name
+        f.write_text(words)
+        return self.store.attach_path(key, str(f), step_index=step, by="a")["file"]["id"]
+
+    def links(self, sel="li.approve-step"):
+        return self.js("[...document.querySelectorAll('%s .frow a[href$=\"/download\"]')].filter(a => a.offsetParent).map(a => +a.getAttribute('href').split('/')[3])" % sel)
+
+    def test_a_file_on_an_approve_step_is_shown_above_its_buttons_and_so_is_the_one_that_replaces_it(self):
+        old = self.put("first", 1)
+        self.open_board()
+        self.assertEqual(self.links(), [old])
+        self.assertTrue(self.js("(() => { const a = document.querySelector('li.approve-step .frow'), b = document.querySelector('li.approve-step textarea');"
+                                " return a.getBoundingClientRect().bottom <= b.getBoundingClientRect().top; })()"))
+        self.click("Approve as written")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+        self.assertEqual(self.links(), [old])
+        new = self.put("another", 1)
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'pending'")
+        self.assertEqual(self.links(), [new])
+
+    def test_the_first_file_on_an_approve_step_shows_while_the_page_is_open(self):
+        self.open_board()
+        self.assertEqual(self.js("[...document.querySelectorAll('li.approve-step .attach')].reduce((n, z) => n + z.getClientRects().length, 0)"), 0, "no empty space without files")
+        new = self.put("first", 1)
+        self.until(self.tab, "document.querySelector('li.approve-step .ap-state').textContent.startsWith('The agent changed the files')")
+        self.assertEqual(self.links(), [new])
+
+    def test_a_file_on_an_approve_step_shows_while_they_are_typing_and_their_words_stay(self):
+        self.open_board()
+        self.js("document.querySelector('li.approve-step textarea').focus(); 1")
+        self.type_text("My own words")
+        new = self.put("first", 1)
+        self.until(self.tab, "!!document.querySelector('li.approve-step .frow')")
+        self.assertEqual(self.links(), [new])
+        self.assertEqual(self.js("document.querySelector('li.approve-step textarea').value"), "My own words")
+
+    def test_a_file_that_comes_to_a_plain_step_or_a_question_shows_while_the_page_is_open(self):
+        self.store.upsert({"project": "Studio", "title": "Other kinds", "key": "t/all", "steps": ["Read it", {"text": "Which one?", "choices": ["A", "B"]}, "Send it"]}, actor="agent")
+        first = self.put("one", 2, "t/all", "how.pdf")         # there before the page was opened
+        self.open_board(task="t/all", ready="document.querySelectorAll('ol.steps > li').length === 3")
+        self.assertEqual(self.links("ol.steps > li:nth-child(3)"), [first])
+        for i in (0, 1):
+            new = self.put("file %d" % i, i, "t/all", "f%d.pdf" % i)
+            sel = "ol.steps > li:nth-child(%d)" % (i + 1)
+            self.until(self.tab, "!!document.querySelector('%s .frow')" % sel)
+            self.assertEqual(self.links(sel), [new])
+
+    def test_on_air_a_file_on_an_approve_step_is_not_in_the_page_and_shows_once_streaming_mode_is_off(self):
+        self.put("first", 1, name="Hendersons-quote.pdf")
+        self.open_board("?stream=1")
+        self.assertFalse(self.js("document.documentElement.outerHTML.includes('Henderson')"))
+        self.js("window.confirm = () => true; document.getElementById('stream-toggle').click(); 1")
+        self.until(self.tab, "!!document.querySelector('li.approve-step textarea')")
+        self.assertEqual(len(self.links()), 1)
+
+    def test_a_file_on_a_step_that_is_not_on_the_card_yet_is_shown_under_files_while_they_type(self):
+        self.open_board()
+        self.js("document.querySelector('li.approve-step textarea').focus(); 1")
+        self.type_text("My own words")
+        self.make(steps=["Read the brief", self.step(), "Look at the plan"])
+        new = self.put("the plan", 2, name="plan.pdf")
+        self.until(self.tab, "!!document.querySelector('.frow')")
+        self.assertEqual(self.links(".files-sec"), [new])
+        self.make(steps=["Read the brief", self.step()])       # and gone again: once, not at its old step as well
+        self.until(self.tab, "document.querySelectorAll('.frow').length === 1")
+        self.assertEqual(self.links(".files-sec"), [new])
+        self.assertEqual(self.js("document.querySelector('li.approve-step textarea').value"), "My own words")
+
+    def test_a_file_on_an_old_press_done_step_that_is_not_drawn_is_under_files(self):
+        new = self.put("the plan", 1)
+        with self.store._conn() as c:                          # such a step is dropped from new tasks; an old one can have it
+            c.execute("UPDATE tasks SET steps = ? WHERE key = 't/mail'", (json.dumps([{**self.step()}, {"text": "Press Done"}]),))
+        self.open_board()
+        self.assertEqual(self.js("document.querySelectorAll('ol.steps > li').length"), 1)
+        self.assertEqual(self.links(".files-sec"), [new])
+
+    def ask(self, **kw):
+        self.store.upsert({"project": "Studio", "title": "Q", "key": "t/q", "steps": [{"text": "Which one?", "choices": ["A", "B"], **kw}]}, actor="agent")
+        self.open_board(task="t/q", ready="document.querySelectorAll('.choice').length === 2")
+
+    LIVE = "[...document.querySelectorAll('.choice')].every(b => !b.disabled)"
+
+    def test_the_answers_wait_when_a_file_moves_them_however_it_comes(self):
+        def two(**kw):
+            self.store.upsert({"project": "Studio", "title": "Q", "key": "t/q", "steps": ["Read it", {"text": "Which one?", "choices": ["A", "B"]}], **kw}, actor="agent")
+        two()
+        self.open_board(task="t/q", ready="document.querySelectorAll('.choice').length === 2")
+        self.assertTrue(self.js(self.LIVE))
+        self.js("window.early = null; new MutationObserver(() => { const n = document.querySelectorAll('.steps .frow').length; if (n !== (window.had || 0)) { had = n;"
+                " early = [...document.querySelectorAll('.choice')].every(b => b.disabled); } }).observe(document.body, { childList: true, subtree: true }); 1")
+        for n, step, more in ((1, 1, {}), (2, 0, {}), (3, 1, {"why": "Drawn again as well"})):      # on it, on the step above it, with another change
+            if more:
+                two(**more)
+            self.put("file %d" % n, step, "t/q", "f%d.pdf" % n)
+            self.until(self.tab, "window.had === %d" % n)
+            self.assertIs(self.js("early"), True, n)
+            self.until(self.tab, self.LIVE)
+
+    def test_the_wait_of_the_answers_is_not_ended_by_a_card_drawn_again_or_an_earlier_file(self):
+        self.ask()
+        self.put("one", 0, "t/q")
+        self.until(self.tab, "!!document.querySelector('.steps .frow')")
+        self.js("window.t0 = performance.now(); window.live = 0; setInterval(() => { if (!live && %s) live = performance.now(); }, 20); 1" % self.LIVE)
+        self.store.upsert({"key": "t/q", "project": "Studio", "title": "Q", "why": "Read this first", "steps": [{"text": "Which one?", "choices": ["A", "B"]}]}, actor="agent")
+        self.put("two", 0, "t/q", "b.pdf")
+        self.js("window.t1 = 0; new MutationObserver(() => { if (!t1 && document.querySelectorAll('.steps .frow').length === 2) t1 = performance.now(); })"
+                ".observe(document.body, { childList: true, subtree: true }); document.dispatchEvent(new Event('visibilitychange')); 1")
+        self.until(self.tab, "t1 && live")
+        self.assertLess(self.js("t1 - t0"), 1500, "the second file came within the wait for the first")
+        self.assertGreater(self.js("live - t1"), 1200)
+
+    def test_a_file_on_a_new_step_shows_on_a_card_that_was_drawn_closed_and_is_kept_for_their_note(self):
+        self.store.upsert({"project": "Studio", "title": "Q", "key": "t/q", "steps": ["Read it"]}, actor="agent")
+        self.store.set_status("t/q", "done", actor="human")
+        self.open_board("#view=done&task=" + self.store.get("t/q")["id"], task=None, ready="!!document.querySelector('.note textarea')")
+        self.assertEqual(self.js("document.querySelector('.files-sec').getClientRects().length"), 0)
+        self.js("(() => { const n = document.querySelector('.note textarea'); n.focus(); n.value = 'My words'; n.dispatchEvent(new Event('input')); return 1; })()")
+        self.store.upsert({"project": "Studio", "title": "Q", "key": "t/q", "steps": ["Read it", "And the plan"]}, actor="agent", reopen=True)
+        new = self.put("the plan", 1, "t/q")
+        self.until(self.tab, "[...document.querySelectorAll('.frow')].some(x => x.offsetParent)")
+        self.assertEqual(self.links(""), [new])
+
+    def test_a_question_that_asks_for_a_file_shows_a_failed_upload_at_its_own_box(self):
+        self.srv.app.max_upload = 10
+        self.ask(upload=True)
+        self.js("""(() => { const i = document.querySelector('.steps .attach input[type=file]'), d = new DataTransfer();
+          d.items.add(new File(['x'.repeat(50)], 'big.txt')); i.files = d.files; i.dispatchEvent(new Event('change')); return 1; })()""")
+        self.until(self.tab, "!!document.querySelector('.uprow .err')")
+        self.assertTrue(self.js("!!document.querySelector('.steps .uprow .err') && !document.querySelector('.files-sec .uprow')"))
+
+    def test_the_approve_buttons_wait_when_a_file_moves_them(self):
+        self.open_board()
+        self.js("window.off = null; new MutationObserver((m, o) => { if (document.querySelector('.steps .frow')) { o.disconnect(); setTimeout(() => {"
+                " const b = [...document.querySelectorAll('li.approve-step button')].find(b => b.textContent === 'Approve as written'); off = b.disabled; b.click(); }, 100); } })"
+                ".observe(document.body, { childList: true, subtree: true }); 1")
+        self.put("one", 1)
+        self.until(self.tab, "off !== null")
+        self.assertIs(self.js("off"), True)
+        self.assertIsNone(self.decision())
+        self.until(self.tab, "[...document.querySelectorAll('li.approve-step button')].some(b => b.textContent === 'Approve as written' && !b.disabled)")
+
+    OFF = "[...document.querySelectorAll('li.approve-step .ap-actions button')].filter(b => b.textContent === 'Approve as written').every(b => b.disabled)"
+
+    def upload(self, name="mine.png", size=(600, 400), step=0):
+        """The person chooses a file at a step, as with Attach file."""
+        import base64
+        from test_peek_e2e import png
+        self.js("""(() => { const i = document.querySelector('.steps .attach[data-step="%d"] input[type=file]'), d = new DataTransfer();
+          d.items.add(new File([Uint8Array.from(atob('%s'), c => c.charCodeAt(0))], '%s', { type: 'image/png', lastModified: 1 })); i.files = d.files; i.dispatchEvent(new Event('change')); return 1; })()"""
+                % (step, base64.b64encode(png(*size)).decode(), name))
+
+    def watch_moves(self, top="ol.steps"):
+        """Every time Approve is somewhere else on the page: can it be pressed there? Looked at as soon as the page has changed."""
+        self.js("""(() => { const b = () => document.querySelector('li.approve-step .ap-actions'), at = () => Math.round(b().getBoundingClientRect().top - document.querySelector('%s').getBoundingClientRect().top);
+          window.was = at(); window.moves = []; new MutationObserver(() => { const now = at(); if (Math.abs(now - was) > 4) { moves.push([now - was, %s]); was = now; } })
+          .observe(document.querySelector('main') || document.body, { childList: true, subtree: true }); return 1; })()""" % (top, self.OFF))
+
+    def test_the_approve_buttons_wait_when_their_own_file_on_a_step_above_moves_them(self):
+        self.make(steps=[{"text": "Send the picture", "upload": True}, self.step()])
+        self.open_board()
+        self.tab.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+        self.js("new Promise(r => setTimeout(() => r(true), 300))")
+        self.assertFalse(self.js(self.OFF))
+        self.watch_moves()
+        self.upload()
+        self.until(self.tab, "!!document.querySelector('.steps .frow')")
+        moves = self.js("moves")
+        self.assertTrue(any(by > 150 for by, off in moves), moves)
+        self.assertTrue(all(off for by, off in moves), moves)
+        self.click("Approve as written")
+        self.assertIsNone(self.decision())
+        self.assertEqual(self.state(), "", "the agent did not change their files")
+        self.until(self.tab, "!(%s)" % self.OFF)
+        self.click("Approve as written")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+
+    def test_the_buttons_wait_when_the_agent_changes_what_stands_above_them(self):
+        up, q = {"text": "Send the picture", "upload": True, "label": "The front of the shop"}, {"text": "Which one?", "choices": ["A", "B"]}
+        long = "Send the picture of the shop. " * 12
+        cases = {"longer": dict(steps=[dict(up, text=long), self.step(), q]),
+                 "no file asked for": dict(steps=[{"text": "Send the picture"}, self.step(), q]),
+                 "the why": dict(steps=[up, self.step(), q], why=long),
+                 "a step more": dict(steps=["Look at it first", up, self.step(), q])}
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.make(steps=[up, self.step(), q], why="")
+                self.open_board()
+                self.tab.call("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=1, mobile=True)
+                self.js("new Promise(r => setTimeout(() => r(true), 300))")
+                self.assertTrue(self.js("!(%s) && %s" % (self.OFF, self.LIVE)))
+                self.watch_moves(".card")
+                self.make(**dict(dict(why=""), **change))
+                self.js("document.dispatchEvent(new Event('visibilitychange')); 1")
+                self.until(self.tab, "moves.length > 0")
+                self.assertTrue(all(off for by, off in self.js("moves")), self.js("moves"))
+                self.assertFalse(self.js(self.LIVE), "the answers below moved too")
+                self.click("Approve as written")
+                self.assertIsNone(self.decision())
+                self.until(self.tab, "!(%s) && %s" % (self.OFF, self.LIVE))
+
+    def test_the_buttons_do_not_wait_when_what_changed_moves_nothing(self):
+        self.make(steps=["Read the brief", self.step()], minutes=5)
+        self.open_board()
+        self.js("document.fonts.ready.then(() => new Promise(r => setTimeout(() => r(true), 300)))")
+        self.js("window.card = document.querySelector('.card'); window.waited = false; new MutationObserver(() => { waited = waited || %s; }).observe(document.body, { childList: true, subtree: true, attributes: true }); 1" % self.OFF)
+        self.make(steps=["Read the brief", self.step()], minutes=6)
+        self.js("document.dispatchEvent(new Event('visibilitychange')); 1")
+        self.until(self.tab, "!card.isConnected")
+        self.js("new Promise(r => setTimeout(() => r(true), 200))")
+        self.assertIs(self.js("waited"), False)
+
+    def test_the_buttons_wait_when_a_card_that_was_kept_while_he_typed_is_drawn_again(self):
+        self.make(steps=["Read it", self.step()])
+        self.open_board()
+        self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+        self.js("document.querySelector('.note textarea').focus(); 1")
+        self.make(steps=["Read it all, from the first page to the last. " * 12, self.step()])
+        self.put("seen", None, name="seen.pdf")                   # once it shows, the page has read the change as well
+        self.until(self.tab, "!!document.querySelector('.files-sec .frow')")
+        self.assertFalse(self.js("/from the first page/.test(document.querySelector('.steps').textContent)"))
+        self.js("new Promise(r => setTimeout(() => r(true), 1700))")
+        self.watch_moves(".card")
+        self.js("document.activeElement.blur(); document.dispatchEvent(new Event('visibilitychange')); 1")
+        self.until(self.tab, "/from the first page/.test(document.querySelector('.steps').textContent)")
+        self.assertTrue(self.js("moves.length > 0"))
+        self.assertTrue(all(off for by, off in self.js("moves")), self.js("moves"))
+
+    def while_uploading(self, before, after, step=0):
+        """He chooses a file at `step`; while it is on its way the agent changes the steps. Returns the file as stored, or None."""
+        gate, ingest = threading.Event(), type(self.store).ingest
+        self.addCleanup(gate.set)
+
+        def slow(s, ref, reader, **kw):
+            real = reader.read
+
+            def read(n):
+                gate.wait(20)
+                return real(n)
+            if kw.get("direction") == "founder":
+                reader.read = read
+            return ingest(s, ref, reader, **kw)
+        with mock.patch.object(type(self.store), "ingest", slow):
+            self.make(steps=before)
+            self.open_board(ready="!!document.querySelector('.steps .attach input[type=file]')")
+            self.upload(step=step)
+            self.until(self.tab, "!!document.querySelector('.uprow')")
+            time.sleep(.5)                                        # the board has looked at the step as the file set out
+            self.make(steps=after)
+            gate.set()
+            self.until(self.tab, "!document.querySelector('.uprow progress')")
+        return next((f for f in self.store.get("t/mail")["files"] if f["direction"] == "founder"), None)
+
+    def test_a_file_goes_to_the_step_it_was_chosen_for_when_the_agent_moves_it_meanwhile(self):
+        front, back = ({"text": "Send a picture", "upload": True, "label": x} for x in ("The front", "The back"))
+        for name, before, after, at, to in (
+                ("a step more", [front], ["Look at it first", front], 0, 1),
+                ("another file asked for above", [front], [back, front], 0, 1),
+                ("the two change places", [front, back], [back, front], 0, 1),
+                ("one less", ["Look at it first", front], [front], 1, 0),
+                ("two the same", ["Shop A", front, "Shop B", front], ["Shop A", front, "Shop B", front], 3, 3),
+                ("two the same change places: refused", ["For Martin", front, "For Marvin", front], ["For Marvin", front, "For Martin", front], 1, None),
+                ("two the same under other names: refused", ["For Martin", front, "For Marvin", front], ["For Marvin", front, "For Ann", front], 1, None),
+                ("another link on it: refused", [front], [back, dict(front, link="https://example.com/")], 0, None)):
+            with self.subTest(name):
+                for f in self.store.get("t/mail")["files"]:
+                    self.store.remove_file(f["id"], actor="founder")
+                f = self.while_uploading(before, after, at)
+                self.assertEqual(f and f["step_index"], to)
+                if to is None:
+                    continue
+                self.until(self.tab, "!!document.querySelector('.steps .attach[data-step=\"%d\"] .frow')" % to)
+
+    def test_a_file_that_is_there_already_goes_along_with_its_step(self):
+        front, back = ({"text": "Send a picture", "upload": True, "label": x} for x in ("The front", "The back"))
+        self.make(steps=["Read it", front, back])
+        self.open_board(ready="!!document.querySelector('.steps .attach input[type=file]')")
+        self.upload(step=1)
+        self.until(self.tab, "!!document.querySelector('.steps .attach[data-step=\"1\"] .frow')")
+        self.make(steps=["Look first", "Read it", back, front])
+        self.until(self.tab, "document.querySelectorAll('.steps > li').length === 4")
+        self.assertEqual(self.js("[...document.querySelectorAll('.attach')].filter(z => z.querySelector('.frow')).map(z => z.dataset.step)"), ["3"])
+        # while they are in the note, the card stays as it was drawn, and so does the file on it: at the step they gave it for
+        self.js("document.querySelector('.note textarea').focus(); true")
+        self.make(steps=[front, "Look first", "Read it", back])
+        self.put("seen", None, name="seen.pdf")                   # once it shows, the page has read the change as well
+        self.until(self.tab, "!!document.querySelector('.files-sec .frow')")
+        self.assertEqual(self.store.get("t/mail")["files"][0]["step_index"], 0)
+        self.assertEqual(self.js("document.querySelectorAll('.steps .frow').length"), 1)
+        self.assertIn("The front", self.js("document.querySelector('.steps .frow').closest('.attach').textContent"))
+        self.assertEqual(self.js("document.querySelectorAll('.files-sec .frow').length"), 1)
+        # the step in other words, at another place: this card cannot tell where it is, so its file is under Files and not at another step
+        self.make(steps=["Look first", "Read this", dict(back, text="Please send a picture"), dict(front, text="Please, send a picture"), "Tell me"])
+        self.until(self.tab, "document.querySelectorAll('.files-sec .frow').length === 2")
+        self.assertEqual(self.store.get("t/mail")["files"][0]["step_index"], 3)
+        self.assertEqual(self.js("document.querySelectorAll('.steps .frow').length"), 0)
+
+    def test_a_second_file_shows_at_the_step_it_was_chosen_at_on_a_card_that_was_kept(self):
+        gate, post = threading.Event(), server.Handler.do_POST
+        self.addCleanup(gate.set)
+
+        def slow(h):
+            if "/upload" in h.path:
+                gate.wait(20)
+            return post(h)
+        front, back = ({"text": "Send a picture", "upload": True, "label": x} for x in ("The front", "The back"))
+        with mock.patch.object(server.Handler, "do_POST", slow):
+            self.make(steps=[front, back])
+            self.open_board(ready="!!document.querySelector('.steps .attach input[type=file]')")
+            self.upload("one.png")
+            self.until(self.tab, "!!document.querySelector('.uprow')")
+            self.make(steps=["Read it first", front, back])
+            self.put("seen", None, name="seen.pdf")               # once it shows, the page has read the change as well
+            self.until(self.tab, "!!document.querySelector('.files-sec .frow')")
+            self.upload("two.png")
+            self.until(self.tab, "document.querySelectorAll('.uprow').length === 2")
+            self.assertEqual(self.js("[...document.querySelectorAll('.uprow')].map(x => x.closest('.attach').dataset.step)"), ["0", "0"])
+            gate.set()
+            self.until(self.tab, "document.querySelectorAll('.steps .attach[data-step=\"1\"] .frow').length === 2")
+
+    def test_another_file_of_the_same_name_does_not_take_a_refusal_away(self):
+        front, back = ({"text": "Send a picture", "upload": True, "label": x} for x in ("The front", "The back"))
+        self.assertIsNone(self.while_uploading([front, back], [back]))
+        self.until(self.tab, "!!document.querySelector('.files-sec .uprow .err')")
+        self.upload(size=(40, 40))
+        self.until(self.tab, "!!document.querySelector('.steps .frow')")
+        self.assertTrue(self.js("!!document.querySelector('.files-sec .uprow .err')"))
+
+    def test_the_buttons_wait_when_a_notice_comes_above_them_after_the_board_was_asked(self):
+        gate, post = threading.Event(), server.Handler.do_POST
+        self.addCleanup(gate.set)
+
+        def slow(h):
+            if h.path.endswith("/was-sent"):
+                gate.wait(20)
+            return post(h)
+        ann, sam = self.step(text="Mail to Ann", value="Hi Ann", to="ann@example.com"), self.step()
+        with mock.patch.object(server.Handler, "do_POST", slow):
+            self.make(steps=[ann, sam])
+            self.open_board(ready="document.querySelectorAll('li.approve-step').length === 2")
+            self.js("(() => { const t = document.querySelector('.ap-text'); t.value = 'My own words'; t.dispatchEvent(new Event('input', { bubbles: true })); return 1; })()")
+            self.make(steps=[sam])
+            self.js("location.reload(); 1")
+            self.until(self.tab, "document.querySelectorAll('li.approve-step').length === 1 && !!document.querySelector('.step-gone[hidden]') && !(%s)" % self.OFF)
+            self.watch_moves(".card")
+            gate.set()
+            self.until(self.tab, "!!document.querySelector('.step-gone:not([hidden])')")
+            self.assertTrue(self.js(self.OFF))
+            self.until(self.tab, "!(%s)" % self.OFF)
+
+    def test_the_buttons_wait_when_the_page_gets_shorter_and_scrolls_back(self):
+        self.make(steps=[self.step()] + ["Then read this, all of it. " * 30] * 12)
+        self.open_board()
+        self.tab.call("Emulation.setDeviceMetricsOverride", width=1280, height=1100, deviceScaleFactor=1, mobile=False)
+        self.js("document.fonts.ready.then(() => new Promise(r => setTimeout(() => r(true), 300)))")
+        self.js("document.querySelector('.ap-actions').scrollIntoView({ block: 'start' }); window.y0 = document.querySelector('.ap-actions').getBoundingClientRect().top; 1")
+        self.make(steps=[self.step()])
+        self.js("document.dispatchEvent(new Event('visibilitychange')); window.off = null; new MutationObserver(() => { if (off === null && document.querySelectorAll('.steps > li').length === 1) off = %s; })"
+                ".observe(document.body, { childList: true, subtree: true }); 1" % self.OFF)
+        self.until(self.tab, "off !== null")
+        self.assertGreater(self.js("Math.abs(document.querySelector('.ap-actions').getBoundingClientRect().top - y0)"), 4)
+        self.assertIs(self.js("off"), True)
+
+    def test_a_file_whose_step_is_gone_is_refused_with_clear_words(self):
+        front, back = ({"text": "Send a picture", "upload": True, "label": x} for x in ("The front", "The back"))
+        for name, after in (("another in its place", [back]), ("gone", ["Read it"]), ("no steps", [])):
+            with self.subTest(name):
+                self.assertIsNone(self.while_uploading([front], after))
+                self.until(self.tab, "!!document.querySelector('.files-sec .uprow .err')")      # on the card as it is now
+                self.assertIn("the agent changed or took away the step you chose it for", self.js("document.querySelector('.uprow .err').textContent"))
+                self.assertFalse(self.js("!!document.querySelector('.steps .uprow')"))
+                if name == "another in its place":                # the same file at a step that is there: nothing is left to say
+                    self.upload()
+                    self.until(self.tab, "!!document.querySelector('.steps .frow') && !document.querySelector('.uprow')")
+                    self.store.remove_file(self.store.get("t/mail")["files"][0]["id"], actor="founder")
+
+    def test_their_own_file_does_not_end_their_approval(self):
+        self.make(steps=[{"text": "Send the picture", "upload": True}, self.step()])
+        self.open_board()
+        self.click("Approve as written")
+        self.until(self.tab, "document.querySelector('li.approve-step').dataset.mode === 'decided'")
+        said = self.state()
+        self.upload()
+        self.until(self.tab, "!!document.querySelector('.steps .frow')")
+        self.assertEqual(self.js("document.querySelector('li.approve-step').dataset.mode"), "decided")
+        self.assertEqual(self.state(), said)
+        self.assertEqual(self.decision()["decision"], "as_written")
+
+    def test_the_answers_and_the_approve_buttons_wait_when_an_upload_row_above_goes_or_fails(self):
+        self.srv.app.max_upload = 10
+        self.make(steps=[{"text": "Send the picture", "upload": True}, self.step(), {"text": "Which one?", "choices": ["A", "B"]}])
+        self.open_board()
+        self.watch_moves()
+        self.upload()
+        self.until(self.tab, "!!document.querySelector('.uprow .err')")
+        self.assertTrue(self.js(self.OFF))
+        self.assertFalse(self.js(self.LIVE))
+        self.until(self.tab, "!(%s) && %s" % (self.OFF, self.LIVE))
+        self.js("[...document.querySelectorAll('.uprow button')].find(b => b.textContent === 'Dismiss').click(); 1")
+        self.assertTrue(self.js(self.OFF))
+        self.assertFalse(self.js(self.LIVE))
+        self.assertTrue(all(off for by, off in self.js("moves")), self.js("moves"))
+        self.until(self.tab, "!(%s) && %s" % (self.OFF, self.LIVE))
+
+    def test_the_approve_buttons_wait_when_an_upload_goes_whose_step_the_agent_changed_meanwhile(self):
+        gate, post = threading.Event(), server.Handler.do_POST
+
+        def slow(h):
+            if "/upload" in h.path:
+                gate.wait(20)
+            return post(h)
+        for steps, how in (([{"text": "Send the photo, please", "upload": True}, self.step()], "Cancel"),
+                           (["Look at it first", {"text": "Send the picture", "upload": True}, self.step()], "Cancel"),
+                           (["Look at it", {"text": "Send the picture", "upload": True}, self.step()], "done")):
+            with self.subTest(steps=len(steps), how=how), mock.patch.object(server.Handler, "do_POST", slow):
+                gate.clear()
+                self.addCleanup(gate.set)
+                self.make(steps=[{"text": "Send the picture", "upload": True}, self.step()], why="")
+                self.open_board()
+                self.upload()
+                self.until(self.tab, "!!document.querySelector('.uprow')")
+                self.make(steps=steps, why="Changed meanwhile")
+                n = self.js("document.querySelectorAll('.files-sec .frow').length")
+                self.put("%s %d %s" % (how, len(steps), steps[0]), None, name="%s%d.pdf" % (how, len(steps)))      # once it shows, the page has read the change as well
+                self.until(self.tab, "document.querySelectorAll('.files-sec .frow').length > %d" % n)
+                self.until(self.tab, "!(%s)" % self.OFF)
+                self.watch_moves()
+                if how == "Cancel":
+                    self.js("[...document.querySelectorAll('.uprow button')].find(b => b.textContent === 'Cancel').click(); 1")
+                    self.assertTrue(self.js(self.OFF))
+                else:
+                    gate.set()
+                    self.until(self.tab, "!document.querySelector('.uprow') && moves.length > 0")
+                    self.assertTrue(all(off for by, off in self.js("moves")), self.js("moves"))
+                self.assertIsNone(self.decision())
+                gate.set()
+
+    def test_their_own_file_below_the_approve_buttons_lets_them_be(self):
+        self.make(steps=[self.step(), {"text": "Send the picture", "upload": True}])
+        self.open_board()
+        self.js("window.waited = false; new MutationObserver(() => { waited = waited || %s; }).observe(document.body, { childList: true, subtree: true, attributes: true }); 1" % self.OFF)
+        self.upload(step=1)
+        self.until(self.tab, "!!document.querySelector('.steps .frow')")
+        self.js("new Promise(r => setTimeout(() => r(true), 200))")
+        self.assertIs(self.js("waited"), False)
+
+    def test_with_the_keyboard_on_a_button_their_own_file_leaves_them_there(self):
+        self.make(steps=[{"text": "Send the picture", "upload": True}, self.step()])
+        self.open_board()
+        self.tab.call("Emulation.setFocusEmulationEnabled", enabled=True)
+        self.js("document.querySelector('li.approve-step .btn.primary').focus({ focusVisible: true }); 1")
+        self.upload()
+        self.until(self.tab, "!!document.querySelector('.steps .frow')")
+        self.assertTrue(self.js("document.activeElement.matches('li.approve-step .btn.primary:focus-visible') && !document.activeElement.disabled"))
+        self.assertTrue(self.js("[...document.querySelectorAll('li.approve-step .ap-actions button')].find(b => b.textContent === 'Do not send').disabled"), "the others wait")
+
+    def test_a_picture_that_loads_late_moves_nothing(self):
+        from test_peek_e2e import png                          # it uses this module itself
+        gate, get = threading.Event(), server.Handler.do_GET
+
+        def slow(h):
+            if h.path.endswith("/view"):
+                gate.wait(20)
+            return get(h)
+        f = self.tmp / "plan.png"
+        f.write_bytes(png(600, 400))
+        self.store.attach_path("t/mail", str(f), step_index=1, by="a")
+        top = "Math.round(document.querySelector('li.approve-step .ap-actions').getBoundingClientRect().top - document.querySelector('.fimg').getBoundingClientRect().top)"
+        with mock.patch.object(server.Handler, "do_GET", slow):
+            self.addCleanup(gate.set)
+            self.open_board(ready="!!document.querySelector('li.approve-step .fimg img')")
+            self.js("document.fonts.ready.then(() => new Promise(r => setTimeout(() => r(true), 300)))")
+            before = self.js(top)
+            self.js("document.querySelector('.fimg img').scrollIntoView(); 1")
+            gate.set()
+            self.until(self.tab, "document.querySelector('.fimg img').naturalWidth === 600")
+            self.assertAlmostEqual(self.js(top), before, delta=2)
+
+    def test_another_file_leaves_the_rows_that_are_there_alone(self):
+        self.put("one", 1)
+        self.open_board()
+        self.js("window.row = document.querySelector('li.approve-step .frow'); row.querySelector('a').focus(); window.went = 0;"
+                "new MutationObserver(l => l.forEach(m => m.removedNodes.forEach(n => { if (n === row) went++; }))).observe(document.body, { childList: true, subtree: true }); 1")
+        self.put("two", 1, name="terms.pdf")
+        self.until(self.tab, "document.querySelectorAll('li.approve-step .frow').length === 2")
+        self.assertTrue(self.js("row.isConnected && went === 0 && row.contains(document.activeElement)"))
 
 
 class DoneGuardTests(ApproveUiCase):

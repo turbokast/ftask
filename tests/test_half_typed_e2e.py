@@ -99,10 +99,10 @@ class HalfTypedTests(ApproveUiCase):
         go = self.slow("add_message")
         self.js("[...document.querySelectorAll('.chat button')].find(b => b.textContent === 'Send').click(); true")
         self.leave_and_return()
-        self.assertIn("You pressed Send", self.js("document.querySelector('.chat .save-state').textContent"))
+        self.assertIn("Sending", self.js("document.querySelector('.chat .save-state').textContent"))
         go.set()
         self.until(self.tab, CHAT + ".value === ''")
-        self.assertIn("Sent", self.js("document.querySelector('.chat .save-state').textContent"))
+        self.assertRegex(self.js("document.querySelector('.chat .save-state').textContent"), "^(Sent|Saved)")
         self.assertIsNone(self.js(KEPT))
         self.reload()
         self.assertEqual(self.js(CHAT + ".value"), "")
@@ -428,22 +428,6 @@ class HalfTypedTests(ApproveUiCase):
         helpers.eventually(lambda: self.store.get("t/q")["note"] == "")
         self.until(self.tab, KEPT + " === null")
 
-    def test_a_note_cleared_elsewhere_does_not_come_back_by_itself(self):
-        self.open_question()
-        self.js(self.CUT)
-        self.note("call Bob first")
-        self.back_to_list()
-        self.store.set_note("t/q", "call Bob first", actor="founder")      # it had arrived, and was cleared on another device
-        self.store.set_note("t/q", "", actor="founder")
-        self.js("window.fetch = window.__f; true")
-        self.until(self.tab, "true")
-        time.sleep(4)
-        self.reopen()
-        time.sleep(1)
-        self.assertEqual(self.store.get("t/q")["note"], "")
-        self.assertEqual(self.js("document.querySelector('.card .banner pre').textContent"), "call Bob first")          # offered, not put back
-        self.assertEqual(self.js("document.querySelector('.note textarea').value"), "")
-
     HOLD_NOTE = ("(() => { let n = 0; const f = window.fetch; window.__f = f; window.fetch = async (u, o) => { if (String(u).endsWith('/note') && ++n === 1) { %s } return f(u, o); }; return true; })()")
     REPLY_LATE = "const r = await f(u, o); await new Promise(k => { window.__go = k; }); return r;"
     REPLY_LOST = "await f(u, o); throw new TypeError('offline');"
@@ -511,19 +495,50 @@ class HalfTypedTests(ApproveUiCase):
         helpers.eventually(lambda: "second thought" in self.store.get("t/q")["note"])
         self.assertIn("ring the bank", self.store.get("t/q")["note"])
 
-    def test_a_note_replaced_on_another_device_stays_replaced(self):
+    def test_a_note_that_had_arrived_does_not_come_back_over_what_was_done_since(self):
+        for since in ("", "call Ann"):
+            with self.subTest(since=since):
+                self.ask()
+                self.store.set_note("t/q", "", actor="founder")
+                self.open_board(task="t/q", ready="document.querySelectorAll('.choice').length === 2")
+                self.js(self.HOLD_NOTE % self.REPLY_LOST)
+                self.note("call Bob first")
+                self.back_to_list()
+                helpers.eventually(lambda: self.store.get("t/q")["note"] == "call Bob first")
+                self.store.set_note("t/q", since, actor="founder")      # on another device
+                time.sleep(4)
+                self.reopen()
+                self.until(self.tab, "document.querySelector('.note textarea').value === " + json.dumps(since))
+                self.stays(since)
+                self.assertFalse(self.js("!!document.querySelector('.card .banner')"), "nothing to ask: the board knows that it had them")
+
+    def test_a_note_kept_by_a_page_of_0_8_0_is_offered_or_saved(self):
         self.open_question()
-        self.js(self.HOLD_NOTE % self.REPLY_LOST)
-        self.note("call Bob first")
-        self.back_to_list()
-        helpers.eventually(lambda: self.store.get("t/q")["note"] == "call Bob first")
-        self.store.set_note("t/q", "call Ann", actor="founder")
-        self.until(self.tab, "true")
-        time.sleep(4)
-        self.reopen()
-        self.until(self.tab, "!!document.querySelector('.card .banner button')")
+        tid = self.js("document.querySelector('.card').dataset.id")
+        for kept in ({tid + ":wrote": {"text": "call Bob"}}, {tid + ":note": {"text": "call Bob", "empty": True, "base": "", "at": "", "sent": ["call Bo"], "lot": None}}):
+            with self.subTest(list(kept)[0]):
+                self.store.set_note("t/q", "", actor="founder")
+                self.js("sessionStorage.setItem('ftask_drafts', %s); window.__old = true; location.reload(); true" % json.dumps(json.dumps(kept)))
+                self.until(self.tab, "!window.__old && !!document.querySelector('.card .note textarea')")
+                if tid + ":wrote" in kept:
+                    self.js("document.querySelector('.card .banner button').click(); true")
+                self.stays("call Bob")
+
+    def test_a_note_dismissed_off_air_is_not_sent_again_on_air(self):
+        self.ask()
+        self.open_board("?stream=1#task=t/q", ready="document.documentElement.hasAttribute('data-stream') && !!document.querySelector('.card .note textarea')")
+        self.js("window.confirm = () => true; (() => { const f = window.setTimeout; window.setTimeout = (fn, t, ...a) => f(fn, t === 12000 ? 700 : t, ...a); })(); true")
+        self.js(self.CUT)
+        self.note("ring the bank")
+        self.until(self.tab, "/Not saved/.test(document.querySelector('.note .save-state').textContent)")
+        self.js("window.fetch = window.__f; document.getElementById('stream-toggle').click(); true")
+        self.until(self.tab, "!document.documentElement.hasAttribute('data-stream') && !!document.querySelector('.card .banner button')")
         self.js("[...document.querySelectorAll('.card .banner button')].find(b => b.textContent === 'Dismiss').click(); true")
-        self.stays("call Ann")
+        self.until(self.tab, "!document.querySelector('.card .banner')")
+        self.js("document.getElementById('stream-toggle').click(); true")
+        self.until(self.tab, "document.documentElement.hasAttribute('data-stream') && !!document.querySelector('.card .note textarea')")
+        time.sleep(2)
+        self.stays("")
 
     def test_words_typed_on_while_saving_are_saved_later_without_a_false_word(self):
         self.open_question()
@@ -570,8 +585,6 @@ class HalfTypedTests(ApproveUiCase):
         self.store.set_note("t/q", "agent wrote this", actor="agent")
         time.sleep(5)                                         # the list has read it
         self.js("window.fetch = window.__f; location.hash = '#task=t/q'; true")
-        self.until(self.tab, "!!document.querySelector('.card .banner button')")      # it may have arrived before the agent wrote: they decide
-        self.js("document.querySelector('.card .banner button').click(); true")
         helpers.eventually(lambda: all(x in self.store.get("t/q")["note"] for x in ("call Bob first", "agent wrote this")))
 
     def test_a_secret_is_not_kept(self):

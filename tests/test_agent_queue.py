@@ -229,6 +229,29 @@ class CliTests(TempDbCase):
         p = self.ftask("add", "--project", "P", "--title", "T2", "--key", "p/t2", check=0)   # outside a session
         self.assertNotIn("no --by given", p.stderr)
 
+    def test_by_in_the_json_is_who_did_it(self):
+        inside = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "abcd1234-ef"}
+        def add(items, *flags, code=0):
+            return self.ftask("add", "--json", "-", *flags, env=inside, input=json.dumps(items), check=code)
+        def who(key):
+            return [e["actor"] for e in json.loads(self.ftask("show", key, "--json").stdout)["events"]]
+        p = add([{"project": "P", "title": "A", "key": "p/a", "by": "one"}, {"project": "P", "title": "B", "key": "p/b", "by": "two"}])
+        self.assertNotIn("no --by given", p.stderr)
+        self.assertEqual((who("p/a"), who("p/b")), (["one"], ["two"]))
+        p = add([{"project": "P", "title": "C", "key": "p/c", "by": "one"}, {"project": "P", "title": "D", "key": "p/d"}])
+        self.assertIn("no --by given", p.stderr)                      # said for the one that has none
+        self.assertEqual(who("p/c"), ["one"])
+        self.assertRegex(who("p/d")[0], r"/claude#abcd$")
+        add({"project": "P", "title": "E", "key": "p/e", "by": "one"}, "--by", "three")
+        self.assertEqual(who("p/e"), ["three"])                       # the flag wins, on the card too
+        made = lambda key: json.loads(self.ftask("show", key, "--json").stdout)["created_by"]
+        self.assertEqual((made("p/e"), made("p/a")), ("three", "one"))
+        add({"project": "P", "title": "G", "key": "p/g", "by": "one", "created_by": "maker"})
+        self.assertEqual((who("p/g"), made("p/g")), (["one"], "maker"))
+        self.assertIn("by must be text", add({"project": "P", "title": "H", "by": 7}, code=2).stderr)
+        self.assertIn("reserved", add({"project": "P", "title": "F", "by": "founder"}, code=2).stderr)
+        self.assertIn("empty", add([], code=2).stderr)
+
     def test_derived_actor_function(self):
         self.assertEqual(cli.derived_actor({}, "/x/y"), "cli")
         self.assertEqual(cli.derived_actor({"CLAUDECODE": "1"}, "/home/a/work/acme"), "acme/claude")
@@ -269,7 +292,7 @@ class LifecycleTests(TempDbCase):
     def setUp(self):
         super().setUp()
         self.s = st.Store(self.db)
-        self._env = {k: os.environ.get(k) for k in ("CLAUDE_CODE_SESSION_ID",)}
+        self._env = {k: os.environ.pop(k, None) for k in ("FTASK_SESSION", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")}     # agent_session() reads these
 
     def tearDown(self):
         for k, v in self._env.items():
@@ -353,6 +376,126 @@ class LifecycleTests(TempDbCase):
         r = self.s.run_end("sess-z", reason="clear")
         self.assertEqual(r["released"], [KEY])
         self.assertEqual(self.s.get(KEY)["claimed_by"], "")
+
+    def test_run_end_preserves_another_open_sessions_claim_under_the_same_actor(self):
+        actor = "shop/claude"
+        other = "t/agents/other"
+        self.s.run_start("sess-ending", actor=actor)
+        self.s.run_start("sess-running", actor=actor)
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sess-ending"
+        for key in (KEY, other):
+            agent_task(self.s, key=key)
+            come_due(self.s, key)
+            self.s.claim(key, actor=actor)
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sess-running"
+        claimed = self.s.claim(other, actor=actor)
+        events = self.s.task_events(other)
+
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sess-ending"
+        r = self.s.run_end("sess-ending")
+
+        self.assertEqual(r["released"], [KEY])
+        self.assertEqual(self.s.get(KEY)["claimed_by"], "")
+        self.assertIsNone(self.s.get(KEY)["claim_until"])
+        release = self.s.task_events(KEY)[-1]
+        self.assertEqual((release["actor"], release["kind"], release["detail"]),
+                         (actor, "released", {"was": actor, "why": "session ended (other)"}))
+        kept = self.s.get(other)
+        self.assertEqual((kept["claimed_by"], kept["claim_until"]), (actor, claimed["claim_until"]))
+        self.assertEqual(self.s.task_events(other), events)
+        self.assertEqual([run["session"] for run in self.s.runs(open_only=True)], ["sess-running"])
+
+    def test_run_end_releases_actor_claim_without_a_session_id(self):
+        actor = "shop/claude"
+        self.s.run_start("sess-ending", actor=actor)
+        os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+        agent_task(self.s)
+        come_due(self.s, KEY)
+        self.s.claim(KEY, actor=actor)
+
+        r = self.s.run_end("sess-ending", reason="clear")
+
+        self.assertEqual(r["released"], [KEY])
+        self.assertEqual(self.s.get(KEY)["claimed_by"], "")
+        self.assertIsNone(self.s.get(KEY)["claim_until"])
+        release = self.s.task_events(KEY)[-1]
+        self.assertEqual((release["actor"], release["kind"], release["detail"]),
+                         (actor, "released", {"was": actor, "why": "session ended (clear)"}))
+
+    def test_run_end_releases_actor_claim_from_an_already_ended_session(self):
+        actor = "shop/claude"
+        self.s.run_start("sess-ending", actor=actor)
+        self.s.run_start("sess-ended", actor=actor)
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sess-ended"
+        agent_task(self.s)
+        come_due(self.s, KEY)
+        self.s.claim(KEY, actor=actor)
+        # A stale claim left behind by a session whose run has already ended.
+        c = st.connect(self.db)
+        c.execute("UPDATE runs SET ended_at=? WHERE session=?", (st.now(), "sess-ended"))
+        c.commit()
+        c.close()
+
+        r = self.s.run_end("sess-ending")
+
+        self.assertEqual(r["released"], [KEY])
+        self.assertEqual(self.s.get(KEY)["claimed_by"], "")
+        self.assertIsNone(self.s.get(KEY)["claim_until"])
+        release = self.s.task_events(KEY)[-1]
+        self.assertEqual((release["actor"], release["kind"], release["detail"]),
+                         (actor, "released", {"was": actor, "why": "session ended (other)"}))
+
+    def test_run_end_preserves_actor_claim_from_a_session_without_a_run(self):
+        actor = "shop/claude"
+        self.s.run_start("sess-ending", actor=actor)
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sess-unknown"
+        agent_task(self.s)
+        come_due(self.s, KEY)
+        claimed = self.s.claim(KEY, actor=actor)
+        events = self.s.task_events(KEY)
+
+        r = self.s.run_end("sess-ending")
+
+        self.assertEqual(r["released"], [])
+        kept = self.s.get(KEY)
+        self.assertEqual((kept["claimed_by"], kept["claim_until"]), (actor, claimed["claim_until"]))
+        self.assertEqual(self.s.task_events(KEY), events)
+
+    def _claimed_from_the_cli(self, key, **ids):
+        agent_task(self.s, key=key)
+        come_due(self.s, key)
+        self.ftask("agent", "claim", key, "--by", "shop/claude", env=ids, check=0)
+
+    def _run_end_from_the_cli(self, session, **ids):
+        return json.loads(self.ftask("run", "end", "--session", session, "--json", env=ids, check=0).stdout)["released"]
+
+    def test_run_end_from_the_cli_keeps_the_claim_of_another_session_with_the_same_name(self):
+        for sid, key in (("one", KEY), ("two", "t/agents/other")):
+            self.ftask("run", "start", "--session", sid, "--actor", "shop/claude", check=0)
+            self._claimed_from_the_cli(key, CLAUDE_CODE_SESSION_ID=sid)
+        self.assertEqual(self._run_end_from_the_cli("one", CLAUDE_CODE_SESSION_ID="one"), [KEY])
+        self.assertEqual(self.s.get("t/agents/other")["claimed_by"], "shop/claude")
+
+    def test_run_end_releases_the_claims_of_an_agent_the_board_started(self):
+        for hook in ({}, {"CLAUDE_CODE_SESSION_ID": "tool"}):                 # its hooks may or may not be given the tool's own id
+            self.ftask("run", "start", "--session", "tool", "--actor", "shop/claude", check=0)
+            self._claimed_from_the_cli(KEY, FTASK_SESSION="board", CLAUDE_CODE_SESSION_ID="tool")
+            self.assertEqual(self._run_end_from_the_cli("tool", FTASK_SESSION="board", **hook), [KEY])
+
+    def test_ending_another_session_keeps_the_claims_of_the_one_that_ends_it(self):
+        self.ftask("run", "start", "--session", "old", "--actor", "shop/claude", check=0)
+        self._claimed_from_the_cli(KEY, FTASK_SESSION="board", CLAUDE_CODE_SESSION_ID="tool")
+        self.assertEqual(self._run_end_from_the_cli("old", FTASK_SESSION="board", CLAUDE_CODE_SESSION_ID="tool"), [])
+        self.assertEqual(self.s.get(KEY)["claimed_by"], "shop/claude")
+
+    def test_the_second_id_frees_nothing_of_a_session_with_its_own_run_or_another_name(self):
+        for sid in ("old", "live"):
+            self.ftask("run", "start", "--session", sid, "--actor", "shop/claude", check=0)
+        self._claimed_from_the_cli(KEY, FTASK_SESSION="live")
+        self.assertEqual(self._run_end_from_the_cli("old", FTASK_SESSION="live"), [])
+        self.ftask("run", "start", "--session", "nested", "--actor", "shop/helper", check=0)      # it got FTASK_SESSION from the agent that started it
+        self._claimed_from_the_cli("t/agents/other", FTASK_SESSION="board")
+        self.assertEqual(self._run_end_from_the_cli("nested", FTASK_SESSION="board", CLAUDE_CODE_SESSION_ID="nested"), [])
 
     def test_agent_build_done_wants_evidence_and_records_it(self):
         self.ftask("add", "--project", "Agents", "--title", "Agent: build x", "--key", "t/agents/bx",

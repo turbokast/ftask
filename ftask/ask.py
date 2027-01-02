@@ -200,10 +200,11 @@ def _same_form(store, t, text, form) -> bool:
     return first["form"] == form if first.get("form") else first["text"] == text        # without one: sent before ftask 0.4
 
 
-def from_task(store, ref, nonce, text="", upto=None) -> dict:
+def from_task(store, ref, nonce, text="", upto=None, once=None) -> dict:
     """The chat on a task has outgrown it: it carries on in a new ask, and the task is done (Store.move_chat). `nonce` stands for one press,
     so that a retry finds the ask it made. `text`: what they had typed and not sent; it becomes the next message. Without it no agent
-    is woken: an answer they are still owed arrives in the ask (Store.add_reply)."""
+    is woken: an answer they are still owed arrives in the ask (Store.add_reply). `once`: the mark `text` was sent with, or would be; if it
+    did arrive, it moves with the chat and is not written again."""
     if not (isinstance(nonce, str) and NONCE_RE.fullmatch(nonce)):
         raise st.ValidationError("this page is from before an update: reload the board, then move the chat")
     text = check_text(text) if (text or "").strip() else ""
@@ -212,7 +213,7 @@ def from_task(store, ref, nonce, text="", upto=None) -> dict:
     own = "Ask" if st.is_agent_task({"project": t["project"]}) else t["project"]      # an ask is theirs, never on the agents' list
     return store.move_chat(t["id"], {"key": key_prefix() + secrets.token_hex(6), "project": p["project"] if p else own, "why": WHY, "minutes": 0, "priority": 40,
                                      "title": ("Ask: " + t["title"])[:st.LIMITS["title"]], **({"line": t["line"]} if t["line"] else {})},
-                           nonce, text, upto, ACTOR, SAME_MESSAGE_S)
+                           nonce, text, upto, ACTOR, SAME_MESSAGE_S, once=once)
 
 
 def attach(store, ref, files, have=()) -> None:
@@ -582,7 +583,9 @@ JS = r"""
     clearTimeout(timer);
     if (document.hidden) return;
     try {
-      const r = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+      const get = () => fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+      let r = await get(), mine = ''; try { mine = localStorage.getItem('ftask_session') || ''; } catch (e) {}
+      if (r.status === 401 && window.giveLink && await giveLink(mine)) r = await get();      // the link worker is gone or holds an older sign-in: put it right (links.py)
       gone.hidden = r.status !== 401;
       if (r.ok) {
         const d = await r.json(), tab = document.querySelector('nav a[href="/x/ask"]'), old = tab && tab.querySelector('.pf-n');
@@ -832,7 +835,7 @@ def thread_live(t, items) -> str:
         rows.append('<li data-seq="%d" class="%s%s"><span class="who">%s, %s</span>%s%s</li>' % (
             m["seq"], "you" if you else "agent", " is-new" if m["seq"] in new else "", "You" if you else _esc(name) + " agent", ago(m["at"]),
             rich(m["text"]), marks(m) if you else ""))
-    files = "".join('<li><a href="/api/files/%d/download">%s%s</a></li>' % (f["id"], _esc(f["name"]), "" if f["direction"] == "founder" else " (from the agent)")
+    files = "".join('<li><a href="/api/files/%d/download" target="_blank" rel="noopener">%s%s</a></li>' % (f["id"], _esc(f["name"]), "" if f["direction"] == "founder" else " (from the agent)")
                     for f in (t.get("from_task") or {}).get("files", []) + t["files"])
     return '<ol class="thread">%s</ol>%s' % ("".join(rows), '<ul class="files" aria-label="Files">%s</ul>' % files if files else "")
 

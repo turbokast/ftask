@@ -71,7 +71,8 @@ folder the file is in, counted from `plugins.json`. To make a page of your own, 
   its `action` must start with `/x/` and your mount.
 * Change things only in `board_post`. A link from anywhere can open a page, so opening one must never change anything.
 * Put `html.escape()` around everything you did not write in the file itself.
-* A page runs no JavaScript and loads nothing from other sites; the board blocks both. Links, tables, forms and CSS work. Give a
+* A page runs no JavaScript and loads nothing from other sites; the board blocks both. Links, tables, forms and CSS work. Leave the `download`
+  attribute off links to the board: such a link would not be signed in, so the board takes it off, and a picture is downloaded without it. Give a
   text box its `type="text"`, or it misses the board's look.
 
 You can change the file while the board runs: the next time you open the page it is the new one. Only a change in `plugins.json` needs a restart. If

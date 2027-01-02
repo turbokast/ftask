@@ -269,10 +269,10 @@ class AskHttpTests(AskCase):
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(lambda: (self.srv.shutdown(), self.srv.server_close()))
         self.session = self.srv.app.sessions.create()
-        self.cookie = self.srv.app.sessions.cookie_for(self.session)
+        self.link = self.srv.app.sessions.link_for(self.session)
 
-    def req(self, method, path, body=None, headers=None, cookie=True):
-        h = {"Host": "localhost:%d" % self.port, **({"Cookie": "ftask_session=" + self.cookie} if cookie else {}), **(headers or {})}
+    def req(self, method, path, body=None, headers=None, link=True):
+        h = {"Host": "localhost:%d" % self.port, **({"X-Ftask-Link": self.link} if link else {}), **(headers or {})}
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         c.request(method, path, body=body, headers=h)
         r = c.getresponse()
@@ -281,7 +281,7 @@ class AskHttpTests(AskCase):
         return out
 
     def token(self):
-        st, body, _ = self.req("GET", "/api/form-token", headers={"X-Ftask-Session": self.session}, cookie=False)
+        st, body, _ = self.req("GET", "/api/form-token", headers={"X-Ftask-Session": self.session}, link=False)
         self.assertEqual(st, 200, body)
         return json.loads(body)["token"]
 
@@ -332,9 +332,9 @@ class AskHttpTests(AskCase):
 
     def test_gates(self):
         good = {"text": "hello there", "line": "hotel"}
-        self.assertEqual(self.req("GET", "/x/ask", cookie=False)[0], 401)
+        self.assertEqual(self.req("GET", "/x/ask", link=False)[0], 401)
         token = self.token()
-        self.assertGreaterEqual(self.post("/x/ask/send", good, token=token, cookie=False)[0], 400)
+        self.assertEqual(self.post("/x/ask/send", good, token="", link=False)[0], 403)
         self.assertEqual(self.post("/x/ask/send", good, token="0" * 64)[0], 403)
         self.assertEqual(self.post("/x/ask/send", good, origin="https://evil.example")[0], 403)
         self.assertEqual(self.post("/x/ask/send", good, origin=None)[0], 403)

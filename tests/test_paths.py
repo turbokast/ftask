@@ -41,19 +41,16 @@ class PathTests(unittest.TestCase):
         self.assertEqual(paths.default_db_path(), self.home / "x/y.db")
         self.assertEqual(paths.real_db_path(), paths.data_dir() / "tasks.db")  # hooks key off the real one
 
-    def test_existing_prerelease_database_is_used_in_place(self):
+    def test_the_folder_of_another_program_is_never_used(self):
+        """Builds from before the first release kept their board in `founder-tasks`; the board that still does is not this ftask's."""
         with mock.patch.object(sys, "platform", "linux"):
             old = self.home / ".local/share/founder-tasks"
             old.mkdir(parents=True)
             (old / "tasks.db").write_bytes(b"")
             (self.home / ".config/founder-tasks/hooks").mkdir(parents=True)
-            self.assertEqual(paths.default_db_path(), old / "tasks.db")
-            self.assertEqual(paths.hooks_dir(), self.home / ".config/founder-tasks/hooks")
-            # once a new-style database exists it wins
-            new = self.home / ".local/share/ftask"
-            new.mkdir(parents=True)
-            (new / "tasks.db").write_bytes(b"")
-            self.assertEqual(paths.default_db_path(), new / "tasks.db")
+            self.assertEqual(paths.default_db_path(), self.home / ".local/share/ftask/tasks.db")
+            self.assertEqual(paths.hooks_dir(), self.home / ".config/ftask/hooks")
+            self.assertEqual(paths.config_dir_at(self.home), self.home / ".config/ftask")
 
 
 if __name__ == "__main__":

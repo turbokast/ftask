@@ -126,7 +126,7 @@ class StreamTests(TempDbCase):
         self.assertEqual(task["notify_cmd"], MASK)
         self.assertNotIn("/", task["files"][0]["path"])
         self.assertEqual(task["picked"]["2"], [0])
-        self.assertIn(MASK, task["note"])
+        self.assertEqual(task["note"], MASK)
         self.assertIn(MASK, task["own"]["2"])
         self.assertEqual(list(json.loads(raw)["counts"]), ["Outreach"])
 
@@ -166,7 +166,34 @@ class StreamTests(TempDbCase):
         s, _, raw = self.post(f"/api/tasks/{tid}/note", {"note": "second line", "append": True})
         self.assertEqual(s, 200, raw)
         self.assertEqual(self.store.get(tid)["note"], old + "\nsecond line")
-        self.assertEqual(json.loads(raw)["task"]["note"].count("second line"), 1)
+        self.assertEqual(json.loads(raw)["task"]["note"], MASK)
+
+    def test_the_saved_note_never_leaves_the_server_on_air_also_when_its_words_look_harmless(self):
+        """The page says 'Saved note (hidden on stream)': that is every word of it, not only what looks private (wf69kr)."""
+        tid, words = self.t["id"], ("tulips", "wheelbarrow", "marmalade")
+        self.store.set_note(tid, "Plant the tulips by the gate", actor="founder")
+        both = "Plant the tulips by the gate\nFetch the wheelbarrow"
+        self.store.set_note(tid, both, actor="founder")
+        self.store.set_note(tid, both, actor="founder", once="a" * 32)      # a note-same event
+        replies = [self.post(f"/api/tasks/{tid}/note", {"note": "and the marmalade", "append": True, "once": "b" * 32}),
+                   self.post(f"/api/tasks/{tid}/note", {"note": "and the marmalade", "append": True, "once": "b" * 32}),
+                   self.post(f"/api/tasks/{tid}/step", {"seen": {"rev": redact.step_rev(self.store.get(tid)["steps"][0])}, "index": 0, "done": True}),
+                   self.post(f"/api/tasks/{tid}/note", {"note": 5, "append": True}),
+                   self.post(f"/api/tasks/{tid}/note", {"note": "marmalade " * 3000, "append": True}),
+                   self.post(f"/api/tasks/{tid}/status", {"status": "done"})]
+        replies += [self.req("GET", p, headers=self.ON) for p in ("/", "/api/tasks", f"/api/tasks/{tid}", "/api/events", "/api/events?since=1d", "/api/nav")]
+        for i, (_, heads, raw) in enumerate(replies):
+            for w in words:
+                self.assertNotIn(w, raw + json.dumps(heads), i)
+        self.assertEqual([s for s, _, _ in replies[:6]], [200, 200, 200, 400, 400, 200])
+        note = self.store.get(tid)["note"]
+        for w in words:
+            self.assertEqual(note.count(w), 1, note)
+        self.assertEqual(json.loads(self.req("GET", f"/api/tasks/{tid}")[2])["note"], note)      # off air: whole
+
+    def test_a_task_without_a_note_does_not_look_as_if_it_had_one(self):
+        t = self.store.upsert({"project": "P", "title": "Bare", "key": "t/bare"}, actor="agent")["task"]
+        self.assertEqual(json.loads(self.req("GET", f"/api/tasks/{t['id']}", headers=self.ON)[2])["note"], "")
 
     def test_ticking_a_step_still_works(self):
         tid = self.t["id"]
@@ -226,6 +253,19 @@ class StreamTests(TempDbCase):
         c.close()
         self.assertEqual(r.status, 200, raw)
         self.assert_clean(raw, "upload response")
+
+    def test_a_page_from_before_the_marks_cannot_send_a_file_to_one_of_two_the_same(self):
+        up = {"text": "Send a picture", "upload": True}
+        for steps, want in (([up, "Read it"], 200), ([up, up], 409)):
+            tid = self.store.upsert({"project": "P", "title": "T", "key": "p/twins", "steps": steps}, actor="agent")["task"]["id"]
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            c.request("POST", f"/api/tasks/{tid}/upload?name=a.txt&step=0", body=b"hello",
+                      headers={"Host": f"localhost:{self.port}", "Content-Type": "application/octet-stream", "X-CSRF-Token": self.srv.app.token})
+            r = c.getresponse()
+            raw = r.read().decode()
+            c.close()
+            self.assertEqual(r.status, want, raw)
+        self.assertIn("reload the page", raw)
 
     def test_ui_source_has_the_toggle_shortcut_and_persistence(self):
         ui = (Path(server.__file__).with_name("ui.html")).read_text(encoding="utf-8")

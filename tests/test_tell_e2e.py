@@ -112,6 +112,8 @@ class TellTests(CardCase):
         self.assertEqual(self.up(), [])
 
     def test_off_until_they_switch_it_on_and_off_again(self):
+        self.make(key="t/old")
+        self.store.set_status("t/old", "done", actor="founder")          # a new board says how to connect an agent instead
         self.board(on=False, may="default")
         offer = "document.querySelector('.tell-offer:not([hidden]) button')"
         self.until(self.tab, "!!" + offer)

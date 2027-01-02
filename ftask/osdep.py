@@ -250,10 +250,13 @@ def end_group(proc, grace=3.0) -> None:
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            break
-        try:
+            end = time.monotonic() + grace
             proc.wait(timeout=grace)
+            while time.monotonic() < end:           # it ended; what it started may take no notice, and would run on for ever
+                os.killpg(proc.pid, 0)
+                time.sleep(0.02)
+        except (ProcessLookupError, PermissionError):       # nobody left (a Mac says "not allowed" of one that has just ended)
+            proc.poll()
             break
         except subprocess.TimeoutExpired:
             continue
